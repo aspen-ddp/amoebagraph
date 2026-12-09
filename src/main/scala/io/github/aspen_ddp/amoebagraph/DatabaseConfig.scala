@@ -1,0 +1,45 @@
+package io.github.aspen_ddp.amoebagraph
+
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.codec.DatabaseConfig as PbDatabaseConfig
+import io.github.aspen_ddp.aspen.client.ObjectAllocatorId
+
+/** The settings a database is created with. Sizes are in bytes. */
+final case class DatabaseConfig(
+    indexAllocator: ObjectAllocatorId,
+    nodeAllocator: ObjectAllocatorId,
+    vertexEmbeddedPropertiesLimit: Int = 128 * 1024,
+    edgeEmbeddedPropertiesLimit: Int = 32 * 1024,
+    propertyTreeNodeSize: Int = 256 * 1024,
+    indexTreeNodeSize: Int = 64 * 1024,
+    propertyKeyLimit: Int = 16 * 1024,
+    embeddedValueLimit: Int = 64 * 1024,
+    absoluteValueLimit: Int = 10 * 1024 * 1024):
+
+  def encode(): Array[Byte] =
+    PbDatabaseConfig(
+      indexAllocator = ByteString.copyFrom(indexAllocator.toArray),
+      nodeAllocator = ByteString.copyFrom(nodeAllocator.toArray),
+      vertexEmbeddedPropertiesLimit = vertexEmbeddedPropertiesLimit,
+      edgeEmbeddedPropertiesLimit = edgeEmbeddedPropertiesLimit,
+      propertyTreeNodeSize = propertyTreeNodeSize,
+      indexTreeNodeSize = indexTreeNodeSize,
+      propertyKeyLimit = propertyKeyLimit,
+      embeddedValueLimit = embeddedValueLimit,
+      absoluteValueLimit = absoluteValueLimit
+    ).toByteArray
+
+object DatabaseConfig:
+  def decode(a: Array[Byte]): DatabaseConfig =
+    val pb = PbDatabaseConfig.parseFrom(a)
+    DatabaseConfig(
+      ObjectAllocatorId(pb.indexAllocator.toByteArray),
+      ObjectAllocatorId(pb.nodeAllocator.toByteArray),
+      pb.vertexEmbeddedPropertiesLimit,
+      pb.edgeEmbeddedPropertiesLimit,
+      pb.propertyTreeNodeSize,
+      pb.indexTreeNodeSize,
+      pb.propertyKeyLimit,
+      pb.embeddedValueLimit,
+      pb.absoluteValueLimit
+    )

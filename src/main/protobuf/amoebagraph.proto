@@ -17,3 +17,16 @@ message TypedId {
     bytes  uuid_id   = 6;
   }
 }
+
+// The database configuration. Allocator ids are bytes in Aspen's ObjectAllocatorId encoding
+message DatabaseConfig {
+  bytes  index_allocator                   = 1;
+  bytes  node_allocator                    = 2;
+  uint32 vertex_embedded_properties_limit  = 3;
+  uint32 edge_embedded_properties_limit    = 4;
+  uint32 property_tree_node_size           = 5;
+  uint32 index_tree_node_size              = 6;
+  uint32 property_key_limit                = 7;
+  uint32 embedded_value_limit              = 8;
+  uint32 absolute_value_limit              = 9;
+}

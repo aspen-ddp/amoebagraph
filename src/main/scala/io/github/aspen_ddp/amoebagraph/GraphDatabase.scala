@@ -1,0 +1,92 @@
+package io.github.aspen_ddp.amoebagraph
+
+import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, NoSuchDatabase}
+import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, Indexes, Limits}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
+import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
+
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future}
+
+/** A graph database, registered by name in Aspen */
+class GraphDatabase(val client: AspenClient,
+                    val uuid: UUID,
+                    val config: DatabaseConfig,
+                    private[amoebagraph] val limits: Limits,
+                    private[amoebagraph] val indexes: Indexes,
+                    private[amoebagraph] val nodeAllocator: ObjectAllocator,
+                    private[amoebagraph] val indexAllocator: ObjectAllocator)
+
+object GraphDatabase:
+  /** The Aspen registry namespace database names are registered in */
+  val RegistryNamespace = "amoebagraph"
+
+  /** Creates a database named `name`. Fails `InvalidConfig`, before anything is allocated, if the allocators cannot
+    * hold what `config` asks for, and `DatabaseNameInUse` if the name is taken.
+    *
+    * The database keeps the configuration with the allocators' limits applied, as `Limits` computes it.
+    */
+  def create(client: AspenClient, name: String, config: DatabaseConfig): Future[GraphDatabase] =
+    given ExecutionContext = client.clientContext
+
+    val uuid = UUID.randomUUID()
+
+    // A single attempt, as AmoebaFS creates a filesystem: a retry would strand the previous attempt's allocations, and
+    // the failure most likely here, a name already taken, is not one a retry could fix. The name, the objects and the
+    // root's registration commit together, so no name resolves to nothing.
+    def createAll(indexAllocator: ObjectAllocator, limits: Limits): Future[Map[IndexKind, KeyValueObjectPointer]] =
+      client.transact: t =>
+        given Transaction = t
+        def newHost(): Future[KeyValueObjectPointer] =
+          Indexes.newHost(client, indexAllocator, limits.indexNodeSize, Map())
+        for
+          // First, so a taken name fails before anything is allocated. The registry insert pins the transaction
+          _ <- client.prepareRegisterId(RegistryNamespace, name, uuid)
+          // One after another: the transaction is built by one caller at a time
+          hosts <- IndexKind.values.foldLeft(Future.successful(Map.empty[IndexKind, KeyValueObjectPointer])):
+            (fm, kind) => fm.flatMap(m => newHost().map(host => m + (kind -> host)))
+          rootPointer <- indexAllocator.allocateKeyValueObject(DatabaseRoot(uuid, limits.config, hosts).content)
+          _ <- client.prepareRegisterObject(uuid, rootPointer)
+        yield
+          hosts
+      .recoverWith:
+        case _: KeyAlreadyExists => Future.failed(new DatabaseNameInUse(name))
+
+    for
+      (limits, indexAllocator, nodeAllocator) <- open(client, config)
+      hosts <- createAll(indexAllocator, limits)
+    yield
+      new GraphDatabase(client, uuid, limits.config, limits,
+        new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator)
+
+  /** Loads the database named `name`. Fails `NoSuchDatabase` if there is none */
+  def load(client: AspenClient, name: String): Future[GraphDatabase] =
+    given ExecutionContext = client.clientContext
+    for
+      uuid <- client.getRegisteredId(RegistryNamespace, name).recoverWith:
+        case _: NoSuchElementException => Future.failed(new NoSuchDatabase(name))
+      rootPointer <- client.getRegisteredKeyValueObject(uuid)
+      kvos <- client.read(rootPointer)
+      root = DatabaseRoot.decode(kvos)
+      (limits, indexAllocator, nodeAllocator) <- open(client, root.config)
+    yield
+      new GraphDatabase(client, root.uuid, limits.config, limits,
+        new Indexes(client, root.indexHosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator)
+
+  /** The names of every database */
+  def list(client: AspenClient): Future[List[String]] =
+    given ExecutionContext = client.clientContext
+    client.listRegisteredIds(RegistryNamespace).map(_.map(_._1))
+
+  /** The configuration's limits under its allocators, and its index and node allocators */
+  private def open(client: AspenClient, config: DatabaseConfig): Future[(Limits, ObjectAllocator, ObjectAllocator)] =
+    given ExecutionContext = client.clientContext
+    for
+      indexAllocator <- client.getAllocator(config.indexAllocator)
+      nodeAllocator <- client.getAllocator(config.nodeAllocator)
+      limits <- Future.fromTry(
+        Limits.from(config, nodeAllocator.maxObjectSize,
+          NodeAllocator.nodeSizeLimit(indexAllocator, TreeKind.KeyValueObjects)).toTry)
+    yield
+      (limits, indexAllocator, nodeAllocator)

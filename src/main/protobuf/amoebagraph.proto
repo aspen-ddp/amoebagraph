@@ -5,3 +5,15 @@ syntax = "proto3";
 package io.github.aspen_ddp.amoebagraph.codec;
 
 option java_multiple_files = true;
+
+// A typed vertex id. Its serialization is the id's GraphId bytes
+message TypedId {
+  oneof value {
+    int32  int_id    = 1;
+    int64  long_id   = 2;
+    float  float_id  = 3;
+    double double_id = 4;
+    string string_id = 5;
+    bytes  uuid_id   = 6;
+  }
+}

@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.amoebagraph.impl
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.GraphId
-import io.github.aspen_ddp.amoebagraph.impl.records.{PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.amoebagraph.{Direction, Edge, EdgeEnd, GraphId}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectState}
 import io.github.aspen_ddp.aspen.client.tkvl.DataObjectTKVL
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRefcount}
@@ -12,6 +12,10 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** A vertex as read: its pointer, its object's state and its decoded record */
 final case class ReadVertex(pointer: DataObjectPointer, state: DataObjectState, record: VertexRecord)
+
+/** An edge as read: its outgoing vertex, as read, and that vertex's copy of the edge */
+final case class ReadEdge(outVertex: ReadVertex, copy: EdgeCopy):
+  def edge: Edge = Edge(copy.edgeId, copy.label, outVertex.record.id, copy.otherId)
 
 /** Every read of a database's objects, outside a transaction and inside one, commits included. Each read goes to Aspen
   * afresh.
@@ -75,14 +79,49 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
   def refcount(ptr: DataObjectPointer): Future[ObjectRefcount] =
     client.readMetadata(ptr).map(_.refcount)
 
-  /** The host of the label's tree, from the vertex label index */
-  def vertexLabelHost(label: String): Future[Option[KeyValueObjectPointer]] =
-    indexes.tree(IndexKind.VertexLabel).flatMap(_.get(ObjectReads.labelKey(label)))
+  /** The host of the label's tree, from the vertex label index (`IndexKind.VertexLabel`) or the edge label index
+    * (`IndexKind.EdgeLabel`)
+    */
+  def labelHost(kind: IndexKind, label: String): Future[Option[KeyValueObjectPointer]] =
+    indexes.tree(kind).flatMap(_.get(ObjectReads.labelKey(label)))
       .map(_.map(vs => KeyValueObjectPointer(vs.value.bytes)))
+
+  /** The pointer of the edge's outgoing vertex, which the edge index holds for `id` */
+  def edgeOutPointer(id: GraphId): Future[Option[DataObjectPointer]] =
+    indexes.tree(IndexKind.Edge).flatMap(_.get(ObjectReads.idKey(id)))
+      .map(_.map(vs => DataObjectPointer(vs.value.bytes)))
+
+  /** The edge, found through the edge index in its outgoing vertex. None if either holds no such edge */
+  def edge(id: GraphId): Future[Option[ReadEdge]] =
+    edgeOutPointer(id).flatMap:
+      case None => Future.successful(None)
+      case Some(ptr) => edgeAt(ptr, id)
+
+  /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge */
+  def edgeAt(outPointer: DataObjectPointer, id: GraphId): Future[Option[ReadEdge]] =
+    for
+      rv <- readVertex(outPointer)
+      (out, _) <- edgeCopies(rv.record)
+    yield
+      out.find(_.edgeId == id).map(ReadEdge(rv, _))
+
+  /** The vertex's outgoing and incoming edge copies, in the order they were added */
+  def edgeCopies(record: VertexRecord): Future[(Vector[EdgeCopy], Vector[EdgeCopy])] = record.edges match
+    case EdgeSet.Embedded(out, in) => Future.successful((out, in))
+    case EdgeSet.Overflow(_, _) =>
+      Future.failed(UnsupportedOperationException("edge overflow lists are not supported yet"))
+
+  /** The vertex's edges, filtered by direction and labels (empty `labels` keeps every label) */
+  def edges(record: VertexRecord, direction: Direction, labels: Set[String]): Future[Vector[Edge]] =
+    edgeCopies(record).map: (out, in) =>
+      Edge.adjacent(record.id, out.map(ObjectReads.end), in.map(ObjectReads.end), direction, labels)
 
 object ObjectReads:
   /** The key of an id in the vertex and edge indexes and in label trees */
   def idKey(id: GraphId): Key = Key(id.bytes.toByteArray)
+
+  /** A copy's end of its edge */
+  def end(c: EdgeCopy): EdgeEnd = EdgeEnd(c.edgeId, c.label, c.otherId)
 
   /** The key of a label in the label indexes */
   def labelKey(label: String): Key = Key(label.getBytes(StandardCharsets.UTF_8))

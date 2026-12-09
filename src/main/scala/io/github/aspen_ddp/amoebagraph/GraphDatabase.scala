@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, NoSuchDatabase, VertexNotFound}
-import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, Indexes, Limits, ObjectReads, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
@@ -35,10 +35,32 @@ class GraphDatabase(val client: AspenClient,
   def vertexProperties(id: GraphId): Future[Map[String, ByteString]] =
     existingVertex(id).flatMap(rv => reads.propertyValues(rv.record.properties))
 
+  def getEdge(id: GraphId): Future[Option[Edge]] =
+    reads.edge(id).map(_.map(_.edge))
+
+  def edgeProperty(id: GraphId, key: String): Future[Option[ByteString]] =
+    existingEdge(id).flatMap(re => reads.propertyValue(re.copy.properties, key))
+
+  def edgeProperties(id: GraphId): Future[Map[String, ByteString]] =
+    existingEdge(id).flatMap(re => reads.propertyValues(re.copy.properties))
+
+  def foreachEdge(vertexId: GraphId, direction: Direction, labels: Set[String] = Set())
+                 (fn: Edge => Future[Unit]): Future[Unit] =
+    for
+      rv <- existingVertex(vertexId)
+      edges <- reads.edges(rv.record, direction, labels)
+      _ <- Edge.foreachInTurn(edges)(fn)
+    yield ()
+
   private def existingVertex(id: GraphId): Future[ReadVertex] =
     reads.vertex(id).flatMap:
       case Some(rv) => Future.successful(rv)
       case None => Future.failed(VertexNotFound(id))
+
+  private def existingEdge(id: GraphId): Future[ReadEdge] =
+    reads.edge(id).flatMap:
+      case Some(re) => Future.successful(re)
+      case None => Future.failed(EdgeNotFound(id))
 
 object GraphDatabase:
   /** The Aspen registry namespace database names are registered in */

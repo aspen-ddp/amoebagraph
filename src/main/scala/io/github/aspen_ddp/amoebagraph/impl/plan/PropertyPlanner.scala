@@ -4,10 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{PropertyKeyTooLarge, PropertyValueTooLarge}
 import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.amoebagraph.impl.records.{RecordCodec, StoredValue}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId}
-import io.github.aspen_ddp.aspen.common.pool.PoolId
-
-import java.util.UUID
+import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
 
 /** What becomes of one property value */
 enum ValueDecision:
@@ -31,13 +28,6 @@ final case class PropertyPlan(entries: Map[String, ValueDecision], toTree: Boole
                               removed: Set[String])
 
 object PropertyPlanner:
-
-  /** A pointer that encodes to exactly NewPointerReserve bytes, standing in for the pointer of a new large value */
-  private val reservedPointer: DataObjectPointer =
-    val id = ObjectId(UUID.randomUUID())
-    val pool = PoolId(UUID.randomUUID())
-    val base = DataObjectPointer(id, pool, Array.emptyByteArray).toArray.length
-    DataObjectPointer(id, pool, Array.fill[Byte](RecordCodec.NewPointerReserve - base)(0x7f))
 
   /** Plans a property change.
     *
@@ -81,4 +71,4 @@ object PropertyPlanner:
     RecordCodec.encodedSize(entries.map:
       case (key, ValueDecision.Keep(v)) => key -> v
       case (key, ValueDecision.Inline(b)) => key -> StoredValue.Inline(b)
-      case (key, ValueDecision.NewLarge(b)) => key -> StoredValue.Large(reservedPointer, b.size))
+      case (key, ValueDecision.NewLarge(b)) => key -> StoredValue.Large(ReservedPointer.value, b.size))

@@ -67,6 +67,13 @@ class RecordCodecSuite extends AnyFunSuite with Matchers:
     val m2 = m1.toSeq.reverse.foldLeft(Map.empty[String, StoredValue])(_ + _)
     RecordCodec.encode(m1) shouldBe RecordCodec.encode(m2)
 
-  test("NewPointerReserve covers an encoded pointer"):
-    val p = DataObjectPointer(ObjectId(UUID.randomUUID()), PoolId(UUID.randomUUID()), Array.fill[Byte](3 * 8)(1))
-    RecordCodec.NewPointerReserve should be >= p.toArray.length
+  test("NewPointerReserve covers encoded data and key-value pointers"):
+    // This Aspen has no Replication/StorePointer in a pointer: the store pointer is one opaque byte array, which the
+    // file-system store makes a 4 byte big-endian segment index (as Aspen's own tests build pointers). Also try a
+    // store pointer 16 times that size to show the reserve has headroom.
+    for size <- Seq(4, 64) do
+      val sp = Array.fill[Byte](size)(0x7f)
+      val d = DataObjectPointer(ObjectId(UUID.randomUUID()), PoolId(UUID.randomUUID()), sp)
+      val k = KeyValueObjectPointer(ObjectId(UUID.randomUUID()), PoolId(UUID.randomUUID()), sp)
+      RecordCodec.NewPointerReserve should be >= d.toArray.length
+      RecordCodec.NewPointerReserve should be >= k.toArray.length

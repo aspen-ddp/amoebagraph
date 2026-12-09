@@ -30,3 +30,70 @@ message DatabaseConfig {
   uint32 embedded_value_limit              = 8;
   uint32 absolute_value_limit              = 9;
 }
+
+// A property value: inline bytes, or the pointer (DataObjectPointer encoding) and byte size of a separate object
+message StoredValue {
+  message Large {
+    bytes  pointer = 1;
+    uint32 size    = 2;
+  }
+  oneof value {
+    bytes inline = 1;
+    Large large  = 2;
+  }
+}
+
+message PropertyEntry {
+  string      key   = 1;
+  StoredValue value = 2;
+}
+
+message PropertyEntries {
+  repeated PropertyEntry entries = 1;
+}
+
+// Embedded entries, or the KeyValueObjectPointer encoding of a property tree's host object
+message PropertySet {
+  oneof value {
+    PropertyEntries embedded = 1;
+    bytes           tree     = 2;
+  }
+}
+
+// Ids are GraphId bytes, pointers are DataObjectPointer encodings, the token is a UUID as 16 bytes
+message EdgeCopy {
+  bytes       edge_id    = 1;
+  string      label      = 2;
+  bytes       other      = 3;
+  bytes       other_id   = 4;
+  PropertySet properties = 5;
+  bytes       token      = 6;
+}
+
+message EdgeSet {
+  message Embedded {
+    repeated EdgeCopy out = 1;
+    repeated EdgeCopy in  = 2;
+  }
+  message Overflow {
+    optional bytes out_head = 1;
+    optional bytes in_head  = 2;
+  }
+  oneof value {
+    Embedded embedded = 1;
+    Overflow overflow = 2;
+  }
+}
+
+message Vertex {
+  bytes       id         = 1;
+  string      label      = 2;
+  PropertySet properties = 3;
+  EdgeSet     edges      = 4;
+  bytes       token      = 5;
+}
+
+message OverflowNode {
+  repeated EdgeCopy edges = 1;
+  optional bytes    next  = 2;
+}

@@ -1,0 +1,65 @@
+Backlog
+=======
+
+Each item names where it starts and what a later task needs to know. The design they come from is
+docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
+
+Durable removal of vertices too large for one transaction
+  GraphTransaction.removeVertex, the VertexTooLargeToDelete limit (impl/commit)
+  Removing a vertex removes every edge copy in every neighbour, the edges' index entries, property trees and large
+  values, all in one Aspen transaction. Above a fixed number of objects touched it fails VertexTooLargeToDelete.
+  Notes:
+  - AmoebaFS frees file content with durable tasks (SimpleTaskExecutor, one executor object shared by its servers,
+    takeOverTasksEvery). Read its Architecture.md "Deletion" section and Aspen's client/CLAUDE.md "Transaction
+    outcomes" before designing this: every task type enrolled there must allow two processes to run one task.
+  - Likely shape: one transaction removes the vertex from the vertex and label indexes and enrolls a task; the task
+    then removes edge copies from neighbours in batches, each batch one transaction that records its progress.
+  - While the task runs, neighbours still hold copies pointing at the removed vertex. Reads must treat an edge whose
+    other end is gone (index entry absent or object deleted) as absent, and edge-by-id lookups through the edge index
+    must do the same. Decide whether the edge index entries are removed up front or by the task.
+  - A new vertex reusing the id while the task runs must not be confused with the old one: compare pointers, not ids.
+
+Appending edges instead of rewriting nodes
+  impl/plan (edge list planning), the vertex and overflow node encodings
+  Every edge insert rewrites the vertex object or the overflow list's head, up to 10 MiB. Aspen supports appends on
+  Replication and RandomAccessReedSolomon pools (Transaction.append, AppendPosition, readAppendPosition; see Aspen's
+  client/CLAUDE.md "IDA data operations"). Classic ReedSolomon fails them with AppendNotSupported.
+  Notes:
+  - The object would become a sequence of length-delimited protobuf records: a base record, then edge additions and
+    removal tombstones. Readers fold them. A compaction rewrites the object when tombstones pass a threshold.
+  - Only usable when the node allocator has a fixed IDA that supports appends; AmoebaFS checks this for its data
+    allocator (FileSystem.fixedIDA). A group allocator without a fixed IDA must keep the rewrite path.
+  - Check Aspen's semantics for concurrent appends to one object before assuming they do not collide.
+  - Read-set validation (ReadConflict) relies on object revisions; appends change them too, so it keeps working.
+
+Cleaning up empty label trees
+  The label indexes (impl/Indexes), label host objects
+  A label's host object and tree are created by the first transaction to use the label and kept forever, even when
+  empty. Databases with many short-lived labels accumulate empty trees.
+  Notes:
+  - The race to avoid: a cleanup removing the label entry while another transaction inserts into the label's tree.
+  - Candidate: one transaction removes the label index entry with deletesAtRevision (the revision read), requires the
+    label tree empty with TieredKeyValueList.prepareRequireEmpty, requires the host object's revision as read (that
+    call does not guard the host: see Aspen's client/tkvl/CLAUDE.md), and deletes the host and its nodes. An insert
+    racing it either aborts the cleanup or, arriving after, finds the label absent and creates a new host.
+  - Run it lazily (when a removal empties a label tree) or as a periodic sweep; the second avoids slowing commits.
+
+Changing a database's limits after creation
+  DatabaseConfig, impl/Limits
+  The configuration is fixed when the database is created.
+  Notes:
+  - Planners decide from the state they read, so raising a limit only changes future decisions. Lowering one leaves
+    existing objects above it: planners must then accept a record over the new limit and only refuse growth.
+  - Changing an allocator affects only objects allocated afterwards; existing ones stay where they are.
+  - The configuration lives in the database root object. A change is a write of it at its revision; running
+    processes must notice (re-read on a timer, or Aspen gossip as AmoebaFS's SettingsGossip does, with an expiry).
+
+An index into overflow lists
+  getEdge, removeEdge (impl), the edge index's value
+  Finding an edge by id reads its outgoing vertex and scans the vertex's outgoing overflow list, up to many 10 MiB
+  objects. This cost was accepted for the foundation.
+  Notes:
+  - Cheapest: make the edge index value also hold a hint, the overflow node the copy was written into. Copies never
+    move between nodes except when a node is unlinked, so the hint is usually right; on a miss, scan as today.
+  - Alternative: a per-vertex KeyValue TKVL from edge id to overflow node, written with every edge insert. Costs one
+    more object write per insert.

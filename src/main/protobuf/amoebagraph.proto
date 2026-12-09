@@ -97,3 +97,17 @@ message OverflowNode {
   repeated EdgeCopy edges = 1;
   optional bytes    next  = 2;
 }
+
+// The value of a vertex or edge index entry: the vertex's pointer (an edge's outgoing vertex's), or the tombstone its
+// removal leaves. A removal never deletes the key (see the replay note in CommitAttempt); readers treat a tombstone as
+// no entry
+message IndexEntry {
+  // The token of the graph transaction that removed the vertex or edge, a UUID as 16 bytes
+  message Removed {
+    bytes token = 1;
+  }
+  oneof value {
+    bytes   pointer = 1;
+    Removed removed = 2;
+  }
+}

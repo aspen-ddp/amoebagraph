@@ -1,0 +1,311 @@
+package io.github.aspen_ddp.amoebagraph.impl.commit
+
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
+import io.github.aspen_ddp.amoebagraph.error.VertexTooLargeToDelete
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
+
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Try
+
+/** Reads every object a transaction's operations touch and plans each one's new state with the pure planners.
+  * Nothing here touches an Aspen transaction.
+  *
+  * Each object is read once, and every plan that involves it plans from that one read: an object read twice could be
+  * read at two revisions, and a plan made from the older one would be written under the newer one's revision. A list
+  * read in part and needed further is read on from where the first read stopped.
+  *
+  * @param maxObjectsPerRemoval the most objects the removal of one vertex may touch (`removalSize`)
+  * @param afterEdgeReads run once the edges are read, before the vertices; tests use it to commit a racing transaction
+  */
+class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRemoval: Int,
+                     afterEdgeReads: () => Future[Unit] = () => Future.unit):
+
+  private val reads = db.reads
+  private given ExecutionContext = db.client.clientContext
+
+  /** An edge an operation names: its index entry as read, and the edge as read, if it exists */
+  private final case class NamedEdge(index: Option[ReadIndexEntry], found: Option[ReadEdge])
+
+  /** A vertex an operation removes, read whole: its index entry, the vertex and both lists of copies, every node */
+  private final case class RemovedRead(index: ReadIndexEntry, read: ReadVertex, out: CopiesRead, in: CopiesRead):
+    /** The ends (out, in) of each of its edges */
+    def ends: Map[GraphId, (GraphId, GraphId)] =
+      val id = read.record.id
+      (out.copies.map(c => c.edgeId -> (id, c.otherId)) ++ in.copies.map(c => c.edgeId -> (c.otherId, id))).toMap
+
+  def plan(): Future[AttemptPlan] =
+    val removedIds = ops.collect { case Operation.RemoveVertex(id) => id }.distinct
+    for
+      (named, preloaded) <- readEdges(ops.flatMap(_.edgeId).distinct)
+      _ <- afterEdgeReads()
+      removed <- Future.sequence(removedIds.map(id => readRemoved(id, preloaded.get(id)).map(_.map(id -> _))))
+        .map(_.flatten.toMap)
+      existingEdges = named.collect { case (id, NamedEdge(_, Some(re))) => id -> (re.edge.outId, re.edge.inId) } ++
+        removed.values.flatMap(_.ends)
+      expanded <- Future.fromTry(Operation.expand(ops, existingEdges).toTry)
+      edgeOps = expanded.flatMap(op => op.edgeId.map(_ -> op)).groupMap(_._1)(_._2)
+      vertexOps = expanded.flatMap(op => op.vertexIds.map(_ -> op)).groupMap(_._1)(_._2)
+      changes <- Future.fromTry(Try(expanded.flatMap(_.edgeId).distinct.map: id =>
+        EdgeChange(id, existingEdges.contains(id), edgeOps(id)).fold(err => throw err, identity)))
+      // Existing edges whose embedded properties change: both copies are rewritten
+      rewritten = changes.flatMap: c =>
+        named.get(c.id).flatMap(_.found).filter: re =>
+          !c.removesExisting && re.copy.properties.isInstanceOf[PropertySet.Embedded]
+        .map(_.edge)
+      vertexIds = (expanded.flatMap(_.vertexIds) ++ rewritten.flatMap(e => Seq(e.outId, e.inId))).distinct
+      vertices <- Future.sequence(vertexIds.map: id =>
+        planVertex(id, vertexOps.getOrElse(id, Vector()), preloaded.get(id), removed.get(id),
+          rewritten.filter(_.outId == id).map(_.id).toSet, rewritten.filter(_.inId == id).map(_.id).toSet))
+      byId = vertices.map(v => v.change.id -> v).toMap
+      _ <- confirmEndpoints(rewritten, byId)
+      removedCopies = removed.values.flatMap(r => r.out.copies ++ r.in.copies).map(c => c.edgeId -> c).toMap
+      edgePlans <- Future.sequence(changes.map(c => planEdge(c, named.get(c.id), removedCopies.get(c.id),
+        existingEdges.get(c.id))))
+      _ <- confirmRemovedCopies(edgePlans, byId)
+      _ = checkRemovalSizes(vertices, edgePlans)
+      vertexHosts <- labelHosts(IndexKind.VertexLabel,
+        vertices.flatMap(v => v.change.created.toVector ++ v.removal.map(_.read.record.label)))
+      edgeHosts <- labelHosts(IndexKind.EdgeLabel,
+        edgePlans.flatMap(e => e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label)))
+    yield
+      AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts)
+
+  /** Each edge's index entry, and the edge as read if it exists. Each outgoing vertex is read once, and every edge out
+    * of it is found in that one read, its overflow list read as far as the last of them. That read of each outgoing
+    * vertex and of its outgoing copies is also returned, by vertex id, for the vertex's own plan
+    */
+  private def readEdges(ids: Vector[GraphId])
+      : Future[(Map[GraphId, NamedEdge], Map[GraphId, (ReadVertex, CopiesRead)])] =
+    for
+      indexed <- Future.sequence(ids.map(id => reads.indexEntry(IndexKind.Edge, id).map(id -> _)))
+      wanted = indexed.flatMap((id, index) => index.flatMap(_.entry.live).map(_ -> id)).groupMap(_._1)(_._2)
+      outVertices <- Future.sequence(wanted.toVector.map: (ptr, edgeIds) =>
+        reads.readVertex(ptr).flatMap: rv =>
+          readCopies(rv.record, Direction.Out, edgeIds.toSet, false).map(ptr -> (rv, _)))
+    yield
+      val byPointer = outVertices.toMap
+      val named = indexed.map: (id, index) =>
+        val found = index.flatMap(_.entry.live).map: ptr =>
+          val (rv, out) = byPointer(ptr)
+          out.copies.find(_.edgeId == id) match
+            case Some(copy) => ReadEdge(rv, copy)
+            case None => throw Collided("the edge index holds an edge its outgoing vertex does not")
+        id -> NamedEdge(index, found)
+      // Plans are made per vertex id: two objects read for one id (one removed, the other created since) would plan
+      // from both
+      val byId = outVertices.map(_._2).groupBy(_._1.record.id)
+      if byId.exists(_._2.size > 1) then
+        throw Collided("two vertices with one id were read")
+      (named.toMap, byId.map((id, read) => id -> read.head))
+
+  /** Reads one direction of a vertex's copies. Of an overflow list, as far as the last copy in `wanted`, and at least
+    * the head when `adding`, going on from `from`, the copies already read of that direction, if any
+    */
+  private def readCopies(record: VertexRecord, direction: Direction, wanted: Set[GraphId], adding: Boolean,
+                         from: Option[CopiesRead] = None): Future[CopiesRead] =
+    (record.edges, from) match
+      case (_, Some(embedded: CopiesRead.Embedded)) => Future.successful(embedded)
+      case (EdgeSet.Embedded(out, in), _) =>
+        Future.successful(CopiesRead.Embedded(if direction == Direction.Out then out else in))
+      case (EdgeSet.Overflow(outHead, inHead), _) =>
+        val head = if direction == Direction.Out then outHead else inHead
+        val already = from.fold(Vector.empty[ReadNode]) { case CopiesRead.Listed(_, nodes) => nodes; case _ => Vector() }
+        def enough(nodes: Vector[ReadNode]) =
+          wanted.subsetOf(nodes.flatMap(_.node.edges.map(_.edgeId)).toSet) && (!adding || nodes.nonEmpty)
+        if enough(already) then
+          Future.successful(CopiesRead.Listed(head, already))
+        else
+          readOn(head, already, enough).map(CopiesRead.Listed(head, _))
+
+  /** The nodes of the list starting at `head`, `already` read and the rest read on from there until `enough` holds
+    * or the list ends
+    */
+  private def readOn(head: Option[DataObjectPointer], already: Vector[ReadNode],
+                     enough: Vector[ReadNode] => Boolean): Future[Vector[ReadNode]] =
+    val start = already.lastOption.fold(head)(_.node.next)
+    if already.nonEmpty && start.isEmpty then Future.successful(already)
+    else reads.listNodes(start, more => enough(already ++ more)).map(already ++ _)
+
+  /** Reads a vertex an operation removes, whole, unless it does not exist. Stops reading its lists, and fails
+    * `VertexTooLargeToDelete`, as soon as what it read already makes the removal too large (`removalSize`)
+    *
+    * @param preloaded the vertex and its outgoing copies, when `readEdges` read them
+    */
+  private def readRemoved(id: GraphId, preloaded: Option[(ReadVertex, CopiesRead)]): Future[Option[RemovedRead]] =
+    reads.indexEntry(IndexKind.Vertex, id).flatMap: index =>
+      val read = (index.flatMap(_.entry.live), preloaded) match
+        case (Some(ptr), Some((rv, _))) if ptr.id == rv.pointer.id => Future.successful(Some(rv))
+        case (_, Some(_)) => Future.failed(Collided("the vertex index changed after the vertex was read"))
+        case (Some(ptr), None) => reads.readVertex(ptr).map(Some(_))
+        case (None, None) => Future.successful(None)
+      read.flatMap:
+        case None => Future.successful(None)
+        case Some(rv) =>
+          // A lower bound of `removalSize`: a copy stands for its edge's two index entries and the neighbour holding
+          // its other copy; a self-loop's two copies for its two index entries
+          def bound(nodes: Int, copies: Vector[EdgeCopy]) =
+            nodes + copies.map(c => if c.otherId == id then 1 else 3).sum
+          def size(copies: CopiesRead) = copies match
+            case CopiesRead.Listed(_, nodes) => bound(nodes.size, copies.copies)
+            case CopiesRead.Embedded(edges) => bound(0, edges)
+          def whole(direction: Direction, from: Option[CopiesRead], budget: Int): Future[CopiesRead] =
+            rv.record.edges match
+              case EdgeSet.Overflow(outHead, inHead) =>
+                val head = if direction == Direction.Out then outHead else inHead
+                val already = from.fold(Vector.empty[ReadNode]) { case CopiesRead.Listed(_, n) => n; case _ => Vector() }
+                readOn(head, already, ns => bound(ns.size, ns.flatMap(_.node.edges)) > budget)
+                  .map(CopiesRead.Listed(head, _))
+              case EdgeSet.Embedded(_, _) => readCopies(rv.record, direction, Set(), false, from)
+          def tooLarge = Future.failed(VertexTooLargeToDelete(id, maxObjectsPerRemoval))
+          for
+            out <- whole(Direction.Out, preloaded.map(_._2), maxObjectsPerRemoval - 1)
+            _ <- if 1 + size(out) > maxObjectsPerRemoval then tooLarge else Future.unit
+            in <- whole(Direction.In, None, maxObjectsPerRemoval - 1 - size(out))
+            _ <- if 1 + size(out) + size(in) > maxObjectsPerRemoval then tooLarge else Future.unit
+          yield
+            Some(RemovedRead(index.get, rv, out, in))
+
+  /** Plans a vertex's change.
+    *
+    * @param preloaded the vertex and its outgoing copies, when `readEdges` read them
+    * @param removed the vertex read whole, when an operation removes it
+    * @param wantedOut the edges out of the vertex whose copies are rewritten; `wantedIn` likewise into it
+    */
+  private def planVertex(id: GraphId, vertexOps: Vector[Operation], preloaded: Option[(ReadVertex, CopiesRead)],
+                         removed: Option[RemovedRead], wantedOut: Set[GraphId],
+                         wantedIn: Set[GraphId]): Future[VertexPlan] =
+    val none = Future.successful(CopiesRead.Embedded(Vector()))
+    // The index entry is needed only to create or remove the vertex. A vertex `readEdges` read is not created (it
+    // exists), and not removed unless `removed` read it
+    val readFirst: Future[(Option[ReadVertex], Option[ReadIndexEntry])] = (removed, preloaded) match
+      case (Some(r), _) => Future.successful((Some(r.read), Some(r.index)))
+      case (None, Some((rv, _))) => Future.successful((Some(rv), None))
+      case (None, None) =>
+        reads.indexEntry(IndexKind.Vertex, id).flatMap: index =>
+          index.flatMap(_.entry.live) match
+            case Some(ptr) => reads.readVertex(ptr).map(rv => (Some(rv), index))
+            case None => Future.successful((None, index))
+    for
+      (read, index) <- readFirst
+      change <- Future.fromTry(VertexChange(id, read.isDefined, vertexOps).toTry)
+      // A created vertex, one removed earlier included, starts with no properties and no edges
+      existing = if change.created.isDefined || change.removesExisting then None else read.map(_.record)
+      props <- planProperties(existing.map(_.properties), change.properties,
+        db.limits.config.vertexEmbeddedPropertiesLimit)
+      out <- existing.fold(none): r =>
+        readCopies(r, Direction.Out, wantedOut ++ change.removeOut, change.addOut.nonEmpty, preloaded.map(_._2))
+      in <- existing.fold(none)(r => readCopies(r, Direction.In, wantedIn ++ change.removeIn, change.addIn.nonEmpty))
+      removal <- removed.filter(_ => change.removesExisting) match
+        case None => Future.successful(None)
+        case Some(r) =>
+          ownedObjects(r.read.record.properties).map: owned =>
+            def nodes(c: CopiesRead) = c match
+              case CopiesRead.Listed(_, ns) => ns
+              case CopiesRead.Embedded(_) => Vector()
+            Some(VertexRemoval(r.read, r.index, nodes(r.out) ++ nodes(r.in), r.out.copies, r.in.copies, owned))
+    yield
+      VertexPlan(change, read, index, props, out, in, removal)
+
+  /** Plans an edge's change.
+    *
+    * @param named the edge as `readEdges` read it, when an operation names it
+    * @param removedCopy the edge's copy in a vertex an operation removes, if any
+    * @param ends the edge's ends (out, in), if it exists
+    */
+  private def planEdge(change: EdgeChange, named: Option[NamedEdge], removedCopy: Option[EdgeCopy],
+                       ends: Option[(GraphId, GraphId)]): Future[EdgePlan] =
+    val found = named.flatMap(_.found)
+    val writesIndex = change.created.isDefined || change.removesExisting
+    for
+      index <- named match
+        case Some(n) => Future.successful(n.index)
+        case None if writesIndex => reads.indexEntry(IndexKind.Edge, change.id)
+        case None => Future.successful(None)
+      // A created edge, one removed earlier included, starts with no properties
+      existing = if writesIndex then None else found.map(_.copy.properties)
+      props <- planProperties(existing, change.properties, db.limits.config.edgeEmbeddedPropertiesLimit)
+      removal <- if !change.removesExisting then Future.successful(None) else
+        val copy = found.map(_.copy).orElse(removedCopy).get
+        val (outId, inId) = ends.get
+        index.filter(_.entry.live.isDefined) match
+          case None => Future.failed(Collided("a removed edge's index entry changed"))
+          case Some(live) =>
+            ownedObjects(copy.properties).map(o => Some(EdgeRemoval(Edge(change.id, copy.label, outId, inId), live, o)))
+    yield
+      EdgePlan(change, found, index, props, removal)
+
+  /** Reads what the property planner needs and plans the change */
+  private def planProperties(existing: Option[PropertySet], changes: Map[String, Option[ByteString]],
+                             embeddedLimit: Int): Future[PropertiesPlan] =
+    val inTree = existing.exists(_.isInstanceOf[PropertySet.Tree])
+    for
+      // The planner takes every embedded entry, but of a tree only the changed keys
+      current <- existing match
+        case None => Future.successful(Map.empty[String, StoredValue])
+        case Some(ps) if inTree => reads.storedValues(ps, changes.keySet)
+        case Some(ps) => reads.allStoredValues(ps)
+      plan <- Future.fromTry(PropertyPlanner.plan(current, inTree, changes, embeddedLimit, db.limits).toTry)
+      freed <- Future.sequence(plan.freedLarge.map(p => reads.refcount(p).map(p -> _)))
+    yield
+      PropertiesPlan(existing, changes, current, plan, freed)
+
+  /** What a removed vertex's or edge's property set holds: its tree, read whole, and its large values */
+  private def ownedObjects(props: PropertySet): Future[OwnedObjects] =
+    def large(values: Map[String, StoredValue]) =
+      Future.sequence(values.values.collect { case StoredValue.Large(p, _) => p }.toVector
+        .map(p => reads.refcount(p).map(p -> _)))
+    props match
+      case PropertySet.Embedded(entries) => large(entries).map(OwnedObjects(None, _))
+      case PropertySet.Tree(host) =>
+        reads.readTree(host).flatMap(tree => large(tree.values).map(OwnedObjects(Some(tree), _)))
+
+  /** Both endpoints of each edge whose copies are rewritten were read and hold their copy. Otherwise the edge was
+    * changed under the read (only a removal can do that): a collision
+    */
+  private def confirmEndpoints(edges: Vector[Edge], vertices: Map[GraphId, VertexPlan]): Future[Unit] =
+    val missing = edges.find: e =>
+      val in = vertices(e.inId)
+      vertices(e.outId).existing.isEmpty || in.existing.isEmpty || !in.in.copies.exists(_.edgeId == e.id)
+    missing.fold(Future.unit)(_ => Future.failed(Collided("an endpoint of an edge was not found, or lacks its copy")))
+
+  /** Both endpoints of each removed edge were read, and hold their copy: as a vertex removed with it, or as one
+    * losing the copy. Otherwise the edge was changed under the read: a collision
+    */
+  private def confirmRemovedCopies(edges: Vector[EdgePlan], vertices: Map[GraphId, VertexPlan]): Future[Unit] =
+    def holds(vertex: GraphId, edge: GraphId, out: Boolean) =
+      vertices.get(vertex).exists: v =>
+        v.removal match
+          case Some(r) => (if out then r.out else r.in).exists(_.edgeId == edge)
+          case None => v.existing.isDefined && (if out then v.out else v.in).copies.exists(_.edgeId == edge)
+    val missing = edges.flatMap(_.removal).find(r => !holds(r.edge.outId, r.edge.id, true) ||
+      !holds(r.edge.inId, r.edge.id, false))
+    missing.fold(Future.unit)(_ => Future.failed(Collided("an endpoint of a removed edge lacks its copy")))
+
+  /** Fails `VertexTooLargeToDelete` if the removal of a vertex touches more than `maxObjectsPerRemoval` objects */
+  private def checkRemovalSizes(vertices: Vector[VertexPlan], edges: Vector[EdgePlan]): Unit =
+    val edgeRemovals = edges.flatMap(e => e.removal.map(e.change.id -> _)).toMap
+    vertices.flatMap(_.removal).find(r => AttemptPlanner.removalSize(r, edgeRemovals) > maxObjectsPerRemoval)
+      .foreach(r => throw VertexTooLargeToDelete(r.id, maxObjectsPerRemoval))
+
+  private def labelHosts(kind: IndexKind, labels: Vector[String]): Future[Map[String, Option[KeyValueObjectPointer]]] =
+    Future.sequence(labels.distinct.map(l => reads.labelHost(kind, l).map(l -> _))).map(_.toMap)
+
+object AttemptPlanner:
+
+  /** The objects the removal of a vertex touches, at most: the vertex, its overflow nodes, its property tree's host
+    * and nodes, its large values, its vertex and vertex label index entries; and for each of its edges, the edge's
+    * index and label index entries, its property tree's host and nodes, its large values, and, but for a self-loop,
+    * the neighbour's vertex or overflow node holding the other copy. Each index entry counts as one object, the index
+    * tree node holding it, though entries often share a node
+    *
+    * @param edges the removal of each edge, by id
+    */
+  def removalSize(r: VertexRemoval, edges: Map[GraphId, EdgeRemoval]): Int =
+    val perEdge = (r.out ++ r.in).map(_.edgeId).distinct.map: e =>
+      val selfLoop = r.out.exists(c => c.edgeId == e && c.otherId == r.id)
+      2 + edges.get(e).fold(0)(_.props.count) + (if selfLoop then 0 else 1)
+    1 + r.nodes.size + r.props.count + 2 + perEdge.sum

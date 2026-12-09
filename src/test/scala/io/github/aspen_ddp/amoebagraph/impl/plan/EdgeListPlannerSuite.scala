@@ -95,15 +95,27 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
         checkNodes(heads, limit, linksOn = true)
       case other => fail(s"expected PushHeads, got $other")
 
-  test("planRemovals unlinks an emptied middle node, keeps an emptied head, ignores missing ids"):
+  test("planListChange removals unlink an emptied middle node through its predecessor, and keep an emptied head"):
     val nodes = Vector(
-      OverflowNode(Vector(edge("h1")), None),
-      OverflowNode(Vector(edge("m1")), None),
+      OverflowNode(Vector(edge("h1")), Some(ptr())),
+      OverflowNode(Vector(edge("m1")), Some(ptr())),
+      OverflowNode(Vector(edge("m2")), Some(ptr())),
       OverflowNode(Vector(edge("t1"), edge("t2")), None))
-    EdgeListPlanner.planRemovals(nodes, Set(gid("m1"))) shouldBe Vector(NodeRemoval(1, Vector(), true))
-    EdgeListPlanner.planRemovals(nodes, Set(gid("h1"))) shouldBe Vector(NodeRemoval(0, Vector(), false))
-    EdgeListPlanner.planRemovals(nodes, Set(gid("t1"))) shouldBe Vector(NodeRemoval(2, Vector(nodes(2).edges(1)), false))
-    EdgeListPlanner.planRemovals(nodes, Set(gid("zzz"))) shouldBe Vector()
+    def remove(ids: String*) = EdgeListPlanner.planListChange(nodes, _ => None, ids.map(gid).toSet, Vector(), 100000)
+    remove("m1") shouldBe ListChange(Map(0 -> NodeRewrite(nodes(0).edges, Vector())), Vector(), Set(1))
+    // Consecutive emptied nodes are skipped by one rewrite of the node before them, which loses its own copy too
+    remove("h1", "m1", "m2") shouldBe ListChange(Map(0 -> NodeRewrite(Vector(), Vector())), Vector(), Set(1, 2))
+    remove("t1") shouldBe ListChange(Map(3 -> NodeRewrite(Vector(nodes(3).edges(1)), Vector())), Vector())
+    remove("zzz") shouldBe ListChange(Map(), Vector())
+    // Every edge removed from a list read to its end: the whole list goes, head included
+    remove("h1", "m1", "m2", "t1", "t2") shouldBe ListChange(Map(), Vector(), Set(1, 2, 3), emptied = true)
+    // Not read to its end: the emptied head stays
+    EdgeListPlanner.planListChange(nodes.take(2), _ => None, Set(gid("h1"), gid("m1")), Vector(), 100000) shouldBe
+      ListChange(Map(0 -> NodeRewrite(Vector(), Vector())), Vector(), Set(1))
+    // An add goes into the emptied head
+    val add = edge("new")
+    EdgeListPlanner.planListChange(nodes, _ => None, Set(gid("h1"), gid("m1"), gid("m2"), gid("t1"), gid("t2")),
+      Vector(add), 100000) shouldBe ListChange(Map(0 -> NodeRewrite(Vector(add), Vector())), Vector(), Set(1, 2, 3))
 
   test("randomized adds and removes keep the list equal to the model with every node within the limit"):
     val rnd = Random(42)
@@ -115,27 +127,20 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
         edge(f"n$nextId%04d")
       var nodes: Vector[OverflowNode] = Vector()
       for _ <- 1 to rnd.nextInt(8) do
-        val adds = Vector.fill(rnd.nextInt(5))(fresh())
-        // apply the same way a caller would
-        val before = nodes
-        EdgeListPlanner.planHeadInsert(nodes.headOption, adds, limit) match
-          case ListPlan.Unchanged => ()
-          case ListPlan.RewriteHead(es) => nodes = nodes.updated(0, nodes(0).copy(edges = es))
-          case ListPlan.PushHeads(_, heads) =>
-            val rest = nodes
-            nodes = heads.zipWithIndex.map((es, i) => OverflowNode(es, if i < heads.size - 1 || rest.nonEmpty then Some(ptr()) else None)) ++ rest
-        val model = before.flatMap(_.edges) ++ adds
-        nodes.flatMap(_.edges).map(_.edgeId).sorted(using summon[Ordering[GraphId]]) shouldBe
-          model.map(_.edgeId).sorted(using summon[Ordering[GraphId]])
-        nodes.foreach(n => RecordCodec.encodedSize(n) should be <= limit)
-
         val all = nodes.flatMap(_.edges).map(_.edgeId)
         val remove = all.filter(_ => rnd.nextInt(3) == 0).toSet
-        for r <- EdgeListPlanner.planRemovals(nodes, remove) do
-          nodes = nodes.updated(r.index, nodes(r.index).copy(edges = r.remaining))
-        nodes = nodes.zipWithIndex.filter((n, i) => i == 0 || n.edges.nonEmpty).map(_._1)
-        nodes.flatMap(_.edges).map(_.edgeId).toSet shouldBe all.toSet -- remove
+        val adds = Vector.fill(rnd.nextInt(5))(fresh())
+        // Applied as the commit applies it, the list read whole
+        val change = EdgeListPlanner.planListChange(nodes, _ => None, remove, adds, limit)
+        if change.emptied then
+          nodes = Vector()
+        else
+          val kept = nodes.indices.filterNot(change.unlinked.contains).flatMap: i =>
+            change.rewrites.get(i).fold(Vector(nodes(i)))(r => (r.edges +: r.inserted).map(OverflowNode(_, Some(ptr()))))
+          nodes = change.newHeads.map(OverflowNode(_, Some(ptr()))) ++ kept
+        nodes.flatMap(_.edges).map(_.edgeId).toSet shouldBe (all.toSet -- remove) ++ adds.map(_.edgeId)
         nodes.foreach(n => RecordCodec.encodedSize(n) should be <= limit)
+        nodes.drop(1).foreach(_.edges should not be empty)
 
   private def grown(c: EdgeCopy, size: Int): EdgeCopy =
     val value = StoredValue.Inline(ByteString.copyFrom(new Array[Byte](size)))
@@ -150,13 +155,13 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
     def rewrite(c: EdgeCopy) = if changed.contains(c.edgeId) then grown(c, 8) else c
     def rewritten(c: EdgeCopy) = Option.when(changed.contains(c.edgeId))(rewrite(c))
     val add = edge("new")
-    EdgeListPlanner.planListChange(nodes, rewritten, Vector(add), 100000) shouldBe ListChange(
+    EdgeListPlanner.planListChange(nodes, rewritten, Set(), Vector(add), 100000) shouldBe ListChange(
       Map(0 -> NodeRewrite(nodes(0).edges.map(rewrite) :+ add, Vector()),
         2 -> NodeRewrite(nodes(2).edges.map(rewrite), Vector())),
       Vector())
-    EdgeListPlanner.planListChange(nodes, _ => None, Vector(), 100000) shouldBe ListChange(Map(), Vector())
+    EdgeListPlanner.planListChange(nodes, _ => None, Set(), Vector(), 100000) shouldBe ListChange(Map(), Vector())
     // A copy rewritten to the state it had still rewrites its node
-    EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("m1"))(c), Vector(), 100000) shouldBe
+    EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("m1"))(c), Set(), Vector(), 100000) shouldBe
       ListChange(Map(1 -> NodeRewrite(nodes(1).edges, Vector())), Vector())
 
   test("planListChange pushes new heads when the head is full, and splits a node its rewrite overfills"):
@@ -164,17 +169,16 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
     val full = (1 to 5).map(i => edge(f"f$i%03d")).toVector
     val nodes = Vector(OverflowNode(full, Some(ptr())), OverflowNode(Vector(edge("t1")), None))
     val adds = (1 to 3).map(i => edge(f"a$i%03d")).toVector
-    EdgeListPlanner.planListChange(nodes, _ => None, adds, limit) match
-      case ListChange(rewrites, heads) =>
-        rewrites shouldBe Map()
-        heads.flatten shouldBe adds
+    val pushed = EdgeListPlanner.planListChange(nodes, _ => None, Set(), adds, limit)
+    pushed.rewrites shouldBe Map()
+    pushed.newHeads.flatten shouldBe adds
     // Growing one copy of the full head overfills it: it keeps what fits and the rest goes into a node after it
     def rewrite(c: EdgeCopy) = if c.edgeId == gid("f002") then grown(c, 2 * oneEdgeSize) else c
-    EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("f002"))(rewrite(c)), Vector(), limit) match
-      case ListChange(rewrites, heads) =>
-        heads shouldBe Vector()
-        rewrites.keySet shouldBe Set(0)
-        val r = rewrites(0)
-        r.inserted should not be empty
-        (r.edges +: r.inserted).flatten shouldBe full.map(rewrite)
-        checkNodes(r.edges +: r.inserted, limit, linksOn = true)
+    val split = EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("f002"))(rewrite(c)), Set(),
+      Vector(), limit)
+    split.newHeads shouldBe Vector()
+    split.rewrites.keySet shouldBe Set(0)
+    val r = split.rewrites(0)
+    r.inserted should not be empty
+    (r.edges +: r.inserted).flatten shouldBe full.map(rewrite)
+    checkNodes(r.edges +: r.inserted, limit, linksOn = true)

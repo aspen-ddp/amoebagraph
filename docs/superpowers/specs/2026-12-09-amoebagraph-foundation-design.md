@@ -211,7 +211,12 @@ between nodes as it splits). A label's host and tree are created by the first tr
 are kept when the tree empties (my call: removing them would race with concurrent first users; a later cleanup can be
 added).
 
-Inserts into the vertex and edge indexes use `requireDoesNotExist`. Index removals use the per-key checked deletes.
+Inserts into the vertex and edge indexes use `requireDoesNotExist`. A removal does not delete its key from the vertex
+or edge index: it overwrites the value with a tombstone at the key's revision as read, and every reader treats a
+tombstone as no entry (decided in Task 11: a transaction that only creates is unpinned and replay-safe only while a
+key, once inserted, is never absent again). A create over a tombstone overwrites it at the key's revision as read.
+Tombstones may be swept once older than Aspen's transaction horizon (see Backlog). Label tree entries are removed
+with the per-key checked deletes.
 
 ## Graph transactions
 

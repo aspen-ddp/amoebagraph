@@ -2,10 +2,10 @@ package io.github.aspen_ddp.amoebagraph.impl
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, EdgeEnd, GraphId}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
-import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectState}
-import io.github.aspen_ddp.aspen.client.tkvl.DataObjectTKVL
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRefcount}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectState, InvalidObject}
+import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectNodeEncoding, DataObjectTKVL, ListNode, Root}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision}
 
 import java.nio.charset.StandardCharsets
 import scala.concurrent.{ExecutionContext, Future}
@@ -15,6 +15,15 @@ final case class ReadVertex(pointer: DataObjectPointer, state: DataObjectState, 
 
 /** An overflow list node as read */
 final case class ReadNode(pointer: DataObjectPointer, state: DataObjectState, node: OverflowNode)
+
+/** An entry of the vertex or edge index as read, with the revision of its key */
+final case class ReadIndexEntry(entry: IndexEntry, revision: ObjectRevision)
+
+/** An object as read for its deletion */
+final case class ReadObject(pointer: ObjectPointer, revision: ObjectRevision, refcount: ObjectRefcount)
+
+/** A property tree as read for its deletion: its host, every node of every tier, and the stored values it holds */
+final case class ReadTree(host: ReadObject, nodes: Vector[ReadObject], values: Map[String, StoredValue])
 
 /** An edge as read: its outgoing vertex, as read, and that vertex's copy of the edge */
 final case class ReadEdge(outVertex: ReadVertex, copy: EdgeCopy):
@@ -27,15 +36,25 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
 
   private given ExecutionContext = client.clientContext
 
-  /** The pointer the vertex index holds for `id` */
-  def vertexPointer(id: GraphId): Future[Option[DataObjectPointer]] =
-    indexes.tree(IndexKind.Vertex).flatMap(_.get(ObjectReads.idKey(id)))
-      .map(_.map(vs => DataObjectPointer(vs.value.bytes)))
+  /** The entry the vertex index (`IndexKind.Vertex`) or the edge index (`IndexKind.Edge`) holds for `id`, a tombstone
+    * included
+    */
+  def indexEntry(kind: IndexKind, id: GraphId): Future[Option[ReadIndexEntry]] =
+    indexes.tree(kind).flatMap(_.get(ObjectReads.idKey(id)))
+      .map(_.map(vs => ReadIndexEntry(RecordCodec.decodeIndexEntry(vs.value.bytes), vs.revision)))
 
+  /** The pointer the vertex index holds for `id`. None for a removed vertex too */
+  def vertexPointer(id: GraphId): Future[Option[DataObjectPointer]] =
+    indexEntry(IndexKind.Vertex, id).map(_.flatMap(_.entry.live))
+
+  /** The vertex, None if there is none. A vertex removed between the index read and the object read is read as the
+    * index then has it
+    */
   def vertex(id: GraphId): Future[Option[ReadVertex]] =
-    vertexPointer(id).flatMap:
-      case None => Future.successful(None)
-      case Some(ptr) => readVertex(ptr).map(Some(_))
+    ObjectReads.rereadOnRemoval:
+      vertexPointer(id).flatMap:
+        case None => Future.successful(None)
+        case Some(ptr) => readVertex(ptr).map(Some(_))
 
   def readVertex(ptr: DataObjectPointer): Future[ReadVertex] =
     client.read(ptr).map(state => ReadVertex(ptr, state, RecordCodec.decodeVertex(state.data.getByteArray)))
@@ -89,16 +108,53 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
     indexes.tree(kind).flatMap(_.get(ObjectReads.labelKey(label)))
       .map(_.map(vs => KeyValueObjectPointer(vs.value.bytes)))
 
-  /** The pointer of the edge's outgoing vertex, which the edge index holds for `id` */
+  /** The pointer of the edge's outgoing vertex, which the edge index holds for `id`. None for a removed edge too */
   def edgeOutPointer(id: GraphId): Future[Option[DataObjectPointer]] =
-    indexes.tree(IndexKind.Edge).flatMap(_.get(ObjectReads.idKey(id)))
-      .map(_.map(vs => DataObjectPointer(vs.value.bytes)))
+    indexEntry(IndexKind.Edge, id).map(_.flatMap(_.entry.live))
 
-  /** The edge, found through the edge index in its outgoing vertex. None if either holds no such edge */
+  /** The edge, found through the edge index in its outgoing vertex. None if either holds no such edge. An edge removed
+    * while it is read is read as the index then has it
+    */
   def edge(id: GraphId): Future[Option[ReadEdge]] =
-    edgeOutPointer(id).flatMap:
-      case None => Future.successful(None)
-      case Some(ptr) => edgeAt(ptr, id)
+    ObjectReads.rereadOnRemoval:
+      edgeOutPointer(id).flatMap:
+        case None => Future.successful(None)
+        case Some(ptr) => edgeAt(ptr, id)
+
+  /** The property tree hosted at `host`, read whole for its deletion: the host, and every node of every tier, each
+    * tier walked from its leftmost node along its links, so that a node a split has not yet entered in the tier above
+    * is found too
+    */
+  def readTree(host: KeyValueObjectPointer): Future[ReadTree] =
+    def readObject(n: ListNode) = ReadObject(n.pointer, n.revision, n.refcount)
+    for
+      kvos <- client.read(host)
+      root = Root(client, kvos.contents(Indexes.RootKey).value.bytes)
+      nodes <- root.orootObject match
+        case None => Future.successful(Vector())
+        case Some(p) => readTreeNode(p, root).flatMap(readTiers(_, root.tier, root))
+    yield
+      val values = nodes.collect { case (0, n) => n }.flatMap(_.entries)
+        .map((k, v) => PropertyTree.property(k) -> PropertyTree.storedValue(v))
+      ReadTree(ReadObject(host, kvos.revision, kvos.refcount), nodes.map(n => readObject(n._2)), values.toMap)
+
+  private def readTreeNode(p: ObjectPointer, root: Root): Future[ListNode] =
+    DataObjectNodeEncoding.read(client, p, Key.AbsoluteMinimum, root.ordering, "AmoebaGraph property tree removal")
+
+  /** Every node of `tier` and the tiers below it, each with its tier, starting from the tier's leftmost node */
+  private def readTiers(leftmost: ListNode, tier: Int, root: Root): Future[Vector[(Int, ListNode)]] =
+    def along(node: ListNode): Future[Vector[ListNode]] = node.link match
+      case None => Future.successful(Vector(node))
+      case Some(link) => readTreeNode(link.pointer, root).flatMap(along).map(node +: _)
+    along(leftmost).flatMap: nodes =>
+      val here = nodes.map(tier -> _)
+      if tier == 0 then
+        Future.successful(here)
+      else
+        leftmost.get(Key.AbsoluteMinimum) match
+          case None => Future.failed(IllegalStateException(s"tier $tier of a property tree has no leftmost entry"))
+          case Some(down) =>
+            readTreeNode(ObjectPointer(down.bytes), root).flatMap(readTiers(_, tier - 1, root)).map(here ++ _)
 
   /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge. An overflow list
     * is read only as far as the node holding the edge
@@ -147,6 +203,18 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
       Edge.adjacent(record.id, out.map(ObjectReads.end), in.map(ObjectReads.end), direction, labels)
 
 object ObjectReads:
+  /** How many times a read that ran into a deleted object starts over from the index */
+  val MaxRereads = 3
+
+  /** Runs `read`, again from the start when it fails because an object it read through the index was deleted: the
+    * vertex or edge was removed meanwhile, and the index now says so
+    */
+  def rereadOnRemoval[A](read: => Future[A])(using ExecutionContext): Future[A] =
+    def attempt(n: Int): Future[A] =
+      Future.delegate(read).recoverWith:
+        case _: InvalidObject if n < MaxRereads => attempt(n + 1)
+    attempt(1)
+
   /** The key of an id in the vertex and edge indexes and in label trees */
   def idKey(id: GraphId): Key = Key(id.bytes.toByteArray)
 

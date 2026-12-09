@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{IdAlreadyInUse, IdTooLarge, LabelTooLarge, PropertyKeyTooLarge, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.IndexKind
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, CommitLoop, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.records.{PropertySet, StoredValue}
+import io.github.aspen_ddp.amoebagraph.impl.records.{PropertySet, RecordCodec, StoredValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 
 import java.util.UUID
@@ -65,7 +65,9 @@ class VertexSuite extends GraphTestSuite:
       entry <- tree.get(Key(id("a").bytes.toByteArray))
       vertexEntry <- db.indexes.tree(IndexKind.Vertex).flatMap(_.get(Key(id("a").bytes.toByteArray)))
     yield
-      entry.map(_.value.bytes.toList) should be(vertexEntry.map(_.value.bytes.toList))
+      // The label tree holds the pointer the vertex index entry holds
+      entry.map(_.value.bytes.toList) should be(vertexEntry.map: vs =>
+        RecordCodec.decodeIndexEntry(vs.value.bytes).live.get.toArray.toList)
       entry should not be empty
 
   atest("property sets and removes are visible after commit"):

@@ -26,6 +26,16 @@ object RecordCodec:
   def encodedSize(entries: Map[String, StoredValue]): Int = entriesToPb(entries).serializedSize
   def decodeEntries(a: Array[Byte]): Map[String, StoredValue] = entriesFromPb(pb.PropertyEntries.parseFrom(a))
 
+  def encode(e: IndexEntry): Array[Byte] = (e match
+    case IndexEntry.Live(p) => pb.IndexEntry(pb.IndexEntry.Value.Pointer(bytes(p.toArray)))
+    case IndexEntry.Removed(token) => pb.IndexEntry(pb.IndexEntry.Value.Removed(pb.IndexEntry.Removed(uuidToBytes(token))))
+  ).toByteArray
+
+  def decodeIndexEntry(a: Array[Byte]): IndexEntry = pb.IndexEntry.parseFrom(a).value match
+    case pb.IndexEntry.Value.Pointer(p) => IndexEntry.Live(DataObjectPointer(p.toByteArray))
+    case pb.IndexEntry.Value.Removed(r) => IndexEntry.Removed(uuidFromBytes(r.token))
+    case pb.IndexEntry.Value.Empty => throw IllegalArgumentException("IndexEntry has no value")
+
   def encodeValue(v: StoredValue): Array[Byte] = valueToPb(v).toByteArray
   def encodedSize(v: StoredValue): Int = valueToPb(v).serializedSize
   def decodeValue(a: Array[Byte]): StoredValue = valueFromPb(pb.StoredValue.parseFrom(a))

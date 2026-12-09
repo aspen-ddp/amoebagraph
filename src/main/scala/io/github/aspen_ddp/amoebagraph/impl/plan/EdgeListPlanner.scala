@@ -24,11 +24,6 @@ enum ListPlan:
     */
   case PushHeads(oldHead: Vector[EdgeCopy], newHeads: Vector[Vector[EdgeCopy]])
 
-/** A node of an overflow list that loses edges. `unlink` is true for an emptied node other than the head, which its
-  * predecessor must then skip. An emptied head is kept as an empty head; the caller drops the list only when every node is empty.
-  */
-final case class NodeRemoval(index: Int, remaining: Vector[EdgeCopy], unlink: Boolean)
-
 /** A node of an overflow list whose contents change. When they no longer fit in it, it keeps the first of them and
   * `inserted` are new nodes, in order, linked after it and in front of its old `next`
   */
@@ -36,10 +31,16 @@ final case class NodeRewrite(edges: Vector[EdgeCopy], inserted: Vector[Vector[Ed
 
 /** A change to one overflow list.
   *
-  * @param rewrites the nodes whose contents change, by their index in the nodes planned from (0 is the head)
+  * @param rewrites the nodes rewritten, by their index in the nodes planned from (0 is the head): those whose contents
+  *                 change, and the predecessor of each unlinked node, which then links past it. Each links to its
+  *                 `inserted` nodes, then to the next node not unlinked
   * @param newHeads new nodes pushed in front of the head, head first; the last of them links to the old head
+  * @param unlinked the nodes other than the head that the change empties. They are deleted
+  * @param emptied the change leaves the list without a single edge: every node, the head included, is deleted and the
+  *                list has no head. Then there is nothing else in the change
   */
-final case class ListChange(rewrites: Map[Int, NodeRewrite], newHeads: Vector[Vector[EdgeCopy]])
+final case class ListChange(rewrites: Map[Int, NodeRewrite], newHeads: Vector[Vector[EdgeCopy]],
+                            unlinked: Set[Int] = Set(), emptied: Boolean = false)
 
 object EdgeListPlanner:
 
@@ -72,21 +73,27 @@ object EdgeListPlanner:
         case Some(h) => ListPlan.PushHeads(h.edges, pack(adds, objectLimit))
         case None    => ListPlan.PushHeads(Vector(), pack(adds, objectLimit))
 
-  /** Plans a change to an overflow list: the copies `rewrite` gives a new state are rewritten in the nodes read, then
-    * `adds` are inserted at the head as `planHeadInsert` does. Every node changes at most once, so a head that both
-    * holds a rewritten copy and receives adds is one rewrite. A node holding a rewritten copy is rewritten even when
-    * the copy's new state is the one it had, as a vertex holding one is: the write is what pins the transaction.
+  /** Plans a change to an overflow list: the copies in `remove` are removed and those `rewrite` gives a new state are
+    * rewritten, in the nodes read, then `adds` are inserted at the head as `planHeadInsert` does. Every node changes at
+    * most once, so a head that both holds a rewritten copy and receives adds is one rewrite, and a node that loses
+    * copies and precedes an unlinked node is one rewrite. A node holding a rewritten copy is rewritten even when the
+    * copy's new state is the one it had, as a vertex holding one is: the write is what pins the transaction.
     *
-    * @param nodes the nodes read, head first: a prefix of the list holding every copy `rewrite` gives a new state, and
-    *              the head when there are adds
+    * A node other than the head that the removals empty is unlinked: its predecessor (the nearest node before it that
+    * stays) links past it. An emptied head stays, so that a vertex whose list holds edges always has its head, which
+    * an add may write alone. Only when the list is read to its end and is left without an edge is it `emptied`.
+    *
+    * @param nodes the nodes read, head first: a prefix of the list holding every copy `rewrite` gives a new state and
+    *              every copy in `remove`, and the head when there are adds
     * @param rewrite the new state of each copy rewritten, None for one left as it is
     */
-  def planListChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy], adds: Vector[EdgeCopy],
-                     objectLimit: Int): ListChange =
-    val rewrites = nodes.zipWithIndex.flatMap: (node, index) =>
-      val rewritten = node.edges.map(rewrite)
-      val edges = node.edges.zip(rewritten).map((old, now) => now.getOrElse(old))
-      if rewritten.forall(_.isEmpty) then
+  def planListChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId],
+                     adds: Vector[EdgeCopy], objectLimit: Int): ListChange =
+    val changed = nodes.zipWithIndex.flatMap: (node, index) =>
+      val kept = node.edges.filterNot(e => remove.contains(e.edgeId))
+      val rewritten = kept.map(rewrite)
+      val edges = kept.zip(rewritten).map((old, now) => now.getOrElse(old))
+      if kept.size == node.edges.size && rewritten.forall(_.isEmpty) then
         None
       else if RecordCodec.encodedSize(node.copy(edges = edges)) <= objectLimit then
         Some(index -> NodeRewrite(edges, Vector()))
@@ -94,24 +101,26 @@ object EdgeListPlanner:
         val packed = pack(edges, objectLimit)
         Some(index -> NodeRewrite(packed.head, packed.tail))
     .toMap
-    // The head as rewritten: when it was split, it links to a node not allocated yet
-    val head = nodes.headOption.map: h =>
-      rewrites.get(0).fold(h): r =>
-        OverflowNode(r.edges, if r.inserted.nonEmpty then Some(ReservedPointer.value) else h.next)
-    planHeadInsert(head, adds, objectLimit) match
-      case ListPlan.Unchanged => ListChange(rewrites, Vector())
-      case ListPlan.RewriteHead(edges) =>
-        ListChange(rewrites + (0 -> NodeRewrite(edges, rewrites.get(0).fold(Vector())(_.inserted))), Vector())
-      case ListPlan.PushHeads(_, newHeads) => ListChange(rewrites, newHeads)
-
-  /** Plans the removal of edges from a list. `nodes` is the list head first. Nodes that lose nothing have no entry. */
-  def planRemovals(nodes: Vector[OverflowNode], remove: Set[GraphId]): Vector[NodeRemoval] =
-    nodes.zipWithIndex.flatMap: (node, index) =>
-      val remaining = node.edges.filterNot(e => remove.contains(e.edgeId))
-      if remaining.size == node.edges.size then
-        None
-      else
-        Some(NodeRemoval(index, remaining, index > 0 && remaining.isEmpty))
+    def emptyAfter(index: Int) = changed.get(index).fold(nodes(index).edges.isEmpty)(_.edges.isEmpty)
+    val readToEnd = nodes.lastOption.exists(_.next.isEmpty)
+    if adds.isEmpty && readToEnd && nodes.indices.forall(emptyAfter) then
+      ListChange(Map(), Vector(), nodes.indices.drop(1).toSet, emptied = true)
+    else
+      val unlinked = changed.keySet.filter(i => i > 0 && changed(i).edges.isEmpty)
+      // The predecessor of each unlinked node links past it, so it is rewritten even when its contents stay
+      val relinked = unlinked.map(i => (i - 1 to 0 by -1).find(j => !unlinked.contains(j)).get)
+      val rewrites = (changed -- unlinked) ++
+        relinked.filterNot(changed.contains).map(j => j -> NodeRewrite(nodes(j).edges, Vector()))
+      // The head as rewritten: when it was split, it links to a node not allocated yet
+      val head = nodes.headOption.map: h =>
+        rewrites.get(0).fold(h): r =>
+          OverflowNode(r.edges, if r.inserted.nonEmpty then Some(ReservedPointer.value) else h.next)
+      planHeadInsert(head, adds, objectLimit) match
+        case ListPlan.Unchanged => ListChange(rewrites, Vector(), unlinked)
+        case ListPlan.RewriteHead(edges) =>
+          ListChange(rewrites + (0 -> NodeRewrite(edges, rewrites.get(0).fold(Vector())(_.inserted))), Vector(),
+            unlinked)
+        case ListPlan.PushHeads(_, newHeads) => ListChange(rewrites, newHeads, unlinked)
 
   /** Packs edges, in order, into nodes that each encode within the limit. Every node is measured as if it had a `next`
     * pointer, which is exact for all but the last node of a list and conservative for the last. A single edge too large

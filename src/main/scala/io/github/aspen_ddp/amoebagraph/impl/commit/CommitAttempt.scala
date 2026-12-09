@@ -1,15 +1,13 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
-import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse
-import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, ObjectReads, PropertyTree, ReadNode}
+import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, PropertyTree, ReadIndexEntry, ReadNode}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
-import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -25,20 +23,26 @@ import scala.concurrent.{ExecutionContext, Future}
   *                         after such an attempt an add finds its own vertex or edge and fails `IdAlreadyInUse`
   * @param afterPlan run between planning and staging; tests use it to commit a racing transaction there
   * @param afterEdgeReads run inside planning, once the edges are read (`AttemptPlanner`); for tests too
+  * @param maxObjectsPerRemoval the most objects the removal of one vertex may touch; above it the removal fails
+  *                             `VertexTooLargeToDelete` (`AttemptPlanner.removalSize`). Tests lower it
   */
 class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
                     afterPlan: () => Future[Unit] = () => Future.unit,
-                    afterEdgeReads: () => Future[Unit] = () => Future.unit):
+                    afterEdgeReads: () => Future[Unit] = () => Future.unit,
+                    maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval):
 
   private val client = db.client
   private val reads = db.reads
+  private val indexes = IndexStaging(db)
   private given ExecutionContext = client.clientContext
+
+  import CommitAttempt.sequentially
 
   /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse` */
   def run(): Future[AttemptOutcome] =
     val attempt =
       for
-        planned <- new AttemptPlanner(db, ops, afterEdgeReads).plan()
+        planned <- new AttemptPlanner(db, ops, maxObjectsPerRemoval, afterEdgeReads).plan()
         _ <- afterPlan()
         _ <- commit(planned)
       yield ()
@@ -46,6 +50,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       case _: TransactionAborted => AttemptOutcome.Collision
       case _: TransactionOutcomeUnknown => AttemptOutcome.Unknown
       case _: Collided => AttemptOutcome.Collision
+      // An object read through an index or a list was deleted since: a removal raced the reads
+      case _: InvalidObject => AttemptOutcome.Collision
 
   private def commit(plan: AttemptPlan): Future[Unit] =
     val tx = client.newTransaction()
@@ -57,15 +63,19 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // Operations that change nothing (removing an absent key) stage nothing, and there is nothing to commit
         Future.unit
       else
-        // Writes to existing objects pin the transaction. One that only creates vertices, and edges between them, has
-        // no pin, as Aspen counts neither allocations nor DoesNotExist inserts. Its replay is still refused, twice
-        // over: it allocates every vertex it creates, and a replayed allocation over an object that exists fails
-        // ObjectExists (Aspen's Tx.objectLoaded, transaction-requirements 9.4); and it inserts each id into the vertex
-        // or edge index under DoesNotExist. Both arguments lapse once vertices can be deleted: vertex removal must
-        // revisit this
+        // Writes to existing objects pin the transaction, and so do removals: each deletion bumps its object's version
+        // at the revision read, and each index entry is overwritten at its key's revision. One that only creates
+        // vertices, and edges between them, has no pin, as Aspen counts neither allocations nor DoesNotExist inserts.
+        // Its replay is still refused: it inserts each id into the vertex or edge index under DoesNotExist, and a key
+        // once in those indexes never leaves them. Removing a vertex or edge overwrites its entry with a tombstone
+        // rather than deleting the key, so a delayed replay of a create finds the key held, live or tombstone, and
+        // aborts, even after what it created was removed. A create over a tombstone is not such a transaction: it
+        // overwrites the tombstone at the key's revision as read, which pins it. (The allocation of each new vertex is
+        // no argument once objects are deleted.) Tombstones may go only past Aspen's transaction horizon: see
+        // Backlog.txt, "Sweeping index tombstones"
         if !plan.writesExisting then
-          tx.replaySafe("only creates vertices and edges between them: a replayed allocation of each new vertex " +
-            "fails ObjectExists, and each id is inserted into the vertex or edge index under DoesNotExist")
+          tx.replaySafe("only creates vertices and edges between them, each id inserted into the vertex or edge " +
+            "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again")
         tx.commit().map(_ => ())
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
@@ -73,6 +83,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   private def stage(plan: AttemptPlan)(using Transaction): Future[Unit] =
     val created = plan.vertices.filter(_.change.created.isDefined).map(_.change.id)
     val newEdges = plan.edges.flatMap(_.change.created)
+    val removedVertices = plan.vertices.flatMap(_.removal)
+    val removedEdges = plan.edges.flatMap(_.removal)
+    def indexWrite(id: GraphId, index: Option[ReadIndexEntry], entry: IndexEntry) =
+      IndexStaging.IndexWrite(id, entry, index.map(_.revision))
     for
       // Pointers first, so that every object written below can hold any new vertex's pointer
       newPointers <- sequentially(created)(id => Allocation.allocateFirst(db.nodeAllocator).map(id -> _))
@@ -80,20 +94,42 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       // Each edge's properties are stored once; both copies refer to the same large values or tree
       edgeProps <- sequentially(plan.edges)(e => stageProperties(e.props).map(e.change.id -> _))
       copyProps = edgeProps.filter((id, _) => plan.edges.exists(e => e.change.id == id && e.writesCopies)).toMap
+      // What removed vertices and edges own goes with them; an edge's, shared by its copies, once
+      _ = removedVertices.foreach(deleteVertex)
+      _ = removedEdges.foreach(r => deleteOwned(r.props))
       _ <- sequentially(plan.vertices)(v => stageVertex(v, pointers, copyProps))
-      _ <- stageIdIndex(IndexKind.Vertex, newPointers)
-      _ <- stageIdIndex(IndexKind.Edge, newEdges.map(e => e.id -> pointers(e.outId)))
-      _ <- stageLabels(IndexKind.VertexLabel, plan.vertexLabelHosts,
-        plan.vertices.flatMap(v => v.change.created.map(l => (l, v.change.id, pointers(v.change.id)))))
+      // A created id's entry holds its pointer; a removed id's that is not created again, a tombstone
+      _ <- indexes.stageIdIndex(IndexKind.Vertex, plan.vertices.filter(_.writesIndex).map: v =>
+        indexWrite(v.change.id, v.index,
+          if v.change.created.isDefined then IndexEntry.Live(pointers(v.change.id)) else IndexEntry.Removed(token)))
+      _ <- indexes.stageIdIndex(IndexKind.Edge, plan.edges.filter(_.writesIndex).map: e =>
+        indexWrite(e.change.id, e.index,
+          e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId)))))
+      _ <- indexes.stageLabels(IndexKind.VertexLabel, plan.vertexLabelHosts,
+        plan.vertices.flatMap(v => v.change.created.map(l => (l, v.change.id, pointers(v.change.id)))),
+        removedVertices.map(r => (r.read.record.label, r.id)))
       // An edge's label tree entry holds its outgoing vertex's pointer
-      _ <- stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts, newEdges.map(e => (e.label, e.id, pointers(e.outId))))
+      _ <- indexes.stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts,
+        newEdges.map(e => (e.label, e.id, pointers(e.outId))), removedEdges.map(r => (r.edge.label, r.edge.id)))
       _ <- confirmTreeReads(plan.treeWrites)
     yield ()
 
+  /** Deletes a removed vertex, its overflow nodes and what its properties hold, each at its revision as read */
+  private def deleteVertex(r: VertexRemoval)(using Transaction): Unit =
+    Allocation.deleteAt(r.read.pointer, r.read.state.revision, r.read.state.refcount)
+    r.nodes.foreach(n => Allocation.deleteAt(n.pointer, n.state.revision, n.state.refcount))
+    deleteOwned(r.props)
+
+  /** Deletes a property tree's host and nodes at their revisions as read, and the large values */
+  private def deleteOwned(owned: OwnedObjects)(using Transaction): Unit =
+    owned.tree.foreach(t => (t.host +: t.nodes).foreach(o => Allocation.deleteAt(o.pointer, o.revision, o.refcount)))
+    owned.large.foreach((ptr, refcount) => Allocation.delete(ptr, refcount))
+
   /** Writes the vertex once with every change of the transaction to it: its properties, the copies of edges added to
-    * it, and its copies of edges whose embedded properties change. Copies in overflow lists are written into the list
-    * nodes instead, each node once, and the vertex is written only when a list gets a new head or its properties change
-    * outside a tree.
+    * it, the copies removed from it, and its copies of edges whose embedded properties change. Copies in overflow
+    * lists are written into the list nodes instead, each node once, and the vertex is written only when a list gets a
+    * new head or loses all of its nodes, or its properties change outside a tree. A vertex the transaction removes
+    * (`deleteVertex`), and does not create again, is not written.
     *
     * @param copyProps the property set of each edge whose copies are written
     */
@@ -112,61 +148,80 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       v.existing match
         case None => Allocation.writeAllocated(pointers(v.change.id), content)
         case Some(rv) => tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(content))
-    for
-      properties <- stageProperties(v.props)
-      _ <- (v.out, v.in) match
-        case (CopiesRead.Listed(outHead, outNodes), CopiesRead.Listed(inHead, inNodes)) =>
-          val rv = v.existing.get
-          for
-            newOut <- stageList(outHead, outNodes, addOut, rewritten)
-            newIn <- stageList(inHead, inNodes, addIn, rewritten)
-          yield
-            if propsInVertex || newOut.isDefined || newIn.isDefined then
-              val edges = EdgeSet.Overflow(newOut.orElse(outHead), newIn.orElse(inHead))
-              write(rv.record.copy(properties = properties, edges = edges))
-        case (out, in) =>
-          val rewritesCopies = (out.copies ++ in.copies).exists(c => copyProps.contains(c.edgeId))
-          if v.existing.isDefined && !rewritesCopies && !v.change.addsEdges && !propsInVertex then
-            Future.unit
-          else
-            val base = v.existing match
-              case Some(rv) => rv.record.copy(properties = properties)
-              case None => VertexRecord(v.change.id, v.change.created.get, properties,
-                EdgeSet.Embedded(Vector(), Vector()), token)
-            val adds = EdgeChanges(addOut, addIn, Set(), Set())
-            EdgeListPlanner.planEmbedded(base, out.copies.map(rewrite), in.copies.map(rewrite), adds,
-              db.limits.objectLimit) match
-              case EmbeddedPlan.StayEmbedded(newOut, newIn) =>
-                write(base.copy(edges = EdgeSet.Embedded(newOut, newIn)))
-                Future.unit
-              case EmbeddedPlan.MoveToOverflow(outNodes, inNodes) =>
-                // Every node is new; the vertex holds the heads, and each node the pointer of the next
-                for
-                  outHead <- newNodes(outNodes, None)
-                  inHead <- newNodes(inNodes, None)
-                yield
-                  write(base.copy(edges = EdgeSet.Overflow(outHead, inHead)))
-    yield ()
+    if v.existing.isEmpty && v.change.created.isEmpty then
+      Future.unit
+    else
+      for
+        properties <- stageProperties(v.props)
+        _ <- (v.out, v.in) match
+          case (CopiesRead.Listed(outHead, outNodes), CopiesRead.Listed(inHead, inNodes)) =>
+            val rv = v.existing.get
+            for
+              newOut <- stageList(outHead, outNodes, addOut, rewritten, v.change.removeOut)
+              newIn <- stageList(inHead, inNodes, addIn, rewritten, v.change.removeIn)
+            yield
+              if propsInVertex || newOut.isDefined || newIn.isDefined then
+                val (out, in) = (newOut.getOrElse(outHead), newIn.getOrElse(inHead))
+                // A vertex left with no list at all goes back to (empty) embedded edges
+                val edges = if out.isEmpty && in.isEmpty then EdgeSet.Embedded(Vector(), Vector())
+                            else EdgeSet.Overflow(out, in)
+                write(rv.record.copy(properties = properties, edges = edges))
+          case (out, in) =>
+            val rewritesCopies = (out.copies ++ in.copies).exists(c => copyProps.contains(c.edgeId))
+            if v.existing.isDefined && !rewritesCopies && !v.change.addsEdges && !v.change.removesCopies &&
+              !propsInVertex then
+              Future.unit
+            else
+              val base = v.existing match
+                case Some(rv) => rv.record.copy(properties = properties)
+                case None => VertexRecord(v.change.id, v.change.created.get, properties,
+                  EdgeSet.Embedded(Vector(), Vector()), token)
+              val changes = EdgeChanges(addOut, addIn, v.change.removeOut, v.change.removeIn)
+              EdgeListPlanner.planEmbedded(base, out.copies.map(rewrite), in.copies.map(rewrite), changes,
+                db.limits.objectLimit) match
+                case EmbeddedPlan.StayEmbedded(newOut, newIn) =>
+                  write(base.copy(edges = EdgeSet.Embedded(newOut, newIn)))
+                  Future.unit
+                case EmbeddedPlan.MoveToOverflow(outNodes, inNodes) =>
+                  // Every node is new; the vertex holds the heads, and each node the pointer of the next
+                  for
+                    outHead <- newNodes(outNodes, None)
+                    inHead <- newNodes(inNodes, None)
+                  yield
+                    write(base.copy(edges = EdgeSet.Overflow(outHead, inHead)))
+      yield ()
 
-  /** Stages one overflow list's change: its copies rewritten and `adds` inserted at the head. Each node read is
-    * written at most once, at the revision read, and new nodes are linked in the same transaction. Returns the new head
-    * when new heads were pushed in front of `head`, for the vertex to hold
+  /** Stages one overflow list's change: the copies in `remove` removed, others rewritten, and `adds` inserted at the
+    * head (`EdgeListPlanner.planListChange`). Each node read is written or deleted at most once, at the revision read,
+    * and new nodes are linked in the same transaction. A node emptied by the removals is deleted and its predecessor
+    * links past it. Returns the head the vertex must now hold, when it changes: the first of the new heads pushed in
+    * front of `head`, or None when the list is left with no edge and every node of it is deleted
     *
     * @param nodes the list's nodes as read, head first
     */
   private def stageList(head: Option[DataObjectPointer], nodes: Vector[ReadNode], adds: Vector[EdgeCopy],
-                        rewrite: EdgeCopy => Option[EdgeCopy])
-                       (using tx: Transaction): Future[Option[DataObjectPointer]] =
-    val change = EdgeListPlanner.planListChange(nodes.map(_.node), rewrite, adds, db.limits.objectLimit)
-    for
-      _ <- sequentially(change.rewrites.toVector.sortBy(_._1)): (index, r) =>
-        val rn = nodes(index)
-        // A node that no longer holds its contents links to the new nodes holding the rest, which link to its old next
-        newNodes(r.inserted, rn.node.next).map: next =>
-          tx.overwrite(rn.pointer, rn.state.revision, DataBuffer(RecordCodec.encode(OverflowNode(r.edges, next))))
-      newHead <- newNodes(change.newHeads, head)
-    yield
-      if change.newHeads.isEmpty then None else newHead
+                        rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId])
+                       (using tx: Transaction): Future[Option[Option[DataObjectPointer]]] =
+    def delete(rn: ReadNode) = Allocation.deleteAt(rn.pointer, rn.state.revision, rn.state.refcount)
+    val change = EdgeListPlanner.planListChange(nodes.map(_.node), rewrite, remove, adds, db.limits.objectLimit)
+    if change.emptied then
+      nodes.foreach(delete)
+      Future.successful(Some(None))
+    else
+      // The node a rewritten node links to: the next node read that stays, or where the nodes read end
+      def successor(index: Int): Option[DataObjectPointer] =
+        nodes.indices.find(j => j > index && !change.unlinked.contains(j)).map(nodes(_).pointer)
+          .orElse(nodes.last.node.next)
+      for
+        _ <- sequentially(change.rewrites.toVector.sortBy(_._1)): (index, r) =>
+          val rn = nodes(index)
+          // A node that no longer holds its contents links to the new nodes holding the rest, which link on
+          newNodes(r.inserted, successor(index)).map: next =>
+            tx.overwrite(rn.pointer, rn.state.revision, DataBuffer(RecordCodec.encode(OverflowNode(r.edges, next))))
+        _ = change.unlinked.foreach(i => delete(nodes(i)))
+        newHead <- newNodes(change.newHeads, head)
+      yield
+        if change.newHeads.isEmpty then None else Some(newHead)
 
   /** Allocates a chain of new nodes holding `contents` in order, the last linking to `last`. Returns the first's
     * pointer, or `last` when there are none: the caller stores it in the same transaction
@@ -213,42 +268,6 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         db.nodeAllocator.allocateDataObject(DataBuffer(b.toByteArray)).map(p => k -> StoredValue.Large(p, b.size))
     .map(_.toMap)
 
-  /** Inserts new ids into the vertex or edge index. An id taken since it was read fails `IdAlreadyInUse` */
-  private def stageIdIndex(kind: IndexKind, entries: Vector[(GraphId, DataObjectPointer)])
-                          (using Transaction): Future[Unit] =
-    if entries.isEmpty then
-      Future.unit
-    else
-      val inserts = entries.toList.map: (id, p) =>
-        TKVLInsert(ObjectReads.idKey(id), Value(p.toArray), requireDoesNotExist = true)
-      db.indexes.tree(kind).flatMap(_.prepareUpdates(inserts, Nil)).recoverWith:
-        case e: KeyAlreadyExists => Future.failed(IdAlreadyInUse(GraphId(ByteString.copyFrom(e.key.bytes))))
-
-  /** Inserts each new id into its label's tree, creating the tree of a label used for the first time. A label
-    * another transaction used first since it was read is a collision: the next attempt finds its tree
-    *
-    * @param kind the vertex or edge label index
-    * @param entries the label, id and pointer of each new vertex or edge
-    */
-  private def stageLabels(kind: IndexKind, hosts: Map[String, Option[KeyValueObjectPointer]],
-                          entries: Vector[(String, GraphId, DataObjectPointer)])(using Transaction): Future[Unit] =
-    val byLabel = entries.groupMap(_._1)(e => ObjectReads.idKey(e._2) -> Value(e._3.toArray))
-
-    sequentially(byLabel.toVector): (label, labelEntries) =>
-      hosts(label) match
-        case Some(host) =>
-          val inserts = labelEntries.toList.map((k, v) => TKVLInsert(k, v))
-          db.indexes.labelTree(host).flatMap(_.prepareUpdates(inserts, Nil)).map(_ => None)
-        case None =>
-          db.indexes.newLabelHost(labelEntries.toMap).map: host =>
-            Some(TKVLInsert(ObjectReads.labelKey(label), Value(host.toArray), requireDoesNotExist = true))
-    .flatMap: newLabels =>
-      if newLabels.flatten.isEmpty then
-        Future.unit
-      else
-        db.indexes.tree(kind).flatMap(_.prepareUpdates(newLabels.flatten.toList, Nil)).recoverWith:
-          case _: KeyAlreadyExists => Future.failed(Collided("a label's first use lost to another transaction's"))
-
   /** Binds each property tree write, of a vertex's tree or an edge's shared tree, to the values its plan read.
     *
     * `prepareUpdates` writes each tree node at the revision it reads itself, after the plan's reads. So the changed keys
@@ -265,7 +284,16 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           throw Collided("a property tree changed after the plan read it"))
     .map(_ => ())
 
+object CommitAttempt:
+
+  /** The most objects the removal of one vertex may touch (`AttemptPlanner.removalSize`): the vertex's objects, its
+    * edges' objects and index entries, and each neighbour's object holding a copy. Removing a vertex with more fails
+    * `VertexTooLargeToDelete` rather than building a transaction too large to commit (durable removal of such
+    * vertices is in Backlog.txt)
+    */
+  val MaxObjectsPerRemoval: Int = 1000
+
   /** Runs `f` on each element in turn: a transaction is built by one caller at a time */
-  private def sequentially[A, B](as: Vector[A])(f: A => Future[B]): Future[Vector[B]] =
+  private[commit] def sequentially[A, B](as: Vector[A])(f: A => Future[B])(using ExecutionContext): Future[Vector[B]] =
     as.foldLeft(Future.successful(Vector.empty[B])): (acc, a) =>
       acc.flatMap(bs => f(a).map(bs :+ _))

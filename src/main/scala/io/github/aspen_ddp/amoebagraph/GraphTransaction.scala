@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdTooLarge, LabelTooLarge, PropertyKeyTooLarge, PropertyValueTooLarge, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.ObjectReads
 import io.github.aspen_ddp.amoebagraph.impl.commit.{CommitAttempt, CommitLoop, EdgeChange, Operation, VertexChange}
-import io.github.aspen_ddp.amoebagraph.impl.records.{PropertySet, VertexRecord}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, VertexRecord}
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -43,6 +43,15 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     checkKey(key)
     buffer(Operation.RemoveVertexProperty(id, key))
 
+  /** Removes the vertex and every edge it has at this point of the transaction: their copies in its neighbours, their
+    * index entries, property trees and large values, and the vertex's own. The id may be used again, in this
+    * transaction too. `commit` fails `VertexTooLargeToDelete` if that would touch more objects than one transaction
+    * may (`CommitAttempt.MaxObjectsPerRemoval`)
+    */
+  def removeVertex(id: GraphId): Unit =
+    checkId(id)
+    buffer(Operation.RemoveVertex(id))
+
   /** Adds an edge from vertex `outId` to vertex `inId`. Edge ids are apart from vertex ids: an edge may have the id of
     * a vertex
     */
@@ -64,6 +73,11 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     checkId(id)
     checkKey(key)
     buffer(Operation.RemoveEdgeProperty(id, key))
+
+  /** Removes the edge: both copies, its index entries, its property tree and its large values */
+  def removeEdge(id: GraphId): Unit =
+    checkId(id)
+    buffer(Operation.RemoveEdge(id))
 
   /** Commits every buffered write, retrying collisions with other transactions up to `maxAttempts` attempts in all */
   def commit(maxAttempts: Int = 10): Future[Unit] =
@@ -101,7 +115,9 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     for
       v <- existingView(vertexId)
       (out, in) <- v.committed.fold(Future.successful((Vector(), Vector())))(db.reads.edgeCopies(_, direction))
-      edges = Edge.adjacent(vertexId, out.map(ObjectReads.end) ++ v.addOut, in.map(ObjectReads.end) ++ v.addIn,
+      kept = (copies: Vector[EdgeCopy], removed: Set[GraphId]) =>
+        copies.filterNot(c => removed.contains(c.edgeId)).map(ObjectReads.end)
+      edges = Edge.adjacent(vertexId, kept(out, v.removeOut) ++ v.addOut, kept(in, v.removeIn) ++ v.addIn,
         direction, labels)
       _ <- Edge.foreachInTurn(edges)(fn)
     yield ()
@@ -113,25 +129,30 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     * @param committed the committed vertex, None for a vertex the transaction creates
     * @param addOut the edges the transaction adds out of the vertex
     * @param addIn the edges the transaction adds into the vertex
+    * @param removeOut the committed edges out of the vertex the transaction removes; `removeIn` likewise into it
     */
   private final case class VertexView(label: String, base: Option[PropertySet],
                                       changes: Map[String, Option[ByteString]], committed: Option[VertexRecord],
-                                      addOut: Vector[EdgeEnd], addIn: Vector[EdgeEnd])
+                                      addOut: Vector[EdgeEnd], addIn: Vector[EdgeEnd], removeOut: Set[GraphId] = Set(),
+                                      removeIn: Set[GraphId] = Set())
 
   /** An edge as this transaction sees it; `base` and `changes` as in `VertexView` */
   private final case class EdgeView(edge: Edge, base: Option[PropertySet], changes: Map[String, Option[ByteString]])
 
   /** The committed vertex with this transaction's operations on it applied, as the commit applies them */
   private def view(id: GraphId): Future[Option[VertexView]] =
-    val mine = buffered.filter(_.vertexIds.contains(id))
-    db.reads.vertex(id).flatMap: read =>
-      Future.fromTry(VertexChange(id, read.isDefined, mine).toTry).map: change =>
-        change.created match
-          case Some(label) => Some(VertexView(label, None, change.properties, None, change.addOut, change.addIn))
-          case None =>
-            read.map: rv =>
-              VertexView(rv.record.label, Some(rv.record.properties), change.properties, Some(rv.record),
-                change.addOut, change.addIn)
+    for
+      ops <- expanded
+      read <- db.reads.vertex(id)
+      change <- Future.fromTry(VertexChange(id, read.isDefined, ops.filter(_.vertexIds.contains(id))).toTry)
+    yield
+      change.created match
+        case Some(label) => Some(VertexView(label, None, change.properties, None, change.addOut, change.addIn))
+        case None if change.removesExisting => None
+        case None =>
+          read.map: rv =>
+            VertexView(rv.record.label, Some(rv.record.properties), change.properties, Some(rv.record),
+              change.addOut, change.addIn, change.removeOut, change.removeIn)
 
   private def existingView(id: GraphId): Future[VertexView] =
     view(id).flatMap:
@@ -140,12 +161,15 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
 
   /** The committed edge with this transaction's operations on it applied, as the commit applies them */
   private def edgeView(id: GraphId): Future[Option[EdgeView]] =
-    val mine = buffered.filter(_.edgeId.contains(id))
-    db.reads.edge(id).flatMap: read =>
-      Future.fromTry(EdgeChange(id, read.isDefined, mine).toTry).map: change =>
-        change.created match
-          case Some(edge) => Some(EdgeView(edge, None, change.properties))
-          case None => read.map(re => EdgeView(re.edge, Some(re.copy.properties), change.properties))
+    for
+      ops <- expanded
+      read <- db.reads.edge(id)
+      change <- Future.fromTry(EdgeChange(id, read.isDefined, ops.filter(_.edgeId.contains(id))).toTry)
+    yield
+      change.created match
+        case Some(edge) => Some(EdgeView(edge, None, change.properties))
+        case None if change.removesExisting => None
+        case None => read.map(re => EdgeView(re.edge, Some(re.copy.properties), change.properties))
 
   private def existingEdgeView(id: GraphId): Future[EdgeView] =
     edgeView(id).flatMap:
@@ -166,6 +190,30 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
         case (acc, (k, None)) => acc - k
 
   private def buffered: Vector[Operation] = synchronized(ops)
+
+  /** The buffered operations with their removals resolved as the commit resolves them (`Operation.expand`), from the
+    * committed edges they remove
+    */
+  private def expanded: Future[Vector[Operation]] =
+    val ops = buffered
+    val edgeIds = ops.collect { case Operation.RemoveEdge(id) => id }.distinct
+    val vertexIds = ops.collect { case Operation.RemoveVertex(id) => id }.distinct
+    if edgeIds.isEmpty && vertexIds.isEmpty then
+      Future.successful(ops)
+    else
+      val removedEdges = edgeIds.map(id => db.reads.edge(id).map(_.map(re => id -> (re.edge.outId, re.edge.inId))))
+      val incident = vertexIds.map: v =>
+        db.reads.vertex(v).flatMap:
+          case None => Future.successful(Vector())
+          case Some(rv) =>
+            db.reads.edgeCopies(rv.record).map: (out, in) =>
+              out.map(c => c.edgeId -> (v, c.otherId)) ++ in.map(c => c.edgeId -> (c.otherId, v))
+      for
+        edges <- Future.sequence(removedEdges)
+        ends <- Future.sequence(incident)
+        result <- Future.fromTry(Operation.expand(ops, (edges.flatten ++ ends.flatten).toMap).toTry)
+      yield
+        result
 
   private def buffer(op: Operation): Unit = synchronized:
     ops :+= op

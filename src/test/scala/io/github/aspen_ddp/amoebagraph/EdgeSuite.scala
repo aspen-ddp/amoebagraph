@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdAlreadyInUse, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.IndexKind
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 
 import java.util.UUID
@@ -72,7 +72,8 @@ class EdgeSuite extends GraphTestSuite:
       intoA should be(Vector())
       got should be(Some(e))
       missing should be(None)
-      edgeEntry should be(Some(aPtr.toArray.toList))
+      edgeEntry.map(b => RecordCodec.decodeIndexEntry(b.toArray).live.get.toArray.toList) should
+        be(Some(aPtr.toArray.toList))
       labelEntry should be(Some(aPtr.toArray.toList))
       inVertexIndex should be(None)
 

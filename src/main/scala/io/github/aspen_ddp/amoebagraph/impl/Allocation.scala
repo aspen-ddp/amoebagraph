@@ -25,3 +25,13 @@ object Allocation:
   /** Deletes the object, whose refcount was read as `refcount` */
   def delete(ptr: ObjectPointer, refcount: ObjectRefcount)(using tx: Transaction): Unit =
     tx.setRefcount(ptr, refcount, refcount.setCount(0))
+
+  /** Deletes the object read at `revision` with `refcount`, and only while it is still at that revision: its version
+    * is bumped too, as Aspen's TKVL does for the nodes it deletes. A racing write of the object then aborts one
+    * transaction or the other, rather than content being written into a deleted object or lost with it. For objects
+    * whose content the deletion depends on (vertices, overflow nodes, property tree nodes and hosts); large values
+    * never change, and `delete` suits them
+    */
+  def deleteAt(ptr: ObjectPointer, revision: ObjectRevision, refcount: ObjectRefcount)(using tx: Transaction): Unit =
+    tx.bumpVersion(ptr, revision)
+    tx.setRefcount(ptr, refcount, refcount.setCount(0))

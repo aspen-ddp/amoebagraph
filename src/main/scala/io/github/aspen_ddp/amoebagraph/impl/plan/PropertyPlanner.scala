@@ -20,11 +20,15 @@ enum ValueDecision:
 
 /** The result of planning a property change.
   *
-  * @param entries the entries after the change, for the keys the planner was given or that changed
+  * @param entries the entries after the change: the unchanged entries of `current` as Keep plus the decisions for the
+  *                changed keys. For an embedded result this is the complete final set. For a tree, insert every non-Keep
+  *                entry and delete `removed`. On a move from embedded to tree, insert every entry, Keep included
   * @param toTree true when the final entries belong in a (new or existing) property tree rather than the record
   * @param freedLarge the objects of large values that the change overwrites or removes
+  * @param removed the keys whose change is a removal and that are present in `current`
   */
-final case class PropertyPlan(entries: Map[String, ValueDecision], toTree: Boolean, freedLarge: List[DataObjectPointer])
+final case class PropertyPlan(entries: Map[String, ValueDecision], toTree: Boolean, freedLarge: List[DataObjectPointer],
+                              removed: Set[String])
 
 object PropertyPlanner:
 
@@ -69,7 +73,8 @@ object PropertyPlanner:
           current.get(key).collect:
             case StoredValue.Large(p, _) => p
 
-        Right(PropertyPlan(entries, inTree || embeddedSize(entries) > embeddedLimit, freed))
+        Right(PropertyPlan(entries, inTree || embeddedSize(entries) > embeddedLimit, freed,
+          changes.collect { case (key, None) if current.contains(key) => key }.toSet))
 
   /** The encoded size of the entries as an embedded map, each new large value counted with a reserved pointer */
   private def embeddedSize(entries: Map[String, ValueDecision]): Int =

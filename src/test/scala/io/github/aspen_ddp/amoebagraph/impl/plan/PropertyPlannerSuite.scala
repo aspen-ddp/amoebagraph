@@ -73,6 +73,11 @@ class PropertyPlannerSuite extends AnyFunSuite with Matchers:
     p.entries("a") shouldBe ValueDecision.Keep(v)
     p.freedLarge shouldBe Nil
 
+  test("removing a present key is listed in removed, removing an absent key is not"):
+    val v = StoredValue.Inline(bytes(3))
+    val p = plan(Map("a" -> v), true, Map("a" -> None, "b" -> None, "c" -> Some(bytes(1))), 128 * 1024).toOption.get
+    p.removed shouldBe Set("a")
+
   test("randomized: embedded result always encodes within the embedded limit"):
     val rnd = Random(42)
     for _ <- 1 to 2000 do

@@ -24,8 +24,10 @@ import scala.util.control.NoStackTrace
   * @param token the graph transaction's token, stored in the vertices it creates
   * @param mayHaveCommitted whether an earlier attempt of the same transaction may have committed. Not acted on yet:
   *                         after such an attempt an add finds its own vertex and fails `IdAlreadyInUse`
+  * @param afterPlan run between planning and staging; tests use it to commit a racing transaction there
   */
-class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean):
+class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
+                    afterPlan: () => Future[Unit] = () => Future.unit):
   import CommitAttempt.*
 
   private val client = db.client
@@ -34,10 +36,16 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse` */
   def run(): Future[AttemptOutcome] =
-    Future.delegate(plan().flatMap(commit)).map(_ => AttemptOutcome.Committed).recover:
+    val attempt =
+      for
+        planned <- plan()
+        _ <- afterPlan()
+        _ <- commit(planned)
+      yield ()
+    Future.delegate(attempt).map(_ => AttemptOutcome.Committed).recover:
       case _: TransactionAborted => AttemptOutcome.Collision
       case _: TransactionOutcomeUnknown => AttemptOutcome.Unknown
-      case LabelTaken => AttemptOutcome.Collision
+      case _: Collided => AttemptOutcome.Collision
 
   // ---- Reading and planning: nothing here touches the transaction ----
 
@@ -67,7 +75,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         db.limits.config.vertexEmbeddedPropertiesLimit, db.limits).toTry)
       freed <- Future.sequence(plan.freedLarge.map(p => reads.refcount(p).map(p -> _)))
     yield
-      VertexPlan(change, read, plan, freed)
+      VertexPlan(change, read, current, plan, freed)
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
 
@@ -82,10 +90,13 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         Future.unit
       else
         // Writes to existing objects pin the transaction. One that only creates vertices has no pin, as Aspen counts
-        // neither allocations nor DoesNotExist inserts. A replay of it can commit only once every one of its ids has
-        // left the vertex index, which nothing does yet: vertex removal must revisit this
+        // neither allocations nor DoesNotExist inserts. Its replay is still refused, twice over: it allocates every
+        // vertex it creates, and a replayed allocation over an object that exists fails ObjectExists (Aspen's
+        // Tx.objectLoaded, transaction-requirements 9.4); and it inserts each id into the vertex index under
+        // DoesNotExist. Both arguments lapse once vertices can be deleted: vertex removal must revisit this
         if !plan.vertices.exists(_.writesExisting) then
-          tx.replaySafe("only creates vertices, each id inserted into the vertex index under DoesNotExist")
+          tx.replaySafe("only creates vertices: a replayed allocation of each new vertex fails ObjectExists, and " +
+            "each id is inserted into the vertex index under DoesNotExist")
         tx.commit().map(_ => ())
 
   private def stage(plan: AttemptPlan)(using Transaction): Future[Unit] =
@@ -97,6 +108,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       _ <- sequentially(plan.vertices)(v => stageVertex(v, pointers(v.change.id)))
       _ <- stageVertexIndex(newPointers)
       _ <- stageLabels(plan, pointers)
+      _ <- confirmTreeReads(plan)
     yield ()
 
   private def stageVertex(v: VertexPlan, pointer: DataObjectPointer)(using tx: Transaction): Future[Unit] =
@@ -180,7 +192,24 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         Future.unit
       else
         db.indexes.tree(IndexKind.VertexLabel).flatMap(_.prepareUpdates(newLabels.flatten.toList, Nil)).recoverWith:
-          case _: KeyAlreadyExists => Future.failed(LabelTaken)
+          case _: KeyAlreadyExists => Future.failed(Collided("a label's first use lost to another transaction's"))
+
+  /** Binds each property tree write to the values its plan read.
+    *
+    * `prepareUpdates` writes each tree node at the revision it reads itself, after the plan's reads. So the changed keys
+    * are read again now, after staging. If they hold what the plan read, either the node is still at the revision the
+    * staged write requires, which then held the planned values too, or it moved on and the commit aborts: revisions
+    * never repeat. If they differ, a racing commit changed them, and the plan (which large values to free, above all)
+    * is stale: a collision. DataObject trees offer no per-key check on deletes, so this one check covers puts and
+    * removes alike.
+    */
+  private def confirmTreeReads(plan: AttemptPlan): Future[Unit] =
+    val treeWrites = plan.vertices.filter(v => v.writesExisting && v.inTree)
+    Future.sequence(treeWrites.map: v =>
+      reads.storedValues(v.existing.get.record.properties, v.change.properties.keySet).map: now =>
+        if now != v.current then
+          throw Collided("a property tree changed after the plan read it"))
+    .map(_ => ())
 
   /** Runs `f` on each element in turn: a transaction is built by one caller at a time */
   private def sequentially[A, B](as: Vector[A])(f: A => Future[B]): Future[Vector[B]] =
@@ -196,9 +225,11 @@ object CommitAttempt:
   /** One vertex's change as planned.
     *
     * @param read the vertex as read, None if it did not exist
+    * @param current the stored values the planner was given
     * @param freed the large-value objects the change frees, with their refcounts as read
     */
-  private final case class VertexPlan(change: VertexChange, read: Option[ReadVertex], plan: PropertyPlan,
+  private final case class VertexPlan(change: VertexChange, read: Option[ReadVertex],
+                                      current: Map[String, StoredValue], plan: PropertyPlan,
                                       freed: List[(DataObjectPointer, ObjectRefcount)]):
     /** The vertex as read, unless the transaction creates it */
     def existing: Option[ReadVertex] = if change.created.isDefined then None else read
@@ -207,8 +238,11 @@ object CommitAttempt:
     def changesProperties: Boolean =
       plan.removed.nonEmpty || plan.entries.exists((_, d) => !d.isInstanceOf[ValueDecision.Keep])
 
+    /** Whether the vertex's properties were already in a tree */
+    def inTree: Boolean = existing.exists(_.record.properties.isInstanceOf[PropertySet.Tree])
+
     /** Whether the change writes objects that exist (the vertex or its property tree), at their revisions as read */
     def writesExisting: Boolean = existing.isDefined && changesProperties
 
-  /** A first use of a label lost to another transaction's */
-  private object LabelTaken extends Exception("label created concurrently") with NoStackTrace
+  /** The attempt found it raced another transaction: a fresh attempt may commit */
+  private final class Collided(reason: String) extends Exception(reason) with NoStackTrace

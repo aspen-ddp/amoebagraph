@@ -3,10 +3,13 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{IdAlreadyInUse, IdTooLarge, LabelTooLarge, PropertyKeyTooLarge, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, CommitLoop, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{PropertySet, StoredValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 
+import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.Duration
 
 class VertexSuite extends GraphTestSuite:
 
@@ -145,13 +148,83 @@ class VertexSuite extends GraphTestSuite:
       _ = tx.addVertex(id("a"), "robot")
       _ = tx.addVertex(id("b"), "robot")
       err <- tx.commit().failed
+      // The same operations, counting the attempts the commit loop makes
+      ops = Vector(Operation.AddVertex(id("a"), "robot", Map()), Operation.AddVertex(id("b"), "robot", Map()))
+      attempts = java.util.concurrent.atomic.AtomicInteger()
+      loopErr <- CommitLoop.run(10, _ => Duration.Zero, may =>
+        attempts.incrementAndGet()
+        new CommitAttempt(db, ops, UUID.randomUUID(), may).run()).failed
       _ <- waitForTransactionsToComplete()
       first <- db.getVertex(id("a"))
       second <- db.getVertex(id("b"))
     yield
       err shouldBe a[IdAlreadyInUse]
+      loopErr shouldBe a[IdAlreadyInUse]
+      attempts.get should be(1)
       first should be(Some(Vertex(id("a"), "person")))
       second should be(None)
+
+  /** The stored value of a property of a vertex */
+  private def stored(db: GraphDatabase, v: GraphId, key: String)(using ExecutionContext): Future[Option[StoredValue]] =
+    db.reads.vertex(v).flatMap(rv => db.reads.storedValues(rv.get.record.properties, Set(key))).map(_.get(key))
+
+  private def largeOf(sv: Option[StoredValue]): DataObjectPointer = sv match
+    case Some(StoredValue.Large(p, _)) => p
+    case other => fail(s"not a large value: $other")
+
+  /** Runs one CommitAttempt of `ops`, committing `racing` between its plan and its staging */
+  private def attemptWithRace(db: GraphDatabase, ops: Vector[Operation])(racing: GraphTransaction => Unit)
+                             (using ExecutionContext): Future[AttemptOutcome] =
+    new CommitAttempt(db, ops, UUID.randomUUID(), false, () => commit(db)(racing)).run()
+
+  // Puts the vertex's properties in a tree, 200 KiB of them
+  private val treeProps = (1 to 4).map(i => s"k$i" -> filled(50 * 1024, i)).toMap
+
+  atest("a large value set in a property tree between plan and staging is not orphaned by a put"):
+    given ExecutionContext = executionContext
+    val racingBig = filled(1024 * 1024, 9)
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person", treeProps))
+      // The plan reads "blob" absent; the racing commit makes it a large value
+      outcome <- attemptWithRace(db, Vector(Operation.SetVertexProperty(id("a"), "blob", str("small")))):
+        _.setVertexProperty(id("a"), "blob", racingBig)
+      _ <- waitForTransactionsToComplete()
+      raced <- stored(db, id("a"), "blob")
+      racedPtr = largeOf(raced)
+      // A fresh attempt plans against the large value and frees it
+      retried <- new CommitAttempt(db, Vector(Operation.SetVertexProperty(id("a"), "blob", str("small"))),
+        UUID.randomUUID(), false).run()
+      _ <- waitForTransactionsToComplete()
+      gone <- client.readOptional(racedPtr)
+      now <- db.vertexProperty(id("a"), "blob")
+    yield
+      outcome should be(AttemptOutcome.Collision)
+      retried should be(AttemptOutcome.Committed)
+      gone should be(None)
+      now should be(Some(str("small")))
+
+  atest("a large value set in a property tree between plan and staging is not orphaned by a remove"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person", treeProps + ("blob" -> str("inline"))))
+      // The plan reads an inline value, so frees nothing; the racing commit makes it a large value
+      outcome <- attemptWithRace(db, Vector(Operation.RemoveVertexProperty(id("a"), "blob"))):
+        _.setVertexProperty(id("a"), "blob", filled(1024 * 1024, 2))
+      _ <- waitForTransactionsToComplete()
+      second <- stored(db, id("a"), "blob")
+      secondPtr = largeOf(second)
+      retried <- new CommitAttempt(db, Vector(Operation.RemoveVertexProperty(id("a"), "blob")),
+        UUID.randomUUID(), false).run()
+      _ <- waitForTransactionsToComplete()
+      gone <- client.readOptional(secondPtr)
+      now <- db.vertexProperty(id("a"), "blob")
+    yield
+      outcome should be(AttemptOutcome.Collision)
+      retried should be(AttemptOutcome.Committed)
+      gone should be(None)
+      now should be(None)
 
   atest("setting a property of a missing vertex fails VertexNotFound"):
     given ExecutionContext = executionContext

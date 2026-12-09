@@ -3,9 +3,9 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse
-import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, ObjectReads, PropertyTree}
+import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, ObjectReads, PropertyTree, ReadNode}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
@@ -91,43 +91,93 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     yield ()
 
   /** Writes the vertex once with every change of the transaction to it: its properties, the copies of edges added to
-    * it, and its copies of edges whose embedded properties change.
+    * it, and its copies of edges whose embedded properties change. Copies in overflow lists are written into the list
+    * nodes instead, each node once, and the vertex is written only when a list gets a new head or its properties change
+    * outside a tree.
     *
     * @param copyProps the property set of each edge whose copies are written
     */
   private def stageVertex(v: VertexPlan, pointers: Map[GraphId, DataObjectPointer],
                           copyProps: Map[GraphId, PropertySet])(using tx: Transaction): Future[Unit] =
     def newCopy(e: EdgeEnd) = EdgeCopy(e.edgeId, e.label, pointers(e.otherId), e.otherId, copyProps(e.edgeId), token)
-    def rewrite(c: EdgeCopy) = copyProps.get(c.edgeId).fold(c)(p => c.copy(properties = p))
-    val noCopies = (Vector.empty[EdgeCopy], Vector.empty[EdgeCopy])
+    def rewritten(c: EdgeCopy) = copyProps.get(c.edgeId).map(p => c.copy(properties = p))
+    def rewrite(c: EdgeCopy) = rewritten(c).getOrElse(c)
+    val addOut = v.change.addOut.map(newCopy)
+    val addIn = v.change.addIn.map(newCopy)
+    // A change made in an existing property tree leaves the vertex as it is. Any other change rewrites it, even one to
+    // the values it holds, so that the transaction is pinned whenever `writesExisting`
+    val propsInVertex = v.props.changesProperties && !v.props.inTree
+    def write(record: VertexRecord): Unit =
+      val content = RecordCodec.encode(record)
+      v.existing match
+        case None => Allocation.writeAllocated(pointers(v.change.id), content)
+        case Some(rv) => tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(content))
     for
       properties <- stageProperties(v.props)
-      (out, in) <- v.existing.fold(Future.successful(noCopies))(rv => reads.edgeCopies(rv.record))
-      rewritesCopies = (out ++ in).exists(c => copyProps.contains(c.edgeId))
-      // A change made in an existing property tree leaves the vertex as it is. Any other change rewrites it, even
-      // one to the values it holds, so that the transaction is pinned whenever `writesExisting`
-      writes = v.existing.isEmpty || rewritesCopies || v.change.addsEdges ||
-        (v.props.changesProperties && !v.props.inTree)
-      _ <-
-        if !writes then
-          Future.unit
-        else
-          val base = v.existing match
-            case Some(rv) => rv.record.copy(properties = properties)
-            case None => VertexRecord(v.change.id, v.change.created.get, properties, EdgeSet.Embedded(Vector(), Vector()),
-              token)
-          val adds = EdgeChanges(v.change.addOut.map(newCopy), v.change.addIn.map(newCopy), Set(), Set())
-          EdgeListPlanner.planEmbedded(base, out.map(rewrite), in.map(rewrite), adds, db.limits.objectLimit) match
-            case EmbeddedPlan.StayEmbedded(newOut, newIn) =>
-              val content = RecordCodec.encode(base.copy(edges = EdgeSet.Embedded(newOut, newIn)))
-              v.existing match
-                case None => Allocation.writeAllocated(pointers(v.change.id), content)
-                case Some(rv) => tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(content))
-              Future.unit
-            case EmbeddedPlan.MoveToOverflow(_, _) =>
-              Future.failed(UnsupportedOperationException(
-                "the vertex's edges no longer fit in it, and edge overflow lists are not supported yet"))
+      _ <- (v.out, v.in) match
+        case (CopiesRead.Listed(outHead, outNodes), CopiesRead.Listed(inHead, inNodes)) =>
+          val rv = v.existing.get
+          for
+            newOut <- stageList(outHead, outNodes, addOut, rewritten)
+            newIn <- stageList(inHead, inNodes, addIn, rewritten)
+          yield
+            if propsInVertex || newOut.isDefined || newIn.isDefined then
+              val edges = EdgeSet.Overflow(newOut.orElse(outHead), newIn.orElse(inHead))
+              write(rv.record.copy(properties = properties, edges = edges))
+        case (out, in) =>
+          val rewritesCopies = (out.copies ++ in.copies).exists(c => copyProps.contains(c.edgeId))
+          if v.existing.isDefined && !rewritesCopies && !v.change.addsEdges && !propsInVertex then
+            Future.unit
+          else
+            val base = v.existing match
+              case Some(rv) => rv.record.copy(properties = properties)
+              case None => VertexRecord(v.change.id, v.change.created.get, properties,
+                EdgeSet.Embedded(Vector(), Vector()), token)
+            val adds = EdgeChanges(addOut, addIn, Set(), Set())
+            EdgeListPlanner.planEmbedded(base, out.copies.map(rewrite), in.copies.map(rewrite), adds,
+              db.limits.objectLimit) match
+              case EmbeddedPlan.StayEmbedded(newOut, newIn) =>
+                write(base.copy(edges = EdgeSet.Embedded(newOut, newIn)))
+                Future.unit
+              case EmbeddedPlan.MoveToOverflow(outNodes, inNodes) =>
+                // Every node is new; the vertex holds the heads, and each node the pointer of the next
+                for
+                  outHead <- newNodes(outNodes, None)
+                  inHead <- newNodes(inNodes, None)
+                yield
+                  write(base.copy(edges = EdgeSet.Overflow(outHead, inHead)))
     yield ()
+
+  /** Stages one overflow list's change: its copies rewritten and `adds` inserted at the head. Each node read is
+    * written at most once, at the revision read, and new nodes are linked in the same transaction. Returns the new head
+    * when new heads were pushed in front of `head`, for the vertex to hold
+    *
+    * @param nodes the list's nodes as read, head first
+    */
+  private def stageList(head: Option[DataObjectPointer], nodes: Vector[ReadNode], adds: Vector[EdgeCopy],
+                        rewrite: EdgeCopy => Option[EdgeCopy])
+                       (using tx: Transaction): Future[Option[DataObjectPointer]] =
+    val change = EdgeListPlanner.planListChange(nodes.map(_.node), rewrite, adds, db.limits.objectLimit)
+    for
+      _ <- sequentially(change.rewrites.toVector.sortBy(_._1)): (index, r) =>
+        val rn = nodes(index)
+        // A node that no longer holds its contents links to the new nodes holding the rest, which link to its old next
+        newNodes(r.inserted, rn.node.next).map: next =>
+          tx.overwrite(rn.pointer, rn.state.revision, DataBuffer(RecordCodec.encode(OverflowNode(r.edges, next))))
+      newHead <- newNodes(change.newHeads, head)
+    yield
+      if change.newHeads.isEmpty then None else newHead
+
+  /** Allocates a chain of new nodes holding `contents` in order, the last linking to `last`. Returns the first's
+    * pointer, or `last` when there are none: the caller stores it in the same transaction
+    */
+  private def newNodes(contents: Vector[Vector[EdgeCopy]], last: Option[DataObjectPointer])
+                      (using Transaction): Future[Option[DataObjectPointer]] =
+    sequentially(contents)(_ => Allocation.allocateFirst(db.nodeAllocator)).map: ptrs =>
+      val links = ptrs.drop(1).map(Some(_)) :+ last
+      contents.indices.foreach: i =>
+        Allocation.writeAllocated(ptrs(i), RecordCodec.encode(OverflowNode(contents(i), links(i))))
+      ptrs.headOption.orElse(last)
 
   /** Stages a property change, returning the new property set, and deletes the large values it frees */
   private def stageProperties(p: PropertiesPlan)(using Transaction): Future[PropertySet] =

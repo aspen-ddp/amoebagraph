@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph.impl
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, EdgeEnd, GraphId}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectState}
 import io.github.aspen_ddp.aspen.client.tkvl.DataObjectTKVL
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRefcount}
@@ -12,6 +12,9 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** A vertex as read: its pointer, its object's state and its decoded record */
 final case class ReadVertex(pointer: DataObjectPointer, state: DataObjectState, record: VertexRecord)
+
+/** An overflow list node as read */
+final case class ReadNode(pointer: DataObjectPointer, state: DataObjectState, node: OverflowNode)
 
 /** An edge as read: its outgoing vertex, as read, and that vertex's copy of the edge */
 final case class ReadEdge(outVertex: ReadVertex, copy: EdgeCopy):
@@ -97,23 +100,50 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
       case None => Future.successful(None)
       case Some(ptr) => edgeAt(ptr, id)
 
-  /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge */
+  /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge. An overflow list
+    * is read only as far as the node holding the edge
+    */
   def edgeAt(outPointer: DataObjectPointer, id: GraphId): Future[Option[ReadEdge]] =
+    def holds(c: EdgeCopy) = c.edgeId == id
     for
       rv <- readVertex(outPointer)
-      (out, _) <- edgeCopies(rv.record)
+      out <- rv.record.edges match
+        case EdgeSet.Embedded(out, _) => Future.successful(out)
+        case EdgeSet.Overflow(outHead, _) =>
+          listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
     yield
-      out.find(_.edgeId == id).map(ReadEdge(rv, _))
+      out.find(holds).map(ReadEdge(rv, _))
 
-  /** The vertex's outgoing and incoming edge copies, in the order they were added */
-  def edgeCopies(record: VertexRecord): Future[(Vector[EdgeCopy], Vector[EdgeCopy])] = record.edges match
+  def readNode(ptr: DataObjectPointer): Future[ReadNode] =
+    client.read(ptr).map(state => ReadNode(ptr, state, RecordCodec.decodeOverflowNode(state.data.getByteArray)))
+
+  /** The nodes of the overflow list starting at `head`, head first, read one after another until `enough` holds for
+    * the nodes read so far, or to the end of the list
+    */
+  def listNodes(head: Option[DataObjectPointer], enough: Vector[ReadNode] => Boolean = _ => false)
+      : Future[Vector[ReadNode]] =
+    def from(next: Option[DataObjectPointer], read: Vector[ReadNode]): Future[Vector[ReadNode]] = next match
+      case None => Future.successful(read)
+      case Some(ptr) =>
+        readNode(ptr).flatMap: rn =>
+          val now = read :+ rn
+          if enough(now) then Future.successful(now) else from(rn.node.next, now)
+    from(head, Vector())
+
+  /** The vertex's outgoing and incoming edge copies: embedded ones in the order they were added, overflowed ones in
+    * list order, head first. Only the lists `direction` asks for are read; the other direction is then empty
+    */
+  def edgeCopies(record: VertexRecord, direction: Direction = Direction.Both)
+      : Future[(Vector[EdgeCopy], Vector[EdgeCopy])] = record.edges match
     case EdgeSet.Embedded(out, in) => Future.successful((out, in))
-    case EdgeSet.Overflow(_, _) =>
-      Future.failed(UnsupportedOperationException("edge overflow lists are not supported yet"))
+    case EdgeSet.Overflow(outHead, inHead) =>
+      def list(head: Option[DataObjectPointer], wanted: Boolean) =
+        if wanted then listNodes(head).map(_.flatMap(_.node.edges)) else Future.successful(Vector())
+      list(outHead, direction != Direction.In).zip(list(inHead, direction != Direction.Out))
 
   /** The vertex's edges, filtered by direction and labels (empty `labels` keeps every label) */
   def edges(record: VertexRecord, direction: Direction, labels: Set[String]): Future[Vector[Edge]] =
-    edgeCopies(record).map: (out, in) =>
+    edgeCopies(record, direction).map: (out, in) =>
       Edge.adjacent(record.id, out.map(ObjectReads.end), in.map(ObjectReads.end), direction, labels)
 
 object ObjectReads:

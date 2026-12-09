@@ -136,3 +136,45 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
         nodes = nodes.zipWithIndex.filter((n, i) => i == 0 || n.edges.nonEmpty).map(_._1)
         nodes.flatMap(_.edges).map(_.edgeId).toSet shouldBe all.toSet -- remove
         nodes.foreach(n => RecordCodec.encodedSize(n) should be <= limit)
+
+  private def grown(c: EdgeCopy, size: Int): EdgeCopy =
+    val value = StoredValue.Inline(ByteString.copyFrom(new Array[Byte](size)))
+    c.copy(properties = PropertySet.Embedded(Map("p" -> value)))
+
+  test("planListChange rewrites only the nodes holding rewritten copies, and merges adds into a rewritten head"):
+    val nodes = Vector(
+      OverflowNode(Vector(edge("h1"), edge("h2")), Some(ptr())),
+      OverflowNode(Vector(edge("m1")), Some(ptr())),
+      OverflowNode(Vector(edge("t1")), None))
+    val changed = Set(gid("h2"), gid("t1"))
+    def rewrite(c: EdgeCopy) = if changed.contains(c.edgeId) then grown(c, 8) else c
+    def rewritten(c: EdgeCopy) = Option.when(changed.contains(c.edgeId))(rewrite(c))
+    val add = edge("new")
+    EdgeListPlanner.planListChange(nodes, rewritten, Vector(add), 100000) shouldBe ListChange(
+      Map(0 -> NodeRewrite(nodes(0).edges.map(rewrite) :+ add, Vector()),
+        2 -> NodeRewrite(nodes(2).edges.map(rewrite), Vector())),
+      Vector())
+    EdgeListPlanner.planListChange(nodes, _ => None, Vector(), 100000) shouldBe ListChange(Map(), Vector())
+    // A copy rewritten to the state it had still rewrites its node
+    EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("m1"))(c), Vector(), 100000) shouldBe
+      ListChange(Map(1 -> NodeRewrite(nodes(1).edges, Vector())), Vector())
+
+  test("planListChange pushes new heads when the head is full, and splits a node its rewrite overfills"):
+    val limit = 6 * oneEdgeSize
+    val full = (1 to 5).map(i => edge(f"f$i%03d")).toVector
+    val nodes = Vector(OverflowNode(full, Some(ptr())), OverflowNode(Vector(edge("t1")), None))
+    val adds = (1 to 3).map(i => edge(f"a$i%03d")).toVector
+    EdgeListPlanner.planListChange(nodes, _ => None, adds, limit) match
+      case ListChange(rewrites, heads) =>
+        rewrites shouldBe Map()
+        heads.flatten shouldBe adds
+    // Growing one copy of the full head overfills it: it keeps what fits and the rest goes into a node after it
+    def rewrite(c: EdgeCopy) = if c.edgeId == gid("f002") then grown(c, 2 * oneEdgeSize) else c
+    EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("f002"))(rewrite(c)), Vector(), limit) match
+      case ListChange(rewrites, heads) =>
+        heads shouldBe Vector()
+        rewrites.keySet shouldBe Set(0)
+        val r = rewrites(0)
+        r.inserted should not be empty
+        (r.edges +: r.inserted).flatten shouldBe full.map(rewrite)
+        checkNodes(r.edges +: r.inserted, limit, linksOn = true)

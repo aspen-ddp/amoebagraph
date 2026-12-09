@@ -100,7 +100,7 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
                  (fn: Edge => Future[Unit]): Future[Unit] =
     for
       v <- existingView(vertexId)
-      (out, in) <- v.committed.fold(Future.successful((Vector(), Vector())))(db.reads.edgeCopies)
+      (out, in) <- v.committed.fold(Future.successful((Vector(), Vector())))(db.reads.edgeCopies(_, direction))
       edges = Edge.adjacent(vertexId, out.map(ObjectReads.end) ++ v.addOut, in.map(ObjectReads.end) ++ v.addIn,
         direction, labels)
       _ <- Edge.foreachInTurn(edges)(fn)

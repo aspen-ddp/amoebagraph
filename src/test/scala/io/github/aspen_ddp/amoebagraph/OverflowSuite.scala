@@ -1,0 +1,317 @@
+package io.github.aspen_ddp.amoebagraph
+
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future}
+
+/** Edge overflow lists.
+  *
+  * The node allocator's object limit is made small, so that some tens of edges overflow a vertex, by giving the
+  * bootstrap pool an 8 KiB slice size (`testPoolMaxSliceSize`). That is cheaper than filling 10 MiB vertices. The
+  * database's embedded property limits and property tree node size are lowered with it, as `Limits.from` refuses
+  * limits that do not fit the node allocator's objects.
+  */
+class OverflowSuite extends GraphTestSuite:
+
+  override def testPoolMaxSliceSize: Option[Int] = Some(8 * 1024)
+
+  private def smallLimits(c: DatabaseConfig): DatabaseConfig =
+    c.copy(vertexEmbeddedPropertiesLimit = 2 * 1024, edgeEmbeddedPropertiesLimit = 1024,
+      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512)
+
+  private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
+  private def str(s: String): ByteString = ByteString.copyFromUtf8(s)
+
+  private def commit(db: GraphDatabase)(ops: GraphTransaction => Unit)(using ExecutionContext): Future[Unit] =
+    val tx = db.newTransaction()
+    ops(tx)
+    tx.commit().flatMap(_ => waitForTransactionsToComplete())
+
+  private def edges(r: GraphReads, v: GraphId, d: Direction)(using ExecutionContext): Future[Vector[Edge]] =
+    var found = Vector.empty[Edge]
+    r.foreachEdge(v, d)(e => Future.successful { found :+= e }).map(_ => found)
+
+  private def record(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[VertexRecord] =
+    db.reads.vertex(v).map(_.get.record)
+
+  private def heads(db: GraphDatabase, v: GraphId)(using ExecutionContext)
+      : Future[(Option[DataObjectPointer], Option[DataObjectPointer])] =
+    record(db, v).map: r =>
+      r.edges match
+        case EdgeSet.Overflow(out, in) => (out, in)
+        case other => fail(s"not overflowed: $other")
+
+  /** The nodes of a list, head first, each with its stored size */
+  private def nodes(head: Option[DataObjectPointer])(using ExecutionContext): Future[Vector[(OverflowNode, Int)]] =
+    head match
+      case None => Future.successful(Vector())
+      case Some(p) =>
+        client.read(p).flatMap: state =>
+          val bytes = state.data.getByteArray
+          val node = RecordCodec.decodeOverflowNode(bytes)
+          nodes(node.next).map((node, bytes.length) +: _)
+
+  private def revision(p: DataObjectPointer)(using ExecutionContext): Future[ObjectRevision] =
+    client.readMetadata(p).map(_.revision)
+
+  private def vertexRevision(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[ObjectRevision] =
+    db.reads.vertexPointer(v).flatMap(p => revision(p.get))
+
+  private def overflowed(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[Boolean] =
+    record(db, v).map(_.edges.isInstanceOf[EdgeSet.Overflow])
+
+  private def edgeIds(es: Vector[Edge]): Set[GraphId] = es.map(_.id).toSet
+
+  /** Vertices h and o, then edges added ten a transaction, alternating h→o and o→h, until h overflows. Returns the
+    * edges added
+    */
+  private def overflowHub(db: GraphDatabase)(using ExecutionContext): Future[Vector[Edge]] =
+    def round(n: Int, added: Vector[Edge]): Future[Vector[Edge]] =
+      val batch = (0 until 10).map: i =>
+        val k = n * 10 + i
+        if k % 2 == 0 then Edge(id(f"e$k%04d"), "knows", id("h"), id("o"))
+        else Edge(id(f"e$k%04d"), "knows", id("o"), id("h"))
+      .toVector
+      for
+        _ <- commit(db)(tx => batch.foreach(e => tx.addEdge(e.id, e.label, e.outId, e.inId)))
+        done <- overflowed(db, id("h"))
+        all <- if done then Future.successful(added ++ batch) else round(n + 1, added ++ batch)
+      yield all
+    for
+      _ <- commit(db): tx =>
+        tx.addVertex(id("h"), "hub")
+        tx.addVertex(id("o"), "other")
+      all <- round(0, Vector())
+    yield all
+
+  /** Adds edges h→o one a transaction until h's outgoing list has a new head in front of `oldHead`. Returns them */
+  private def addUntilNewHead(db: GraphDatabase, oldHead: DataObjectPointer, n: Int = 0,
+                              added: Vector[GraphId] = Vector())(using ExecutionContext): Future[Vector[GraphId]] =
+    val e = id(f"x$n%04d")
+    for
+      _ <- commit(db)(_.addEdge(e, "likes", id("h"), id("o")))
+      (outHead, _) <- heads(db, id("h"))
+      all <-
+        if outHead.get.toArray.toList == oldHead.toArray.toList then addUntilNewHead(db, oldHead, n + 1, added :+ e)
+        else Future.successful(added :+ e)
+    yield all
+
+  atest("adding edges until the vertex would exceed the object limit moves all of its edges to overflow lists"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      added <- overflowHub(db)
+      rv <- db.reads.vertex(id("h"))
+      (outHead, inHead) <- heads(db, id("h"))
+      outNodes <- nodes(outHead)
+      inNodes <- nodes(inHead)
+      hOut <- edges(db, id("h"), Direction.Out)
+      hIn <- edges(db, id("h"), Direction.In)
+      hBoth <- edges(db, id("h"), Direction.Both)
+      oOut <- edges(db, id("o"), Direction.Out)
+      oIn <- edges(db, id("o"), Direction.In)
+    yield
+      val fromH = added.filter(_.outId == id("h"))
+      val intoH = added.filter(_.inId == id("h"))
+      // Small next to the edges, which take more than the whole object limit
+      rv.get.state.data.size should be < 1024
+      (outNodes ++ inNodes).flatMap(_._1.edges).map(_.edgeId).toSet should be(edgeIds(added))
+      all((outNodes ++ inNodes).map(_._2)) should be <= db.limits.objectLimit
+      hOut.toSet should be(fromH.toSet)
+      hIn.toSet should be(intoH.toSet)
+      hBoth.size should be(added.size)
+      oOut.toSet should be(intoH.toSet)
+      oIn.toSet should be(fromH.toSet)
+
+  atest("further edges go into the head until it is full, then a new head is pushed; getEdge finds the deepest edge"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- overflowHub(db)
+      head0 <- heads(db, id("h")).map(_._1.get)
+      vRev0 <- vertexRevision(db, id("h"))
+      headRev0 <- revision(head0)
+      _ <- commit(db)(_.addEdge(id("first"), "likes", id("h"), id("o")))
+      head1 <- heads(db, id("h")).map(_._1.get)
+      vRev1 <- vertexRevision(db, id("h"))
+      headRev1 <- revision(head0)
+      headNodes1 <- nodes(Some(head0))
+      pushed <- addUntilNewHead(db, head0)
+      head2 <- heads(db, id("h")).map(_._1.get)
+      list <- nodes(Some(head2))
+      deepest = list.last._1.edges.head
+      found <- db.getEdge(deepest.edgeId)
+      latest <- db.getEdge(pushed.last)
+      out <- edges(db, id("h"), Direction.Out)
+    yield
+      // An edge that fits in the head is written into it, and the vertex is not written
+      head1.toArray.toList should be(head0.toArray.toList)
+      vRev1 should be(vRev0)
+      headRev1 should not be headRev0
+      headNodes1.head._1.edges.map(_.edgeId) should contain(id("first"))
+      // The edge that does not fit goes into a new head, which links to the old one
+      list.head._1.edges.map(_.edgeId) should be(Vector(pushed.last))
+      list.head._1.next.map(_.toArray.toList) should be(Some(head0.toArray.toList))
+      all(list.map(_._2)) should be <= db.limits.objectLimit
+      found should be(Some(Edge(deepest.edgeId, deepest.label, id("h"), deepest.otherId)))
+      latest should be(Some(Edge(pushed.last, "likes", id("h"), id("o"))))
+      edgeIds(out) should contain allOf(id("first"), pushed.last)
+
+  atest("a property change on an overflowed vertex leaves its head nodes unchanged"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      added <- overflowHub(db)
+      (outHead, inHead) <- heads(db, id("h")).map((o, i) => (o.get, i.get))
+      outRev <- revision(outHead)
+      inRev <- revision(inHead)
+      _ <- commit(db)(_.setVertexProperty(id("h"), "name", str("hub")))
+      outRevAfter <- revision(outHead)
+      inRevAfter <- revision(inHead)
+      name <- db.vertexProperty(id("h"), "name")
+      both <- edges(db, id("h"), Direction.Both)
+    yield
+      outRevAfter should be(outRev)
+      inRevAfter should be(inRev)
+      name should be(Some(str("hub")))
+      edgeIds(both) should be(edgeIds(added))
+
+  atest("500 edges added to one vertex across 50 transactions are all returned, each node within the limit"):
+    given ExecutionContext = executionContext
+    def add(db: GraphDatabase, round: Int): Future[Unit] =
+      if round == 50 then
+        Future.unit
+      else
+        commit(db): tx =>
+          (0 until 10).foreach(i => tx.addEdge(id(f"e${round * 10 + i}%04d"), "knows", id("hub"), id("b")))
+        .flatMap(_ => add(db, round + 1))
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        tx.addVertex(id("hub"), "hub")
+        tx.addVertex(id("b"), "other")
+      _ <- add(db, 0)
+      out <- edges(db, id("hub"), Direction.Out)
+      in <- edges(db, id("b"), Direction.In)
+      (hubOut, _) <- heads(db, id("hub"))
+      (_, bIn) <- heads(db, id("b"))
+      hubNodes <- nodes(hubOut)
+      bNodes <- nodes(bIn)
+    yield
+      val expected = (0 until 500).map(i => id(f"e$i%04d")).toSet
+      out.size should be(500)
+      edgeIds(out) should be(expected)
+      in.size should be(500)
+      edgeIds(in) should be(expected)
+      hubNodes.size should be > 1
+      bNodes.size should be > 1
+      all((hubNodes ++ bNodes).map(_._2)) should be <= db.limits.objectLimit
+
+  atest("an embedded property change of an edge in overflow nodes rewrites the node holding each copy"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      added <- overflowHub(db)
+      e = added.head
+      vRev <- vertexRevision(db, id("h"))
+      _ <- commit(db)(_.setEdgeProperty(e.id, "weight", str("7")))
+      (hOut, hIn) <- heads(db, id("h"))
+      (oOut, oIn) <- heads(db, id("o"))
+      copies <- Future.sequence(Vector(hOut, hIn, oOut, oIn).map(nodes)).map(_.flatten.flatMap(_._1.edges))
+      weight <- db.edgeProperty(e.id, "weight")
+      vRevAfter <- vertexRevision(db, id("h"))
+      // Setting the value it has still writes the node holding each copy, as it would the vertices holding them
+      // e is h→o and h's outgoing copies fit in one node, its head
+      headHolds <- nodes(hOut).map(_.head._1.edges.exists(_.edgeId == e.id))
+      headRev <- revision(hOut.get)
+      _ <- commit(db)(_.setEdgeProperty(e.id, "weight", str("7")))
+      headRevAfter <- revision(hOut.get)
+    yield
+      val mine = copies.filter(_.edgeId == e.id)
+      mine.size should be(2)
+      all(mine.map(_.properties)) should be(PropertySet.Embedded(Map("weight" -> StoredValue.Inline(str("7")))))
+      weight should be(Some(str("7")))
+      vRevAfter should be(vRev)
+      headHolds should be(true)
+      headRevAfter should not be headRev
+
+  atest("a copy growing past its node's room splits the node, linking the new node after it"):
+    given ExecutionContext = executionContext
+    val value = ByteString.copyFrom(Array.fill[Byte](450)(1))
+    for
+      db <- newDatabase(config = smallLimits)
+      added <- overflowHub(db)
+      head0 <- heads(db, id("h")).map(_._1.get)
+      pushed <- addUntilNewHead(db, head0)
+      (outHead, _) <- heads(db, id("h"))
+      before <- nodes(outHead)
+      // The old head, now second, had no room for one more edge, let alone 900 bytes of properties
+      e = before(1)._1.edges.head.edgeId
+      _ <- commit(db): tx =>
+        tx.setEdgeProperty(e, "a", value)
+        tx.setEdgeProperty(e, "b", value)
+      (outHeadAfter, _) <- heads(db, id("h"))
+      after <- nodes(outHeadAfter)
+      got <- db.edgeProperties(e)
+      out <- edges(db, id("h"), Direction.Out)
+    yield
+      outHeadAfter.map(_.toArray.toList) should be(outHead.map(_.toArray.toList))
+      after.size should be(before.size + 1)
+      after.flatMap(_._1.edges.map(_.edgeId)) should be(before.flatMap(_._1.edges.map(_.edgeId)))
+      all(after.map(_._2)) should be <= db.limits.objectLimit
+      got should be(Map("a" -> value, "b" -> value))
+      edgeIds(out) should be(edgeIds(added.filter(_.outId == id("h"))) ++ pushed)
+
+  atest("a self-loop, another edge and a property added to an overflowed vertex in one transaction"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      added <- overflowHub(db)
+      _ <- commit(db): tx =>
+        tx.addEdge(id("loop"), "self", id("h"), id("h"))
+        tx.addEdge(id("more"), "knows", id("h"), id("o"))
+        tx.setVertexProperty(id("h"), "name", str("hub"))
+      out <- edges(db, id("h"), Direction.Out)
+      in <- edges(db, id("h"), Direction.In)
+      name <- db.vertexProperty(id("h"), "name")
+    yield
+      val loop = Edge(id("loop"), "self", id("h"), id("h"))
+      out should contain(loop)
+      out should contain(Edge(id("more"), "knows", id("h"), id("o")))
+      in should contain(loop)
+      out.size + in.size should be(added.size + 3)
+      name should be(Some(str("hub")))
+
+  atest("a racing write of the head between plan and staging is a collision, and nothing is lost"):
+    given ExecutionContext = executionContext
+    val ops = Vector(Operation.AddEdge(id("mine"), "knows", id("h"), id("o"), Map()))
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- overflowHub(db)
+      outcome <- new CommitAttempt(db, ops, UUID.randomUUID(), false,
+        () => commit(db)(_.addEdge(id("theirs"), "knows", id("h"), id("o")))).run()
+      _ <- waitForTransactionsToComplete()
+      retried <- new CommitAttempt(db, ops, UUID.randomUUID(), false).run()
+      _ <- waitForTransactionsToComplete()
+      out <- edges(db, id("h"), Direction.Out)
+    yield
+      outcome should be(AttemptOutcome.Collision)
+      retried should be(AttemptOutcome.Committed)
+      edgeIds(out) should contain allOf(id("mine"), id("theirs"))
+
+  atest("reads inside a transaction see an overflowed vertex's edges and its own"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      added <- overflowHub(db)
+      tx = db.newTransaction()
+      _ = tx.addEdge(id("new"), "knows", id("h"), id("o"))
+      out <- edges(tx, id("h"), Direction.Out)
+      outside <- edges(db, id("h"), Direction.Out)
+    yield
+      edgeIds(out) should be(edgeIds(added.filter(_.outId == id("h"))) + id("new"))
+      edgeIds(outside) should not contain id("new")

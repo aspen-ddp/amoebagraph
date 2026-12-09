@@ -24,9 +24,11 @@ import scala.concurrent.{ExecutionContext, Future}
   * @param mayHaveCommitted whether an earlier attempt of the same transaction may have committed. Not acted on yet:
   *                         after such an attempt an add finds its own vertex or edge and fails `IdAlreadyInUse`
   * @param afterPlan run between planning and staging; tests use it to commit a racing transaction there
+  * @param afterEdgeReads run inside planning, once the edges are read (`AttemptPlanner`); for tests too
   */
 class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
-                    afterPlan: () => Future[Unit] = () => Future.unit):
+                    afterPlan: () => Future[Unit] = () => Future.unit,
+                    afterEdgeReads: () => Future[Unit] = () => Future.unit):
 
   private val client = db.client
   private val reads = db.reads
@@ -36,7 +38,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   def run(): Future[AttemptOutcome] =
     val attempt =
       for
-        planned <- new AttemptPlanner(db, ops).plan()
+        planned <- new AttemptPlanner(db, ops, afterEdgeReads).plan()
         _ <- afterPlan()
         _ <- commit(planned)
       yield ()

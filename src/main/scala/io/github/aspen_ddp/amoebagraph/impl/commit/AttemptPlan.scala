@@ -77,8 +77,13 @@ private[commit] final class Collided(reason: String) extends Exception(reason) w
 
 /** Reads every object a transaction's operations touch and plans each one's new state with the pure planners.
   * Nothing here touches an Aspen transaction.
+  *
+  * Each object is read once, and every plan that involves it plans from that one read: an object read twice could be
+  * read at two revisions, and a plan made from the older one would be written under the newer one's revision.
+  *
+  * @param afterEdgeReads run once the edges are read, before the vertices; tests use it to commit a racing transaction
   */
-class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation]):
+class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], afterEdgeReads: () => Future[Unit] = () => Future.unit):
 
   private val reads = db.reads
   private given ExecutionContext = db.client.clientContext
@@ -87,8 +92,9 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation]):
     val edgeOps = ops.flatMap(op => op.edgeId.map(_ -> op)).groupMap(_._1)(_._2)
     val vertexOps = ops.flatMap(op => op.vertexIds.map(_ -> op)).groupMap(_._1)(_._2)
     for
-      edges <- Future.sequence(ops.flatMap(_.edgeId).distinct.map(id => readEdge(id, edgeOps(id))))
-      // An existing edge's outgoing vertex was read to find the edge; the plan uses that one read of it
+      edges <- readEdges(ops.flatMap(_.edgeId).distinct, edgeOps)
+      _ <- afterEdgeReads()
+      // An existing edge's outgoing vertex was read, once, to find the edge; the plan uses that one read of it
       preloaded = edges.flatMap(_._2).map(re => re.outVertex.record.id -> re.outVertex).toMap
       rewritten = edges.collect:
         case (_, Some(re)) if re.copy.properties.isInstanceOf[PropertySet.Embedded] => re.edge
@@ -101,16 +107,27 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation]):
     yield
       AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts)
 
-  /** The edge's change, and the edge as read unless the change creates it */
-  private def readEdge(id: GraphId, edgeOps: Vector[Operation]): Future[(EdgeChange, Option[ReadEdge])] =
-    reads.edgeOutPointer(id).flatMap: outPointer =>
-      Future.fromTry(EdgeChange(id, outPointer.isDefined, edgeOps).toTry).flatMap: change =>
-        (change.created, outPointer) match
-          case (None, Some(ptr)) =>
-            reads.edgeAt(ptr, id).map:
-              case Some(re) => change -> Some(re)
-              case None => throw Collided("the edge index holds an edge its outgoing vertex does not")
-          case _ => Future.successful(change -> None)
+  /** Each edge's change, and the edge as read unless the change creates it. Each outgoing vertex is read once, and
+    * every edge out of it is found in that one read
+    */
+  private def readEdges(ids: Vector[GraphId], edgeOps: Map[GraphId, Vector[Operation]])
+      : Future[Vector[(EdgeChange, Option[ReadEdge])]] =
+    for
+      changes <- Future.sequence(ids.map: id =>
+        reads.edgeOutPointer(id).flatMap: outPointer =>
+          Future.fromTry(EdgeChange(id, outPointer.isDefined, edgeOps(id)).toTry)
+            .map(change => change -> (if change.created.isDefined then None else outPointer)))
+      outVertices <- Future.sequence(changes.flatMap(_._2).distinct.map: ptr =>
+        reads.readVertex(ptr).flatMap(rv => reads.edgeCopies(rv.record).map((out, _) => ptr -> (rv, out))))
+    yield
+      val byPointer = outVertices.toMap
+      changes.map:
+        case (change, None) => change -> None
+        case (change, Some(ptr)) =>
+          val (rv, out) = byPointer(ptr)
+          out.find(_.edgeId == change.id) match
+            case Some(copy) => change -> Some(ReadEdge(rv, copy))
+            case None => throw Collided("the edge index holds an edge its outgoing vertex does not")
 
   private def planVertex(id: GraphId, vertexOps: Vector[Operation], preloaded: Option[ReadVertex]): Future[VertexPlan] =
     for

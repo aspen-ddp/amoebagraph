@@ -199,6 +199,36 @@ class EdgeSuite extends GraphTestSuite:
       gone should be(None)
       now should be(Some(str("small")))
 
+  atest("two edges out of one vertex plan from one read of it, so a racing edge change is not lost"):
+    given ExecutionContext = executionContext
+    val big = filled(1024 * 1024, 5)
+    val ops = Vector(Operation.SetEdgeProperty(id("e1"), "x", str("mine")),
+      Operation.SetEdgeProperty(id("e2"), "x", str("mine")))
+    for
+      db <- newDatabase()
+      _ <- twoVertices(db)
+      _ <- commit(db): tx =>
+        tx.addEdge(id("e1"), "knows", id("a"), id("b"), Map("x" -> str("1")))
+        tx.addEdge(id("e2"), "knows", id("a"), id("b"), Map("x" -> str("1")))
+      // Once the edges are read from a, a racing commit changes e1 in both a and b
+      outcome <- new CommitAttempt(db, ops, UUID.randomUUID(), false,
+        afterEdgeReads = () => commit(db)(_.setEdgeProperty(id("e1"), "y", big))).run()
+      _ <- waitForTransactionsToComplete()
+      raced <- db.edgeProperties(id("e1"))
+      retried <- new CommitAttempt(db, ops, UUID.randomUUID(), false).run()
+      _ <- waitForTransactionsToComplete()
+      e1 <- db.edgeProperties(id("e1"))
+      e2 <- db.edgeProperties(id("e2"))
+      (aOut, _) <- copies(db, id("a"))
+      (_, bIn) <- copies(db, id("b"))
+    yield
+      outcome should be(AttemptOutcome.Collision)
+      raced should be(Map("x" -> str("1"), "y" -> big))
+      retried should be(AttemptOutcome.Committed)
+      e1 should be(Map("x" -> str("mine"), "y" -> big))
+      e2 should be(Map("x" -> str("mine")))
+      aOut.map(_.properties) should be(bIn.map(_.properties))
+
   atest("a 1 MiB edge value is one large-value object referenced by both copies"):
     given ExecutionContext = executionContext
     val big = filled(1024 * 1024, 3)

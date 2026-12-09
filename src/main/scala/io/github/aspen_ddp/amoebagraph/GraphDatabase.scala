@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebagraph
 
-import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, NoSuchDatabase}
-import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, Indexes, Limits}
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, NoSuchDatabase, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, Indexes, Limits, ObjectReads, ReadVertex}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
@@ -16,7 +17,28 @@ class GraphDatabase(val client: AspenClient,
                     private[amoebagraph] val limits: Limits,
                     private[amoebagraph] val indexes: Indexes,
                     private[amoebagraph] val nodeAllocator: ObjectAllocator,
-                    private[amoebagraph] val indexAllocator: ObjectAllocator)
+                    private[amoebagraph] val indexAllocator: ObjectAllocator) extends GraphReads:
+
+  private given ExecutionContext = client.clientContext
+
+  private[amoebagraph] val reads: ObjectReads = new ObjectReads(client, indexes)
+
+  /** A new transaction: buffered writes and reads that see them, committed as one Aspen transaction */
+  def newTransaction(): GraphTransaction = new GraphTransaction(this)
+
+  def getVertex(id: GraphId): Future[Option[Vertex]] =
+    reads.vertex(id).map(_.map(rv => Vertex(id, rv.record.label)))
+
+  def vertexProperty(id: GraphId, key: String): Future[Option[ByteString]] =
+    existingVertex(id).flatMap(rv => reads.propertyValue(rv.record.properties, key))
+
+  def vertexProperties(id: GraphId): Future[Map[String, ByteString]] =
+    existingVertex(id).flatMap(rv => reads.propertyValues(rv.record.properties))
+
+  private def existingVertex(id: GraphId): Future[ReadVertex] =
+    reads.vertex(id).flatMap:
+      case Some(rv) => Future.successful(rv)
+      case None => Future.failed(VertexNotFound(id))
 
 object GraphDatabase:
   /** The Aspen registry namespace database names are registered in */

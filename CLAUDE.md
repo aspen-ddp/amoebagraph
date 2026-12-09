@@ -14,6 +14,11 @@ is `docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md`; open wo
 - Shared libraries (scaffeine, scribe, scopt, os-lib) come with Aspen, in its versions. `build.sbt` lists only what Aspen
   does not use
 
+- Every AspenClient used with a database must register `impl.StaticTypeRegistry.factories` (its `userTypeFactories`,
+  as AmoebaFS does). They hold AmoebaGraph's types that Aspen decodes by type UUID, such as `PropertyTreeRootManager`,
+  carried by the finalization actions of property tree writes. A type UUID there never changes. Tests get them from
+  `GraphTestSuite`
+
 ## Layout
 Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 

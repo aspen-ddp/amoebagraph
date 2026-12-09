@@ -10,7 +10,12 @@ import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjec
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
-/** A graph database, registered by name in Aspen */
+/** A graph database, registered by name in Aspen.
+  *
+  * Its `client` must have `impl.StaticTypeRegistry.factories` among its registered types (the `userTypeFactories` of
+  * the AspenClient it is made with): Aspen's finalization actions on property trees carry AmoebaGraph's root manager,
+  * and a client that cannot decode it cannot finish them.
+  */
 class GraphDatabase(val client: AspenClient,
                     val uuid: UUID,
                     val config: DatabaseConfig,

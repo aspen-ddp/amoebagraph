@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph.impl
 
 import io.github.aspen_ddp.amoebagraph.impl.records.{RecordCodec, StoredValue}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectTKVL, KVObjectRootManager, NodeAllocator, Root, TreeKind}
+import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectTKVL, NodeAllocator, Root, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, LexicalKeyOrdering, Value}
 
 import java.nio.charset.StandardCharsets
@@ -22,7 +22,7 @@ object PropertyTree:
   def storedValue(v: Value): StoredValue = RecordCodec.decodeValue(v.bytes)
 
   def open(client: AspenClient, host: KeyValueObjectPointer): Future[DataObjectTKVL] =
-    DataObjectTKVL.open(client, new KVObjectRootManager(client, Indexes.RootKey, host))
+    DataObjectTKVL.open(client, new PropertyTreeRootManager(client, host))
 
   /** Allocates the host of a new tree holding `entries`, the host and its nodes from `allocator`, so the host is
     * written once in the transaction. The caller stores the host's pointer in the same transaction.

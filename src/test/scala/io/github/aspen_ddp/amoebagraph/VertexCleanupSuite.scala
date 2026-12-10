@@ -59,7 +59,7 @@ class VertexCleanupSuite extends GraphTestSuite:
                         (using ExecutionContext): Future[Option[DataObjectPointer]] =
     db.reads.labelHost(IndexKind.EdgeLabel, label).flatMap: host =>
       db.indexes.labelTree(host.get).flatMap(_.get(ObjectReads.idKey(e)))
-        .map(_.map(vs => ObjectReads.labelEntryPointer(vs.value)))
+        .map(_.map(vs => ObjectReads.labelEntry(vs.value).pointer))
 
   /** The objects a property set holds: its tree's host and its large values */
   private def ownedObjects(db: GraphDatabase, props: PropertySet)

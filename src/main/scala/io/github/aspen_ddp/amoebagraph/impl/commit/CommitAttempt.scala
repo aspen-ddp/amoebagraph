@@ -4,7 +4,7 @@ import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict, TooManyRemovalsInProgress, TransactionTooLarge, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, PropertyTree, ReadIndexEntry, ReadNode, RemovalEntry, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, LabelEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
@@ -302,16 +302,16 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       // A created id's entry holds its pointer; a removed id's that is not created again, a tombstone
       _ <- indexes.stageIdIndex(IndexKind.Vertex, plan.vertices.filter(_.writesIndex).map: v =>
         indexWrite(v.change.id, v.index,
-          if v.change.created.isDefined then IndexEntry.Live(pointers(v.change.id)) else IndexEntry.Removed(token)))
+          if v.change.created.isDefined then IndexEntry.Live(pointers(v.change.id), token) else IndexEntry.Removed(token)))
       _ <- indexes.stageIdIndex(IndexKind.Edge, plan.edges.filter(_.writesIndex).map: e =>
         indexWrite(e.change.id, e.index,
-          e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId)))))
+          e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId), token))))
       _ <- indexes.stageLabels(IndexKind.VertexLabel, plan.vertexLabelHosts,
-        plan.vertices.flatMap(v => v.change.created.map(l => (l, v.change.id, pointers(v.change.id)))),
+        plan.vertices.flatMap(v => v.change.created.map(l => (l, v.change.id, LabelEntry(pointers(v.change.id), token)))),
         removedVertices.map(r => (r.read.record.label, r.id)) ++ durableVertices.map(d => (d.read.record.label, d.id)))
       // An edge's label tree entry holds its outgoing vertex's pointer
       _ <- indexes.stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts,
-        newEdges.map(e => (e.label, e.id, pointers(e.outId))), removedEdges.map(r => (r.edge.label, r.edge.id)))
+        newEdges.map(e => (e.label, e.id, LabelEntry(pointers(e.outId), token))), removedEdges.map(r => (r.edge.label, r.edge.id)))
       _ <- stageDurableRemovals(plan.register, durableVertices)
       _ <- indexes.stageReadsElsewhere()
       _ <- confirmTreeReads(plan.treeWrites)

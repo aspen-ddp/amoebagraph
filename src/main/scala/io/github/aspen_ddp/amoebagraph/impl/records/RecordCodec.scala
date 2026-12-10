@@ -27,14 +27,21 @@ object RecordCodec:
   def decodeEntries(a: Array[Byte]): Map[String, StoredValue] = entriesFromPb(pb.PropertyEntries.parseFrom(a))
 
   def encode(e: IndexEntry): Array[Byte] = (e match
-    case IndexEntry.Live(p) => pb.IndexEntry(pb.IndexEntry.Value.Pointer(bytes(p.toArray)))
+    case IndexEntry.Live(p, token) =>
+      pb.IndexEntry(pb.IndexEntry.Value.Live(pb.IndexEntry.Live(bytes(p.toArray), uuidToBytes(token))))
     case IndexEntry.Removed(token) => pb.IndexEntry(pb.IndexEntry.Value.Removed(pb.IndexEntry.Removed(uuidToBytes(token))))
   ).toByteArray
 
   def decodeIndexEntry(a: Array[Byte]): IndexEntry = pb.IndexEntry.parseFrom(a).value match
-    case pb.IndexEntry.Value.Pointer(p) => IndexEntry.Live(DataObjectPointer(p.toByteArray))
+    case pb.IndexEntry.Value.Live(l) => IndexEntry.Live(DataObjectPointer(l.pointer.toByteArray), uuidFromBytes(l.token))
     case pb.IndexEntry.Value.Removed(r) => IndexEntry.Removed(uuidFromBytes(r.token))
     case pb.IndexEntry.Value.Empty => throw IllegalArgumentException("IndexEntry has no value")
+
+  def encode(e: LabelEntry): Array[Byte] = pb.LabelEntry(bytes(e.pointer.toArray), uuidToBytes(e.token)).toByteArray
+
+  def decodeLabelEntry(a: Array[Byte]): LabelEntry =
+    val l = pb.LabelEntry.parseFrom(a)
+    LabelEntry(DataObjectPointer(l.pointer.toByteArray), uuidFromBytes(l.token))
 
   def encodeValue(v: StoredValue): Array[Byte] = valueToPb(v).toByteArray
   def encodedSize(v: StoredValue): Int = valueToPb(v).serializedSize

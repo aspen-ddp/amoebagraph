@@ -2,9 +2,9 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdAlreadyInUse, VertexNotFound}
-import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, LabelEntry, PropertySet, RecordCodec, StoredValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 
 import java.util.UUID
@@ -74,7 +74,7 @@ class EdgeSuite extends GraphTestSuite:
       missing should be(None)
       edgeEntry.map(b => RecordCodec.decodeIndexEntry(b.toArray).live.get.toArray.toList) should
         be(Some(aPtr.toArray.toList))
-      labelEntry should be(Some(aPtr.toArray.toList))
+      labelEntry.map(b => RecordCodec.decodeLabelEntry(b.toArray).pointer.toArray.toList) should be(Some(aPtr.toArray.toList))
       inVertexIndex should be(None)
 
   atest("an edge between two vertices created in its transaction holds each vertex's real pointer"):
@@ -318,3 +318,29 @@ class EdgeSuite extends GraphTestSuite:
     private def tap(f: GraphTransaction => Unit): GraphTransaction =
       f(tx)
       tx
+
+  atest("index and label entries hold the creating token, as the vertex record and edge copies do"):
+    given ExecutionContext = executionContext
+    def labelEntry(db: GraphDatabase, kind: IndexKind, label: String, x: GraphId) =
+      db.reads.labelHost(kind, label).flatMap: host =>
+        db.indexes.labelTree(host.get).flatMap(_.get(key(x))).map(_.map(vs => ObjectReads.labelEntry(vs.value)))
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person")
+        tx.addVertex(id("b"), "person")
+        tx.addEdge(id("e1"), "knows", id("a"), id("b"))
+      a <- vertexPointer(db, id("a"))
+      aRead <- db.reads.vertex(id("a"))
+      (aOut, _) <- copies(db, id("a"))
+      edgeEntry <- db.reads.indexEntry(IndexKind.Edge, id("e1"))
+      vertexEntry <- db.reads.indexEntry(IndexKind.Vertex, id("a"))
+      edgeLabel <- labelEntry(db, IndexKind.EdgeLabel, "knows", id("e1"))
+      vertexLabel <- labelEntry(db, IndexKind.VertexLabel, "person", id("a"))
+    yield
+      val copyToken = aOut.head.token
+      val vertexToken = aRead.get.record.token
+      edgeEntry.map(_.entry) shouldBe Some(IndexEntry.Live(a, copyToken))
+      edgeLabel shouldBe Some(LabelEntry(a, copyToken))
+      vertexEntry.map(_.entry) shouldBe Some(IndexEntry.Live(a, vertexToken))
+      vertexLabel shouldBe Some(LabelEntry(a, vertexToken))

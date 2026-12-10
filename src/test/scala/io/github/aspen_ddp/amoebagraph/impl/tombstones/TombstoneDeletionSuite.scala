@@ -45,7 +45,7 @@ class TombstoneDeletionSuite extends GraphTestSuite:
   test("a live entry is kept"):
     val ptr = DataObjectPointer(io.github.aspen_ddp.aspen.common.objects.ObjectId(UUID.randomUUID()),
       io.github.aspen_ddp.aspen.common.pool.PoolId(UUID.randomUUID()), Array[Byte](1, 2, 3, 4))
-    val s = state(IndexEntry.Live(ptr), Now - 1.hour.toMillis)
+    val s = state(IndexEntry.Live(ptr, UUID.randomUUID()), Now - 1.hour.toMillis)
     TombstoneDeletion.deletable(s, Now, 1.minute, Set()) should be (None)
 
   private def keyState(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[Option[ValueState]] =

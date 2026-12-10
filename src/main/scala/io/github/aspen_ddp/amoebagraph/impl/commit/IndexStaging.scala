@@ -4,10 +4,10 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, ObjectReads}
-import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, RecordCodec}
+import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, LabelEntry, RecordCodec}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectRevision, Value}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -69,14 +69,14 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
     * finds its tree
     *
     * @param kind the vertex or edge label index
-    * @param inserts the label, id and pointer of each new vertex or edge
+    * @param inserts the label, id and entry (pointer and creating token) of each new vertex or edge
     * @param deletes the label and id of each removed vertex or edge
     */
   def stageLabels(kind: IndexKind, hosts: Map[String, Option[KeyValueObjectPointer]],
-                  inserts: Vector[(String, GraphId, DataObjectPointer)], deletes: Vector[(String, GraphId)])
+                  inserts: Vector[(String, GraphId, LabelEntry)], deletes: Vector[(String, GraphId)])
                  (using Transaction): Future[Unit] =
     val labels = (inserts.map(_._1) ++ deletes.map(_._1)).distinct
-    val insertsByLabel = inserts.groupMap(_._1)(e => ObjectReads.idKey(e._2) -> Value(e._3.toArray))
+    val insertsByLabel = inserts.groupMap(_._1)(e => ObjectReads.idKey(e._2) -> Value(RecordCodec.encode(e._3)))
     val deletesByLabel = deletes.groupMap(_._1)(e => ObjectReads.idKey(e._2))
 
     sequentially(labels): label =>

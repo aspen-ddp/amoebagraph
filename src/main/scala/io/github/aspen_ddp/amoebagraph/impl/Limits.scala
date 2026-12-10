@@ -27,10 +27,11 @@ object Limits:
     */
   val PairOverhead: Int = 24
 
-  /** The largest value of an index or label tree entry: an `IndexEntry` (a pointer, or a removal's 16-byte token, in
-    * protobuf framing), a label index entry's host pointer, a label tree entry's pointer
+  /** The largest value of an index or label tree entry: an `IndexEntry` (a pointer and a 16-byte creating token, or a
+    * removal's token, in protobuf framing), a label index entry's host pointer, a label tree entry's `LabelEntry` (a
+    * pointer and a creating token)
     */
-  val IndexValueAllowance: Int = PointerAllowance + 8
+  val IndexValueAllowance: Int = PointerAllowance + 24
 
   /** The protobuf framing of a property tree entry's `StoredValue` around its bytes or its large value's pointer */
   val StoredValueFraming: Int = 16

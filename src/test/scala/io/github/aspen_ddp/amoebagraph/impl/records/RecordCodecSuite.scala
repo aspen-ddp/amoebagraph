@@ -41,6 +41,15 @@ class RecordCodecSuite extends AnyFunSuite with Matchers:
       RecordCodec.decodeVertex(bytes) shouldBe v
       RecordCodec.encodedSize(v) shouldBe bytes.length
 
+  test("index and label entries round-trip with their tokens"):
+    val p = dptr()
+    val t = UUID.randomUUID()
+    RecordCodec.decodeIndexEntry(RecordCodec.encode(IndexEntry.Live(p, t))) shouldBe IndexEntry.Live(p, t)
+    RecordCodec.decodeIndexEntry(RecordCodec.encode(IndexEntry.Removed(t))) shouldBe IndexEntry.Removed(t)
+    RecordCodec.decodeLabelEntry(RecordCodec.encode(LabelEntry(p, t))) shouldBe LabelEntry(p, t)
+    RecordCodec.encode(IndexEntry.Live(p, t)).length should be <= io.github.aspen_ddp.amoebagraph.impl.Limits.IndexValueAllowance
+    RecordCodec.encode(LabelEntry(p, t)).length should be <= io.github.aspen_ddp.amoebagraph.impl.Limits.IndexValueAllowance
+
   test("overflow edges with no heads round-trip"):
     val v = VertexRecord(gid("v"), "", PropertySet.Embedded(Map.empty), EdgeSet.Overflow(None, None), UUID.randomUUID())
     RecordCodec.decodeVertex(RecordCodec.encode(v)) shouldBe v

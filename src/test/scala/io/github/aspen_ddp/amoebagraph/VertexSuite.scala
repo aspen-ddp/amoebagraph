@@ -66,7 +66,7 @@ class VertexSuite extends GraphTestSuite:
       vertexEntry <- db.indexes.tree(IndexKind.Vertex).flatMap(_.get(Key(id("a").bytes.toByteArray)))
     yield
       // The label tree holds the pointer the vertex index entry holds
-      entry.map(_.value.bytes.toList) should be(vertexEntry.map: vs =>
+      entry.map(e => RecordCodec.decodeLabelEntry(e.value.bytes).pointer.toArray.toList) should be(vertexEntry.map: vs =>
         RecordCodec.decodeIndexEntry(vs.value.bytes).live.get.toArray.toList)
       entry should not be empty
 

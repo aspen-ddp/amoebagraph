@@ -49,7 +49,9 @@ no extra reads.
 ### Indexes
 
 Four KeyValue TKVLs: vertex id → vertex pointer, edge id → outgoing vertex pointer, vertex label → label host, edge
-label → label host (each label host roots a tree of the ids with that label). Removing a vertex or edge overwrites its
+label → label host (each label host roots a tree of the ids with that label, each id → the same pointer as its index
+entry). Every index and label tree entry of a vertex or edge also holds its creating token, the one its record or
+copies hold, so an entry tells which vertex or edge it names even after the id has been used again. Removing a vertex or edge overwrites its
 id's entry with a tombstone carrying the removing transaction's token instead of deleting the key; readers treat a
 tombstone as absent. Tombstones are deleted once they are safe to delete (see "Deleting tombstones").
 

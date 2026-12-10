@@ -174,7 +174,7 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
       case None => Future.successful(None)
       case Some(host) =>
         db.indexes.labelTree(host).flatMap(_.get(key)).map(_.map: vs =>
-          LabelEntry(host, key, ObjectReads.labelEntryPointer(vs.value), vs.revision))
+          LabelEntry(host, key, ObjectReads.labelEntry(vs.value).pointer, vs.revision))
 
   /** What a property set holds that still exists: its tree, read whole, and its large values */
   private def ownedObjects(props: PropertySet): Future[OwnedObjects] =

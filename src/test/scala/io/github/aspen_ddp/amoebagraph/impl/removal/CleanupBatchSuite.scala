@@ -1,9 +1,9 @@
 package io.github.aspen_ddp.amoebagraph.impl.removal
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.{DatabaseConfig, GraphDatabase, GraphId, GraphTestSuite, GraphTransaction, RemovalTestSupport}
+import io.github.aspen_ddp.amoebagraph.{DatabaseConfig, Direction, GraphDatabase, GraphId, GraphTestSuite, GraphTransaction, RemovalTestSupport}
 import io.github.aspen_ddp.amoebagraph.impl.IndexKind
-import io.github.aspen_ddp.amoebagraph.impl.commit.Collided
+import io.github.aspen_ddp.amoebagraph.impl.commit.{Collided, StagedBytes}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeSet, IndexEntry, OverflowNode, RecordCodec}
 import io.github.aspen_ddp.aspen.client.TransactionAborted
 import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
@@ -120,3 +120,45 @@ class CleanupBatchSuite extends GraphTestSuite:
       failure should (be(a[TransactionAborted]) or be(a[Collided]))
       after.flatMap(_.edges).map(_.edgeId) should not contain id("e")
       register.entries shouldBe empty
+
+  atest("a neighbour's estimate counts what the batch writes, nothing for what it only reads"):
+    given ExecutionContext = executionContext
+    import CleanupPlan.{Bytes, NeighbourRead, Plan}
+    for
+      db <- hub()
+      vp <- pointer(db, id("v"))
+      rh <- pointer(db, id("h")).flatMap(db.reads.readVertex)
+      head = rh.record.edges match
+        case EdgeSet.Overflow(_, in) => in
+        case EdgeSet.Embedded(_, _) => fail("h's edges did not overflow")
+      nodes <- db.reads.listNodes(head, ns => ns.exists(_.node.edges.exists(_.edgeId == id("e"))))
+    yield
+      nodes.size should be > 1
+      val read = NeighbourRead.Read(rh, Map(Direction.In -> nodes))
+      Plan.neighbourBytes(read, Map(), vp) shouldBe Bytes.zero
+      // h keeps edges, so only the node holding the copy is written
+      Plan.neighbourBytes(read, Map(Direction.In -> Set(id("e"))), vp).keeping shouldBe nodes.last.state.data.size
+
+  atest("a neighbour's estimate, for a list the batch empties, counts the vertex and a deletion for each node"):
+    given ExecutionContext = executionContext
+    import CleanupPlan.{Bytes, NeighbourRead, Plan}
+    // Edges v -> h, twenty a transaction, until h's in list has at least two nodes
+    def round(db: GraphDatabase, n: Int): Future[Unit] =
+      commit(db)(tx => (0 until 20).foreach(i => tx.addEdge(id(s"g-$n-$i"), "knows", id("v"), id("h"))))
+        .flatMap(_ => inList(db, id("h")))
+        .flatMap(nodes => if nodes.size >= 2 then Future.unit else round(db, n + 1))
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db)(tx => Seq("v", "h").foreach(x => tx.addVertex(id(x), "person")))
+      _ <- round(db, 0)
+      vp <- pointer(db, id("v"))
+      rh <- pointer(db, id("h")).flatMap(db.reads.readVertex)
+      head = rh.record.edges match
+        case EdgeSet.Overflow(_, in) => in
+        case EdgeSet.Embedded(_, _) => fail("h's edges did not overflow")
+      nodes <- db.reads.listNodes(head)
+    yield
+      val ids = nodes.flatMap(_.node.edges).map(_.edgeId).toSet
+      val read = NeighbourRead.Read(rh, Map(Direction.In -> nodes))
+      val expected = rh.state.data.size.toLong + nodes.size.toLong * StagedBytes.DeletionAllowance
+      Plan.neighbourBytes(read, Map(Direction.In -> ids), vp) shouldBe Bytes(expected, expected)

@@ -57,7 +57,7 @@ private[removal] object CleanupPlan:
     *
     * @param neighbours each neighbour read, by object id
     * @param removals the edges whose old copies each neighbour loses, by neighbour and direction
-    * @param neighbourBytes the estimate of each neighbour's writes and locks, and `neighbourTotal` their sum
+    * @param neighbourBytes the estimate of each neighbour's writes, and `neighbourTotal` their sum
     * @param edgeBytes the estimate of the edges' index and label writes and deletions
     * @param trees the index and label trees the batch writes: each batch may split or join a node or two
     */
@@ -66,7 +66,7 @@ private[removal] object CleanupPlan:
                         neighbourTotal: Bytes, edgeBytes: Long, trees: Set[TreeRef]):
 
     /** An upper estimate of the bytes the batch writes, V and its place aside: each object written counts its size as
-      * read, removals only shrink it, and each one deleted or locked `StagedBytes.DeletionAllowance`
+      * read, removals only shrink it, and each one deleted `StagedBytes.DeletionAllowance`
       */
     def bytes(unlink: Boolean, indexNodeSize: Int): Long =
       neighbourTotal(unlink) + edgeBytes + 2L * indexNodeSize * trees.size
@@ -87,28 +87,41 @@ private[removal] object CleanupPlan:
   object Plan:
     val empty: Plan = Plan(Vector(), Map(), Map(), Map(), Bytes.zero, 0, Set())
 
-    /** A neighbour's writes and locks: its vertex at its size; of each list read, a node losing a copy at its size,
-      * and any other at a lock's. Unlinking, a node other than the head that loses a copy or was read empty may be
-      * deleted, its predecessor then rewritten
+    /** A neighbour's writes: what of it the batch only reads costs nothing, as it is not locked. Its vertex counts its
+      * size when it is written: it holds embedded copies and loses one, or a list is emptied, which happens when it
+      * was read to its end and every node read is left without a copy (`EdgeListPlanner.planListRemoval`). Each node
+      * of an emptied list is deleted. Otherwise, of each list read, a node losing a copy counts its size, and,
+      * unlinking, a node other than the head that is left empty is deleted and its predecessor rewritten
       */
     def neighbourBytes(n: NeighbourRead, removes: Map[Direction, Set[GraphId]], vertex: DataObjectPointer): Bytes =
       n match
         case NeighbourRead.Deleted => Bytes.zero
         case NeighbourRead.Read(rv, nodes) =>
-          val own = rv.state.data.size.toLong
+          def removed(ids: Set[GraphId])(c: EdgeCopy) = ids.contains(c.edgeId) && c.other.id == vertex.id
+          def emptied(d: Direction, ns: Vector[ReadNode]) =
+            val ids = removes.getOrElse(d, Set())
+            ids.nonEmpty && ns.lastOption.exists(_.node.next.isEmpty) && ns.forall(_.node.edges.forall(removed(ids)))
+          val written = rv.record.edges match
+            case EdgeSet.Embedded(_, _) => removes.values.exists(_.nonEmpty)
+            case EdgeSet.Overflow(_, _) => nodes.exists(emptied)
+          val own = if written then rv.state.data.size.toLong else 0L
           nodes.foldLeft(Bytes(own, own)): (acc, entry) =>
             val (d, ns) = entry
             val ids = removes.getOrElse(d, Set())
-            ns.indices.foldLeft(acc): (sum, i) =>
-              val size = ns(i).state.data.size.toLong
-              val edges = ns(i).node.edges
-              val touched = edges.exists(c => ids.contains(c.edgeId) && c.other.id == vertex.id)
-              val written = if touched then size else StagedBytes.DeletionAllowance.toLong
-              val unlinked =
-                if i > 0 && ids.nonEmpty && (touched || edges.isEmpty) then
-                  StagedBytes.DeletionAllowance + ns(i - 1).state.data.size.toLong
-                else 0L
-              sum + Bytes(written + unlinked, written)
+            if emptied(d, ns) then
+              val deletions = ns.size.toLong * StagedBytes.DeletionAllowance
+              acc + Bytes(deletions, deletions)
+            else
+              ns.indices.foldLeft(acc): (sum, i) =>
+                val size = ns(i).state.data.size.toLong
+                val edges = ns(i).node.edges
+                val touched = edges.exists(removed(ids))
+                val rewritten = if touched then size else 0L
+                val unlinked =
+                  if i > 0 && ids.nonEmpty && edges.forall(removed(ids)) then
+                    StagedBytes.DeletionAllowance + ns(i - 1).state.data.size.toLong
+                  else 0L
+                sum + Bytes(rewritten + unlinked, rewritten)
 
   /** An index or label tree a batch writes */
   enum TreeRef:

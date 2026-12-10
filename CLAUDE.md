@@ -21,9 +21,10 @@ requirements), updates `docs/Design.md` in the same change.
   does not use
 
 - Every AspenClient used with a database must register `GraphDatabase.typeFactories` (its `userTypeFactories`,
-  as AmoebaFS does). They hold AmoebaGraph's types that Aspen decodes by type UUID, such as `PropertyTreeRootManager`,
-  carried by the finalization actions of property tree writes, and `VertexCleanupTask`, the system task of a durable
-  vertex removal. A type UUID there never changes. Tests get them from `GraphTestSuite`
+  as AmoebaFS does). They hold AmoebaGraph's types that Aspen decodes by type UUID, such as `PropertyTreeRootManager`
+  and `LabelTreeRootManager`, carried by the finalization actions of property tree and label tree writes, and
+  `VertexCleanupTask`, the system task of a durable vertex removal. A type UUID there never changes. Tests get them
+  from `GraphTestSuite`
 - Aspen hosts run those finalization actions and system tasks too, so every host needs AmoebaGraph's jar loaded:
   placed under `<host-dir>/jars/<version>/` and the host started with `aspen host <host-dir> --load-jars=<version>`
   (Aspen's UsageGuide, "Loading Your Types into Hosts"). The host finds `impl.AmoebaGraphTypes` through the
@@ -36,7 +37,7 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 | Package | Holds |
 |---|---|
 | (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads`, `TombstoneCleanup`, `TombstoneCleanupSettings`, `SweepReport` |
-| `impl` | `Limits`, `DatabaseRoot`, `Indexes`, `Allocation`, `ObjectReads` (every read of stored objects), `TransactionReads` (a transaction's remembered reads), `IndexWalks`, `PropertyTree` and its `PropertyTreeRootManager`, and the type registration: `AmoebaGraphTypes` (the `AspenTypeProvider`) and `StaticTypeRegistry` |
+| `impl` | `Limits`, `DatabaseRoot`, `Indexes`, `Allocation`, `ObjectReads` (every read of stored objects), `TransactionReads` (a transaction's remembered reads), `IndexWalks`, `PropertyTree` and its `PropertyTreeRootManager`, `LabelTreeRootManager` (label trees), both on `DeletableTreeRootManager` (a deleted tree's pending finalization actions complete), and the type registration: `AmoebaGraphTypes` (the `AspenTypeProvider`) and `StaticTypeRegistry` |
 | `impl/records` | The persisted records and their encoding |
 | `impl/plan` | The pure planners: `PropertyPlanner`, `EdgeListPlanner`, `ReservedPointer` |
 | `impl/commit` | Committing a transaction to Aspen: `CommitLoop`, `CommitAttempt`, `AttemptPlanner` (reads and plans an attempt with the pure planners), `Operation`, `ReadSet`/`ReadValidation`, `IndexStaging`, `Recognition` |

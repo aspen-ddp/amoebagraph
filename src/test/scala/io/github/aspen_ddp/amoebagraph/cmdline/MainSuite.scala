@@ -1,0 +1,30 @@
+package io.github.aspen_ddp.amoebagraph.cmdline
+
+import io.github.aspen_ddp.aspen.cmdline.CommandLineProgramTests
+
+class MainSuite extends CommandLineProgramTests:
+
+  programTests(Main)
+
+  test("the commands are create and list"):
+    Main.Commands.map(_.name) shouldBe List("create", "list")
+
+  test("create takes a name, an allocator, and optional allocators and sizes"):
+    val plain = parseClientCommand(Main, "create", "g", "fast").getOrElse(fail("create did not parse"))
+    plain.name shouldBe "g"
+    plain.allocator shouldBe "fast"
+    plain.indexAllocator shouldBe None
+    plain.nodeAllocator shouldBe None
+    plain.sizes shouldBe Map()
+
+    val all = parseClientCommand(Main, "create", "--index", "i", "--node", "n", "--vertex-embedded", "1",
+      "--edge-embedded", "2", "--property-tree-node", "3", "--index-node", "4", "--key-limit", "5",
+      "--embedded-value", "6", "--absolute-value", "7", "g", "fast").getOrElse(fail("create did not parse"))
+    all.indexAllocator shouldBe Some("i")
+    all.nodeAllocator shouldBe Some("n")
+    all.sizes shouldBe Map("vertex-embedded" -> 1, "edge-embedded" -> 2, "property-tree-node" -> 3,
+      "index-node" -> 4, "key-limit" -> 5, "embedded-value" -> 6, "absolute-value" -> 7)
+    all.sizes.keySet shouldBe CreateCommand.SizeOptions.map(_._1).toSet
+
+    parseClientCommand(Main, "create", "g").isEmpty shouldBe true
+    parseClientCommand(Main, "create", "--key-limit", "big", "g", "fast").isEmpty shouldBe true

@@ -1,0 +1,21 @@
+package io.github.aspen_ddp.amoebagraph
+
+import io.github.aspen_ddp.amoebagraph.impl.{AmoebaGraphTypes, PropertyTreeRootManager}
+import io.github.aspen_ddp.aspen.client.AspenTypeProvider
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+import java.util.ServiceLoader
+import scala.jdk.CollectionConverters.*
+
+/** Aspen hosts started with `--load-jars` find AmoebaGraph's types through Java's ServiceLoader */
+class TypeProviderSuite extends AnyFunSuite with Matchers:
+
+  test("the ServiceLoader finds AmoebaGraph's type provider, which yields the property tree root manager"):
+    val providers = ServiceLoader.load(classOf[AspenTypeProvider]).iterator().asScala.toList
+    val ours = providers.collect { case p: AmoebaGraphTypes => p }
+    ours should have size 1
+    ours.head.factories should contain(PropertyTreeRootManager)
+
+  test("clients register the same factories as the provider gives hosts"):
+    GraphDatabase.typeFactories shouldBe new AmoebaGraphTypes().factories

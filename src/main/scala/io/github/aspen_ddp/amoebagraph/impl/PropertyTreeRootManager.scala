@@ -18,7 +18,7 @@ import scala.concurrent.{ExecutionContext, Future}
   * Write paths (`prepareRootUpdate`, `createInitialNode`, `prepareRequireEmpty`) and `readStoredRoot` still fail on a
   * deleted host.
   *
-  * Registered with Aspen through `StaticTypeRegistry.factories`, which every client of a database must register.
+  * Registered with Aspen through `AmoebaGraphTypes`, which every client of a database and every host must register.
   */
 class PropertyTreeRootManager(val client: AspenClient,
                               val host: KeyValueObjectPointer,

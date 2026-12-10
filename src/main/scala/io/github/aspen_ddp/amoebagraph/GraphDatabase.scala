@@ -2,9 +2,9 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
-import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
-import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
 
@@ -13,9 +13,10 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** A graph database, registered by name in Aspen.
   *
-  * Its `client` must have `impl.StaticTypeRegistry.factories` among its registered types (the `userTypeFactories` of
-  * the AspenClient it is made with): Aspen's finalization actions on property trees carry AmoebaGraph's root manager,
-  * and a client that cannot decode it cannot finish them.
+  * Its `client` must have `GraphDatabase.typeFactories` among its registered types (the `userTypeFactories` of the
+  * AspenClient it is made with): Aspen's finalization actions on property trees carry AmoebaGraph's root manager,
+  * and a client that cannot decode it cannot finish them. Aspen hosts run those actions too, and load the same types
+  * from AmoebaGraph's jar (`aspen host <dir> --load-jars=<version>`, which finds `impl.AmoebaGraphTypes`).
   */
 class GraphDatabase(val client: AspenClient,
                     val uuid: UUID,
@@ -104,6 +105,11 @@ class GraphDatabase(val client: AspenClient,
 object GraphDatabase:
   /** The Aspen registry namespace database names are registered in */
   val RegistryNamespace = "amoebagraph"
+
+  /** AmoebaGraph's types, which every AspenClient used with a database must register (its `userTypeFactories`). Hosts
+    * load the same list from AmoebaGraph's jar (`impl.AmoebaGraphTypes`)
+    */
+  def typeFactories: List[RegisteredTypeFactory] = StaticTypeRegistry.factories
 
   private[amoebagraph] def vertex(rv: ReadVertex): Vertex = Vertex(rv.record.id, rv.record.label)
 

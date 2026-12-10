@@ -1,7 +1,6 @@
 package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
-import io.github.aspen_ddp.amoebagraph.impl.StaticTypeRegistry
 import io.github.aspen_ddp.aspen.client.{PoolObjectAllocatorId, RegisteredTypeFactory}
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -13,7 +12,7 @@ class GraphTestSuite extends IntegrationTestSuite:
   override def testHostOptions: TestNetwork.HostOptions = super.testHostOptions.copy(clientStatusCache = true)
 
   /** AmoebaGraph's types, as every client of a database must register them */
-  override def userTypeFactories: List[RegisteredTypeFactory] = StaticTypeRegistry.factories
+  override def userTypeFactories: List[RegisteredTypeFactory] = GraphDatabase.typeFactories
 
   /** The default configuration, with both allocators the bootstrap pool */
   def defaultConfig: DatabaseConfig =

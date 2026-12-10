@@ -48,7 +48,7 @@ Cleanup against a node rewritten faster than a read and a commit
     gone.
   - Aspen appends (after "Appending edges instead of rewriting nodes"): a removal record appended to the node needs
     no revision.
-    
+
 An index into overflow lists
   getEdge, removeEdge (impl), the edge index's value
   Finding an edge by id reads its outgoing vertex and scans the vertex's outgoing overflow list, up to many 10 MiB

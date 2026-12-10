@@ -37,7 +37,7 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
 
   /** Writes ids' entries in the vertex or edge index: a new id's under `DoesNotExist`, an id whose key the attempt
     * read (live or tombstone) at the key's revision as read. An id taken since it was read fails `IdAlreadyInUse`; a
-    * key otherwise changed since is a collision
+    * key otherwise changed since, a new id's key made a tombstone included, is a collision
     */
   def stageIdIndex(kind: IndexKind, writes: Vector[IndexWrite])(using Transaction): Future[Unit] =
     val ref = IndexRef.Index(kind)
@@ -48,7 +48,14 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
         TKVLInsert(ObjectReads.idKey(w.id), Value(RecordCodec.encode(w.entry)),
           requireDoesNotExist = w.revision.isEmpty, requiredRevision = w.revision)
       db.indexes.tree(kind).flatMap(batch(ref, _, inserts, Nil)).recoverWith:
-        case e: KeyAlreadyExists => Future.failed(IdAlreadyInUse(GraphId(ByteString.copyFrom(e.key.bytes))))
+        case e: KeyAlreadyExists =>
+          // The key was absent when read. A live entry now is another transaction's id; a tombstone, an id created
+          // and removed since, which the next attempt overwrites at its revision
+          val id = GraphId(ByteString.copyFrom(e.key.bytes))
+          db.reads.indexEntry(kind, id).flatMap: now =>
+            Future.failed:
+              if now.flatMap(_.entry.live).isDefined then IdAlreadyInUse(id)
+              else Collided("a new id's index key became a tombstone after it was read")
         case _: KeyNotAtRevision => Future.failed(Collided("an index entry changed after it was read"))
 
   /** Inserts each new id into its label's tree, creating the tree of a label used for the first time, and deletes

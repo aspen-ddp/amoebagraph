@@ -166,6 +166,20 @@ class VertexSuite extends GraphTestSuite:
       first should be(Some(Vertex(id("a"), "person")))
       second should be(None)
 
+  atest("an id created and removed between plan and staging is a collision; one created then is IdAlreadyInUse"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      // The id's key becomes a tombstone after the plan read it absent
+      tombstoned <- new CommitAttempt(db, Vector(Operation.AddVertex(id("a"), "robot", Map())), UUID.randomUUID(),
+        false, () => commit(db)(_.addVertex(id("a"), "person")).flatMap(_ => commit(db)(_.removeVertex(id("a")))))
+        .run()
+      live <- attemptWithRace(db, Vector(Operation.AddVertex(id("b"), "robot", Map())))(_.addVertex(id("b"), "person"))
+        .failed
+    yield
+      tombstoned should be(AttemptOutcome.Collision)
+      live shouldBe a[IdAlreadyInUse]
+
   /** The stored value of a property of a vertex */
   private def stored(db: GraphDatabase, v: GraphId, key: String)(using ExecutionContext): Future[Option[StoredValue]] =
     db.reads.vertex(v).flatMap(rv => db.reads.storedValues(rv.get.record.properties, Set(key))).map(_.get(key))

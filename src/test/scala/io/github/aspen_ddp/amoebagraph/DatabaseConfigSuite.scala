@@ -1,5 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
+import io.github.aspen_ddp.amoebagraph.codec
+import io.github.aspen_ddp.amoebagraph.error.InvalidConfig
 import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -53,3 +55,20 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
 
   test("config round-trips through protobuf"):
     DatabaseConfig.decode(cfg.encode()) shouldBe cfg
+
+  test("maxTransactionBytes defaults to 24 MiB and survives encoding"):
+    cfg.maxTransactionBytes shouldBe 24 * 1024 * 1024
+    DatabaseConfig.decode(cfg.copy(maxTransactionBytes = 50 * 1024 * 1024).encode()).maxTransactionBytes shouldBe
+      50 * 1024 * 1024
+
+  test("a config encoded without maxTransactionBytes decodes to the default"):
+    // proto3 leaves an absent field at 0
+    val bytes = codec.DatabaseConfig.parseFrom(cfg.encode()).copy(maxTransactionBytes = 0).toByteArray
+    DatabaseConfig.decode(bytes).maxTransactionBytes shouldBe 24 * 1024 * 1024
+
+  test("a budget below two objects and four index nodes is refused"):
+    val floor = Limits.minTransactionBytes(4 * 1024 * 1024, 128 * 1024)
+    floor shouldBe 2L * 4 * 1024 * 1024 + 4L * 128 * 1024
+    Limits.from(cfg.copy(maxTransactionBytes = (floor - 1).toInt), Some(4 * 1024 * 1024), None)
+      .left.toOption.get.shouldBe(a[InvalidConfig])
+    Limits.from(cfg.copy(maxTransactionBytes = floor.toInt), Some(4 * 1024 * 1024), None).isRight shouldBe true

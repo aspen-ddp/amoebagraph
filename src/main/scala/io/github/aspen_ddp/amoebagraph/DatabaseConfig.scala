@@ -14,7 +14,8 @@ final case class DatabaseConfig(
     indexTreeNodeSize: Int = 128 * 1024,
     propertyKeyLimit: Int = 16 * 1024,
     embeddedValueLimit: Int = 64 * 1024,
-    absoluteValueLimit: Int = 10 * 1024 * 1024):
+    absoluteValueLimit: Int = 10 * 1024 * 1024,
+    maxTransactionBytes: Int = DatabaseConfig.DefaultMaxTransactionBytes):
 
   def encode(): Array[Byte] =
     PbDatabaseConfig(
@@ -26,10 +27,13 @@ final case class DatabaseConfig(
       indexTreeNodeSize = indexTreeNodeSize,
       propertyKeyLimit = propertyKeyLimit,
       embeddedValueLimit = embeddedValueLimit,
-      absoluteValueLimit = absoluteValueLimit
+      absoluteValueLimit = absoluteValueLimit,
+      maxTransactionBytes = maxTransactionBytes
     ).toByteArray
 
 object DatabaseConfig:
+  val DefaultMaxTransactionBytes: Int = 24 * 1024 * 1024
+
   def decode(a: Array[Byte]): DatabaseConfig =
     val pb = PbDatabaseConfig.parseFrom(a)
     DatabaseConfig(
@@ -41,5 +45,7 @@ object DatabaseConfig:
       pb.indexTreeNodeSize,
       pb.propertyKeyLimit,
       pb.embeddedValueLimit,
-      pb.absoluteValueLimit
+      pb.absoluteValueLimit,
+      // A config stored before the setting existed has 0
+      if pb.maxTransactionBytes == 0 then DefaultMaxTransactionBytes else pb.maxTransactionBytes
     )

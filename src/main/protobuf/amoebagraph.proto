@@ -29,6 +29,7 @@ message DatabaseConfig {
   uint32 property_key_limit                = 7;
   uint32 embedded_value_limit              = 8;
   uint32 absolute_value_limit              = 9;
+  uint32 max_transaction_bytes             = 10;
 }
 
 // A property value: inline bytes, or the pointer (DataObjectPointer encoding) and byte size of a separate object

@@ -81,6 +81,12 @@ object Limits:
     val entry = prefixed(keyLimit) + prefixed(math.max(valueLimit, PointerAllowance) + StoredValueFraming)
     2 * entry + 2 * overhead - 1
 
+  /** The smallest per-commit byte budget: two of the largest objects, plus an index and a label tree batch that may
+    * each split a node
+    */
+  def minTransactionBytes(objectLimit: Int, indexNodeSize: Int): Long =
+    2L * objectLimit + 4L * indexNodeSize
+
   /** Refuses with `InvalidConfig` a limit that is not positive, a size that does not fit the node allocator's
     * objects, an index node size (`indexNodeSize`, after the index allocator's cap) below `indexNodeFloor` of
     * `propertyKeyLimit`, and a property tree node size below `propertyNodeFloor` of `propertyKeyLimit` and
@@ -103,7 +109,8 @@ object Limits:
       "indexTreeNodeSize" -> config.indexTreeNodeSize,
       "propertyKeyLimit" -> config.propertyKeyLimit,
       "embeddedValueLimit" -> config.embeddedValueLimit,
-      "absoluteValueLimit" -> config.absoluteValueLimit
+      "absoluteValueLimit" -> config.absoluteValueLimit,
+      "maxTransactionBytes" -> config.maxTransactionBytes
     )
     val fitting = List(
       "vertexEmbeddedPropertiesLimit" -> config.vertexEmbeddedPropertiesLimit,
@@ -129,6 +136,9 @@ object Limits:
               Left(InvalidConfig(s"propertyTreeNodeSize of ${config.propertyTreeNodeSize} bytes is below the " +
                 s"$treeFloor bytes a property of the largest key (propertyKeyLimit, ${config.propertyKeyLimit} bytes) " +
                 s"and embedded value (embeddedValueLimit, ${config.embeddedValueLimit} bytes) needs"))
+            else if config.maxTransactionBytes < minTransactionBytes(objectLimit, indexNodeSize) then
+              Left(InvalidConfig(s"maxTransactionBytes of ${config.maxTransactionBytes} bytes is below the " +
+                s"${minTransactionBytes(objectLimit, indexNodeSize)} bytes one edge operation may write"))
             else
               val capped = config.copy(
                 absoluteValueLimit = math.min(config.absoluteValueLimit, objectLimit),

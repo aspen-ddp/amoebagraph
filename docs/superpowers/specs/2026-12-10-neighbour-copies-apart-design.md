@@ -46,8 +46,10 @@ either); a cheaper normal path (batches that do not race are unchanged).
   - is pinned by those writes; it allocates nothing.
   A neighbour found deleted, or without the copies, needs no transaction. A small transaction that fails fails the
   step as a race; what the committed ones removed stays removed, so the next step (apart again) has less to do.
-  Then the batch prepares again, finds those copies gone, and commits what is left: V, the entries, the trees, with no
-  neighbour object written. It may still race on V or an index node, handled as today by `nextBudget`.
+  Then the batch commits the plan it prepared with no neighbour object written: V, the entries, the trees. It does
+  not prepare again: the copies are gone, and a second prepare could take more edges, with neighbours not cleared.
+  V, the entries and the trees are still written at their revisions as read. It may still race on V or an index
+  node, handled as today by `nextBudget`.
 - **Two runners.** Two runners' small transactions on one neighbour write the same node at one revision: one aborts.
   A small transaction against the other runner's batch collides the same way. Nothing is applied twice.
 - **Docs.** `docs/Design.md`'s cleanup section and unsuitable workloads line describe the step apart and what is left

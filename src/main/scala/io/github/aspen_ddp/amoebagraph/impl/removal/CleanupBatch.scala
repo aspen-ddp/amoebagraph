@@ -73,28 +73,33 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
     stageAndCommit(p.place, p.plan, p.unlink, p.done, p.vOwned)
       .map(_ => if p.done then CleanupProgress.Done else CleanupProgress.Continuing)
 
-  /** Removes the neighbours' copies of what `prepare` decided in small transactions of their own, one neighbour at a
-    * time, then commits the rest with no neighbour object written. Each small transaction reads its neighbour afresh,
-    * so it races the neighbour's writers over one read and one commit, not over the batch's reads
+  /** Removes the neighbours' copies of what `prepare` decided in small transactions of their own (`clear`), a run of
+    * the works at a time (`runs`), then commits the works with no neighbour object written. Each small transaction
+    * reads its neighbour afresh, so it races the neighbour's writers over one read and one commit, not over the batch's
+    * reads. When one fails, the works of the runs before it are committed first, and the step then fails with its
+    * error: V's copy and the neighbour's go together, so no later step finds a neighbour without the copy V still
+    * holds, which it could only tell by reading the neighbour's list to its end
     */
-  def commitApart(p: Prepared): Future[CleanupProgress] =
-    clearNeighbours(p).flatMap(_ => commit(p.withoutNeighbourWrites))
+  def commitApart(p: Prepared,
+                  clear: (DataObjectPointer, Map[Direction, Set[GraphId]]) => Future[Unit] = clearNeighbour(_, _))
+      : Future[CleanupProgress] =
+    def from(rs: List[Run], cleared: Int): Future[CleanupProgress] = rs match
+      case Nil => commit(p.withoutNeighbourWrites(p.plan.works.size))
+      case r :: rest =>
+        r.clear.fold(Future.unit)(clear.tupled).transformWith:
+          case scala.util.Success(_) => from(rest, r.until)
+          case scala.util.Failure(e) if cleared == 0 => Future.failed(e)
+          case scala.util.Failure(e) => commit(p.withoutNeighbourWrites(cleared)).flatMap(_ => Future.failed(e))
+    from(runs(p).toList, 0)
 
   // ---- Clearing neighbours apart ----
-
-  private def clearNeighbours(p: Prepared): Future[Unit] =
-    p.plan.removals.foldLeft(Future.unit): (acc, entry) =>
-      val (id, removes) = entry
-      p.plan.neighbours.get(id) match
-        case Some(NeighbourRead.Read(rv, _)) => acc.flatMap(_ => clearNeighbour(rv.pointer, removes))
-        case _ => acc
 
   /** Removes V's copies of the edges in `removes` (by direction) from the neighbour at `n`, read afresh, in a
     * transaction of its own that writes only the objects holding them, at their revisions as read (its pin), and
     * unlinks no node it empties: unlinking rewrites the predecessor, often a busy head. None when the neighbour is
     * deleted or holds none of the copies
     */
-  private def clearNeighbour(n: DataObjectPointer, removes: Map[Direction, Set[GraphId]]): Future[Unit] =
+  private[removal] def clearNeighbour(n: DataObjectPointer, removes: Map[Direction, Set[GraphId]]): Future[Unit] =
     readFresh(n, removes).flatMap:
       case NeighbourRead.Deleted => Future.unit
       case r: NeighbourRead.Read =>
@@ -103,7 +108,11 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
           Future.unit
         else
           val tx = db.client.newTransaction()
-          stageNeighbour(r, removes, unlink = false)(using tx)
+          try stageNeighbour(r, removes, unlink = false)(using tx)
+          catch
+            case e: Throwable =>
+              tx.abort(e)
+              throw e
           tx.commit().map(_ => ())
 
   /** The neighbour at `n` as it is now: its vertex, and of each direction in `removes`, its list head first as far as
@@ -390,8 +399,37 @@ private[removal] object CleanupBatch:
     */
   final case class Prepared(place: Option[CleanupPlan.Place], plan: CleanupPlan.Plan, unlink: Boolean, done: Boolean,
                             vOwned: OwnedObjects):
-    /** As prepared, with no neighbour losing a copy: once `commitApart` removed them, no neighbour object is written */
-    def withoutNeighbourWrites: Prepared = copy(plan = plan.copy(removals = Map()))
+    /** As prepared, with only the first `taken` works and no neighbour losing a copy: once `commitApart` removed
+      * those works' copies, no neighbour object is written. V is deleted only when every work is taken
+      */
+    def withoutNeighbourWrites(taken: Int): Prepared =
+      copy(plan = plan.copy(works = plan.works.take(taken), removals = Map()), done = done && taken == plan.works.size)
+
+  /** The works of a batch apart before index `until` (from the previous run's), and the neighbour, if any, whose
+    * copies of them a small transaction removes, with the edges it loses by direction
+    */
+  final case class Run(until: Int, clear: Option[(DataObjectPointer, Map[Direction, Set[GraphId]])])
+
+  /** The works of `p`, in order, cut into runs that each clear at most one neighbour: a run ends where the next work's
+    * copy is in another neighbour. A neighbour with works in several runs is cleared once per run
+    */
+  def runs(p: Prepared): Vector[Run] =
+    val works = p.plan.works
+    def loses(c: EdgeCopy): Option[Direction] =
+      p.plan.removals.get(c.other.id).flatMap(_.collectFirst { case (d, ids) if ids.contains(c.edgeId) => d })
+    works.indices.foldLeft(Vector.empty[Run]): (acc, i) =>
+      val c = works(i).copy
+      loses(c) match
+        case None =>
+          acc.lastOption.fold(acc :+ Run(i + 1, None))(last => acc.init :+ last.copy(until = i + 1))
+        case Some(d) =>
+          acc.lastOption match
+            case Some(Run(_, Some((n, removes)))) if n.id == c.other.id =>
+              acc.init :+ Run(i + 1, Some(n -> (removes + (d -> (removes.getOrElse(d, Set()) + c.edgeId)))))
+            case Some(Run(_, None)) =>
+              acc.init :+ Run(i + 1, Some(c.other -> Map(d -> Set(c.edgeId))))
+            case _ =>
+              acc :+ Run(i + 1, Some(c.other -> Map(d -> Set(c.edgeId))))
 
   /** The read's result, None if it found its object deleted */
   def optional[A](read: Future[A])(using ExecutionContext): Future[Option[A]] =

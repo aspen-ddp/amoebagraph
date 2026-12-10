@@ -332,3 +332,71 @@ class CleanupBatchSuite extends GraphTestSuite:
       failure2 should (be(a[TransactionAborted]) or be(a[Collided]))
       hLater.state.revision shouldBe hAfter.state.revision
       register.entries shouldBe empty
+
+  /** v with embedded out edges e1 -> h1, e2 -> h1, e3 -> h2, e4 -> h1, in that order */
+  private def interleaved()(using ExecutionContext): Future[GraphDatabase] =
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db)(tx => Seq("v", "h1", "h2").foreach(x => tx.addVertex(id(x), "person")))
+      _ <- commit(db)(_.addEdge(id("e1"), "knows", id("v"), id("h1")))
+      _ <- commit(db)(_.addEdge(id("e2"), "knows", id("v"), id("h1")))
+      _ <- commit(db)(_.addEdge(id("e3"), "knows", id("v"), id("h2")))
+      _ <- commit(db)(_.addEdge(id("e4"), "knows", id("v"), id("h1")))
+    yield
+      db
+
+  /** The ids of the vertex's stored copies in the direction, dangling ones included */
+  private def stored(db: GraphDatabase, v: GraphId, d: Direction)(using ExecutionContext): Future[Vector[GraphId]] =
+    pointer(db, v).flatMap(storedAt(db, _, d))
+
+  private def storedAt(db: GraphDatabase, v: DataObjectPointer, d: Direction)
+                      (using ExecutionContext): Future[Vector[GraphId]] =
+    db.reads.readVertex(v).flatMap(rv => db.reads.edgeCopies(rv.record, d))
+      .map((out, in) => (if d == Direction.Out then out else in).map(_.edgeId))
+
+  atest("a batch's works are cut into runs that each clear one neighbour, in order"):
+    given ExecutionContext = executionContext
+    for
+      db <- interleaved()
+      v <- pointer(db, id("v"))
+      h1 <- pointer(db, id("h1"))
+      h2 <- pointer(db, id("h2"))
+      token <- beginRemoval(db, id("v"))
+      b <- batch(db, v, token)
+      p <- b.prepare()
+    yield
+      p.plan.works.map(_.copy.edgeId) shouldBe Vector("e1", "e2", "e3", "e4").map(id)
+      CleanupBatch.runs(p) shouldBe Vector(
+        CleanupBatch.Run(2, Some(h1 -> Map(Direction.In -> Set(id("e1"), id("e2"))))),
+        CleanupBatch.Run(3, Some(h2 -> Map(Direction.In -> Set(id("e3"))))),
+        CleanupBatch.Run(4, Some(h1 -> Map(Direction.In -> Set(id("e4"))))))
+
+  atest("a step apart whose clearing of a later neighbour fails commits the works before it, and fails"):
+    given ExecutionContext = executionContext
+    for
+      db <- interleaved()
+      v <- pointer(db, id("v"))
+      h2 <- pointer(db, id("h2"))
+      token <- beginRemoval(db, id("v"))
+      b <- batch(db, v, token)
+      p <- b.prepare()
+      failure <- recoverToExceptionIf[Collided](b.commitApart(p, (n, removes) =>
+        if n.id == h2.id then Future.failed(Collided("injected")) else b.clearNeighbour(n, removes)))
+      _ <- waitForTransactionsToComplete()
+      vOut <- storedAt(db, v, Direction.Out)
+      h1In <- stored(db, id("h1"), Direction.In)
+      h2In <- stored(db, id("h2"), Direction.In)
+      e1 <- db.reads.indexEntry(IndexKind.Edge, id("e1")).map(_.map(_.entry))
+      e3 <- db.reads.indexEntry(IndexKind.Edge, id("e3")).map(_.map(_.entry))
+      _ <- cleanUp(db, v, token)
+      register <- db.reads.removals()
+      h1After <- stored(db, id("h1"), Direction.In)
+    yield
+      failure.getMessage should include("injected")
+      vOut shouldBe Vector(id("e3"), id("e4"))
+      h1In shouldBe Vector(id("e4"))
+      h2In shouldBe Vector(id("e3"))
+      e1 shouldBe Some(IndexEntry.Removed(token))
+      e3.exists(_.live.isDefined) shouldBe true
+      register.entries shouldBe empty
+      h1After shouldBe empty

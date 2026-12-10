@@ -46,6 +46,10 @@ either); a cheaper normal path (batches that do not race are unchanged).
   - is pinned by those writes; it allocates nothing.
   A neighbour found deleted, or without the copies, needs no transaction. A small transaction that fails fails the
   step as a race; what the committed ones removed stays removed, so the next step (apart again) has less to do.
+  The batch's works are cleared a run at a time (`CleanupBatch.runs`: consecutive works whose copies are in one
+  neighbour). When a small transaction fails, the works of the runs before it are committed first (V and the
+  neighbours they cleared lose the copies together), then the step fails: otherwise a later step would find a cleared
+  neighbour without the copy V still holds, and read its whole list to prove it (found in the final review).
   Then the batch commits the plan it prepared with no neighbour object written: V, the entries, the trees. It does
   not prepare again: the copies are gone, and a second prepare could take more edges, with neighbours not cleared.
   V, the entries and the trees are still written at their revisions as read. It may still race on V or an index

@@ -116,8 +116,10 @@ removes each edge's copy from the neighbour, the edge's entries and tree, then r
 the progress. An entry is removed only while it holds the creating token of the vertex's copy: an id used again for a
 new edge meanwhile keeps that edge's entries. A neighbour is read only as far as the node holding its copy, and a
 neighbour itself being removed durably is not read at all: its own task deletes its copy. The last batch deletes the
-vertex's objects and its register entry. Batches lock every object they read, so two runners cannot double-apply; a
-batch that races halves its budget, down to one edge, and grows back after a success. Failures are retried forever:
+vertex's objects and its register entry. Every batch writes the vertex, and each neighbour object it changes, at their
+revisions as read, so two runners cannot double-apply. What it only reads of a neighbour is not locked, so edge changes
+elsewhere in a busy neighbour do not abort it. A batch that races halves its budget, down to one edge, and grows back
+after a success. Failures are retried forever:
 races logged at debug, anything else at warn (rate-limited).
 
 ### Deleting tombstones
@@ -194,7 +196,8 @@ the keys examined, the tombstones among them, the deleted and the skipped.
   its edges by id scans them, and removing it runs as a long background task. Properties are capped at 10 MiB per value;
   each object at 10 MiB. Large blobs belong elsewhere, referenced by id.
 - **Frequent removal of hub vertices.** Durable removal is the rare path: it is slow, holds a register slot until done,
-  may stall behind busy neighbours, and its start and end conflict with every concurrent edge-reading transaction.
+  may stall behind a neighbour whose node holding the edge's copy changes constantly, and its start and end conflict
+  with every concurrent edge-reading transaction.
 - **Large bulk transactions.** A transaction must fit the byte budget (24 MiB by default). Bulk loads and mass
   deletions must be split into many transactions.
 - **Analytical whole-graph scans.** Walks are not isolated snapshots, and a walk of all edges reads each edge through
@@ -217,5 +220,5 @@ the keys examined, the tombstones among them, the deleted and the skipped.
 ## Open work
 
 `Backlog.txt` lists what is known and not yet done: stale label entries after id reuse, cleanup
-batches on busy neighbours, empty label trees, cheaper edge walks, concurrent creation of one name, an index into
+batches on a busy neighbour node, empty label trees, cheaper edge walks, concurrent creation of one name, an index into
 overflow lists, changing limits after creation, and appending edges.

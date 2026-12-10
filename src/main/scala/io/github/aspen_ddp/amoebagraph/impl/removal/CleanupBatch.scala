@@ -8,7 +8,7 @@ import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEnt
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, Value}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -27,9 +27,13 @@ import scala.concurrent.{ExecutionContext, Future}
   * the copies taken: V is rewritten, or its head node is, or unlinked when emptied. When that leaves V without a copy
   * the batch deletes V, its overflow node, property tree and large values, and removes V's register entry.
   *
-  * Every object read is written, deleted or locked at its revision as read, and every index or label key changed is
-  * changed at its revision as read, so two runners of one cleanup conflict rather than both applying a batch. V is
-  * written or deleted at its revision by every batch: that is the transaction's pin.
+  * V's objects the batch reads, and every neighbour object it changes, are written or deleted at their revisions as
+  * read, and every index or label key changed is changed at its revision as read, so two runners of one cleanup
+  * conflict rather than both applying a batch. V is written or deleted at its revision by every batch: that is the
+  * transaction's pin. A neighbour's objects the batch only reads are not guarded, so edge changes elsewhere in a busy
+  * neighbour do not abort it: copies move only forward along a list (a split moves a node's later copies into nodes
+  * inserted after it, rewriting it), an unlink rewrites the predecessor and deletes the node, each an object the batch
+  * writes if it depends on it, and no transaction adds a copy whose other end is a vertex the register names.
   */
 private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister, v: ReadVertex, token: UUID,
                                     budget: Long):
@@ -46,17 +50,23 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
   private def toV(c: EdgeCopy): Boolean = c.other.id == vertex.id
 
   def run(): Future[CleanupProgress] =
-    val batch = for
+    prepare().flatMap(commit).recoverWith:
+      case e: InvalidObject if e.provesDeletion => Future.failed(Collided("an object the batch read was deleted"))
+
+  /** Reads what the batch takes and decides it, staging nothing */
+  def prepare(): Future[Prepared] =
+    for
       (place, last) <- locate()
       copies = place.fold(Vector())(copiesOf)
       vOwned <- if last then ownedObjects(v.record.properties) else Future.successful(OwnedObjects(None, Vector()))
       (plan, unlink) <- take(place, copies, last, vOwned)
-      done = last && plan.works.size == copies.size
-      _ <- commit(place, plan, unlink, done, vOwned)
     yield
-      if done then CleanupProgress.Done else CleanupProgress.Continuing
-    batch.recoverWith:
-      case e: InvalidObject if e.provesDeletion => Future.failed(Collided("an object the batch read was deleted"))
+      Prepared(place, plan, unlink, last && plan.works.size == copies.size, vOwned)
+
+  /** Stages and commits what `prepare` decided */
+  def commit(p: Prepared): Future[CleanupProgress] =
+    stageAndCommit(p.place, p.plan, p.unlink, p.done, p.vOwned)
+      .map(_ => if p.done then CleanupProgress.Done else CleanupProgress.Continuing)
 
   // ---- Reading and choosing the batch ----
 
@@ -183,8 +193,8 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
 
   // ---- Staging and committing ----
 
-  private def commit(place: Option[Place], plan: Plan, unlink: Boolean, done: Boolean,
-                     vOwned: OwnedObjects): Future[Unit] =
+  private def stageAndCommit(place: Option[Place], plan: Plan, unlink: Boolean, done: Boolean,
+                             vOwned: OwnedObjects): Future[Unit] =
     val tx = db.client.newTransaction()
     given Transaction = tx
     val staged = Future.delegate:
@@ -242,7 +252,7 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
       Allocation.deleteAt(vertex, v.state.revision, v.state.refcount)
 
   /** Removes V's copies of the edges in `removes` (by direction) from the neighbour, which is written once, its nodes
-    * each once. Whatever of it was read and is not written is locked at its revision
+    * each once. Whatever of it was read and is not written is left unguarded (see the class's description)
     */
   private def stageNeighbour(n: NeighbourRead, removes: Map[Direction, Set[GraphId]], unlink: Boolean)
                             (using tx: Transaction): Unit = n match
@@ -253,24 +263,23 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
         tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(RecordCodec.encode(rv.record.copy(edges = edges))))
       rv.record.edges match
         case EdgeSet.Embedded(out, in) =>
-          if removes.isEmpty then lock(rv.pointer, rv.state.revision)
-          else write(EdgeSet.Embedded(out.filterNot(removed(Direction.Out)), in.filterNot(removed(Direction.In))))
+          if removes.nonEmpty then
+            write(EdgeSet.Embedded(out.filterNot(removed(Direction.Out)), in.filterNot(removed(Direction.In))))
         case EdgeSet.Overflow(outHead, inHead) =>
           def list(d: Direction) =
             stageList(nodes.getOrElse(d, Vector()), removes.contains(d), removed(d), unlink)
           (list(Direction.Out), list(Direction.In)) match
-            case (None, None) => lock(rv.pointer, rv.state.revision)
+            case (None, None) => ()
             case (out, in) => write(normalised(EdgeSet.Overflow(out.getOrElse(outHead), in.getOrElse(inHead))))
 
   /** Removes the copies `removed` holds for from a neighbour's list, of which `nodes` were read, head first
-    * (`EdgeListPlanner.planListRemoval`); locks the nodes read and not written. Returns the list's new head when it
-    * changes: None when the list is left with no edge
+    * (`EdgeListPlanner.planListRemoval`); the nodes read and not written are left unguarded. Returns the list's new
+    * head when it changes: None when the list is left with no edge
     */
   private def stageList(nodes: Vector[ReadNode], removes: Boolean, removed: EdgeCopy => Boolean, unlink: Boolean)
                        (using tx: Transaction): Option[Option[DataObjectPointer]] =
     def delete(rn: ReadNode) = Allocation.deleteAt(rn.pointer, rn.state.revision, rn.state.refcount)
     if !removes then
-      nodes.foreach(rn => lock(rn.pointer, rn.state.revision))
       None
     else
       val change = EdgeListPlanner.planListRemoval(nodes.map(_.node), removed, db.limits.objectLimit, unlink)
@@ -291,11 +300,8 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
               tx.overwrite(rn.pointer, rn.state.revision,
                 DataBuffer(RecordCodec.encode(OverflowNode(r.edges, successor(i)))))
             case None if change.unlinked.contains(i) => delete(rn)
-            case None => lock(rn.pointer, rn.state.revision)
+            case None => ()
         None
-
-  private def lock(ptr: DataObjectPointer, revision: ObjectRevision)(using tx: Transaction): Unit =
-    tx.sharedLockRevision(ptr, revision)
 
   /** Overwrites each entry with a tombstone at its key's revision as read */
   private def stageTombstones(entries: Vector[(GraphId, ReadIndexEntry)])(using Transaction): Future[Unit] =
@@ -324,6 +330,12 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
     owned.large.foreach((ptr, refcount) => Allocation.delete(ptr, refcount))
 
 private[removal] object CleanupBatch:
+
+  /** What a batch read and decided: where it takes V's copies from, its plan, whether it unlinks the neighbours' nodes
+    * it empties, whether it is V's last batch, and what V owns (read only for the last batch)
+    */
+  final case class Prepared(place: Option[CleanupPlan.Place], plan: CleanupPlan.Plan, unlink: Boolean, done: Boolean,
+                            vOwned: OwnedObjects)
 
   /** The read's result, None if it found its object deleted */
   def optional[A](read: Future[A])(using ExecutionContext): Future[Option[A]] =

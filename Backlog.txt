@@ -4,22 +4,17 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Cleanup batches on busy neighbours
-  The durable removal's cleanup (impl/removal/CleanupBatch: add, readNeighbour, stageNeighbour, stageList), the
-  task's loop (VertexCleanupTask.nextBudget)
-  A batch reads each neighbour as far as the node holding its copy of the edge, and locks, at their revisions as read,
-  the neighbour objects and overflow nodes it reads and does not write (sharedLockRevision): the nodes before the one
-  holding the copy, and the neighbour object when only its nodes change. A batch filled to the budget so spans many
-  neighbours and locks many nodes, and any concurrent edge added to or removed from one of them aborts it. The task
-  halves its budget after each raced step, down to a batch of one edge, which bounds the damage, but a neighbour hub
-  busy enough that no single-edge batch can commit keeps V's cleanup, and V's register entry, from finishing: a
-  liveness risk, not a safety one (reads hide the dangling edges).
+Cleanup batches on a busy neighbour node
+  The durable removal's cleanup (impl/removal/CleanupBatch: stageNeighbour, stageList), the task's loop
+  (VertexCleanupTask.nextBudget)
+  A batch writes, at its revision as read, the neighbour's node holding its copy of the edge (often a hub's head
+  node). Any concurrent change to that node, an edge added to a hub included, aborts the batch. The task halves its
+  budget after each raced step, down to a batch of one edge, but a node changed faster than a single-edge batch
+  commits keeps V's cleanup, and V's register entry, from finishing: a liveness risk, not a safety one (reads hide the
+  dangling edges). What the batch only reads of a neighbour is not locked.
   Notes:
-  - Drop the locks on neighbour nodes the batch reads and does not write. Check first that nothing depends on them:
-    unlinking an emptied node rewrites its predecessor (which is then written, not locked), and a concurrent unlink of
-    the node holding the copy deletes it, which the batch's write of it at its revision already catches.
-  - The batch still writes the node holding the neighbour's copy at its revision, so an edge change in that very node
-    still aborts it.
+  - A copy removal could be made without the node's revision: Aspen appends, or a retry that re-reads only the one
+    node, as a small transaction of its own.
 
 Cleaning up empty label trees
   The label indexes (impl/Indexes), label host objects

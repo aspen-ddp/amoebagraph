@@ -68,10 +68,10 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
       case e: InvalidObject if e.provesDeletion => None
 
   /** Walks the label's tree. A host deleted after the label index named it, by the deletion of the label's empty tree
-    * (`LabelDeletion`), is an empty label: when opening or walking the tree fails proving an object deleted, the host
-    * is read again, and if that read proves it deleted too the walk ends there without failing. Otherwise (a node
-    * deleted by joins the walk could not get past) the walk fails with the original error. A failing `visit` fails
-    * the walk as it is
+    * (`LabelDeletion`), is an empty label: a host already deleted opens as an empty tree (`LabelTreeRootManager`), and
+    * when walking the tree fails proving an object deleted, the host is read again, and if that read proves it deleted
+    * too the walk ends there without failing. Otherwise (a node deleted by joins the walk could not get past) the walk
+    * fails with the original error. A failing `visit` fails the walk as it is
     */
   private def walkLabel(kind: IndexKind, label: String)(visit: (Key, Value) => Future[Unit]): Future[Unit] =
     reads.labelHost(kind, label).flatMap:

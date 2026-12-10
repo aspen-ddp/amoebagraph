@@ -26,21 +26,25 @@ class Indexes(client: AspenClient,
 
   def tree(kind: IndexKind): Future[TieredKeyValueList] = managers(kind).getTree()
 
-  /** The tree of the label whose host is `host` */
+  /** The tree of the label whose host is `host`. A host deleted with its empty tree (`tombstones.LabelDeletion`) opens
+    * as an empty tree, which no write commits into (`LabelTreeRootManager`)
+    */
   def labelTree(host: KeyValueObjectPointer): Future[TieredKeyValueList] =
-    new KVObjectRootManager(client, Indexes.RootKey, host).getTree()
+    new LabelTreeRootManager(client, host).getTree()
 
   /** Allocates the host of a new label's tree, holding `entries`. The caller stores the host's pointer in the same
     * transaction
     */
   def newLabelHost(entries: Map[Key, Value])(using Transaction): Future[KeyValueObjectPointer] =
-    Indexes.newHost(client, indexAllocator, nodeSize, entries)
+    Indexes.newTreeHost(client, indexAllocator, nodeSize, TreeKind.KeyValueObjects, ByteArrayKeyOrdering, entries,
+      host => new LabelTreeRootManager(client, host))
 
 object Indexes:
   val RootKey: Key = Key("root")
 
-  /** Allocates a host whose tree, of nodes of `nodeSize` from `indexAllocator`, already holds `entries`, so the host is
-    * written once in the transaction. The caller stores the host's pointer in the same transaction
+  /** Allocates the host of an index tree (never deleted), of nodes of `nodeSize` from `indexAllocator`, already
+    * holding `entries`, so the host is written once in the transaction. The caller stores the host's pointer in the
+    * same transaction
     */
   def newHost(client: AspenClient, indexAllocator: ObjectAllocator, nodeSize: Int, entries: Map[Key, Value])
              (using Transaction): Future[KeyValueObjectPointer] =

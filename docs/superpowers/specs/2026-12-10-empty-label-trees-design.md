@@ -57,6 +57,17 @@ A host deleted between the label index read and the tree read (`InvalidObject` p
 - the durable removal's label lookup (`CleanupBatch.labelEntry`) finds no entry;
 - a commit's label batch is a collision; the next attempt re-reads the label index.
 
+Pending finalization actions are readers too. A label emptied just before the sweep may have splits, joins or tail
+removals of its tree still pending when the tree is deleted, and each action's first step reads the host through the
+root manager it carries; with Aspen's `KVObjectRootManager` that read fails `InvalidObject` on a deleted host, and the
+action retries forever.
+**Decided** (final review): label trees use `LabelTreeRootManager` (in `impl`, its own fixed type UUID, registered in
+`AmoebaGraphTypes`), which shares `DeletableTreeRootManager` with `PropertyTreeRootManager`: on the read paths
+(`getRoot`, `getRootNode`, `getFreshRootNode`) a host proven deleted reads as an empty KeyValueObjects tree, so the
+pending actions complete without doing anything; writes and `readStoredRoot` still fail. The index hosts keep
+`KVObjectRootManager`: they are never deleted. Residual: actions persisted before this change carry
+`KVObjectRootManager` and are not covered.
+
 ## Reporting
 
 `SweepReport` gains the label counts: label trees examined and deleted (and skipped). `sweep-tombstones` prints them.

@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph
 
-import io.github.aspen_ddp.amoebagraph.impl.{AmoebaGraphTypes, PropertyTreeRootManager}
+import io.github.aspen_ddp.amoebagraph.impl.{AmoebaGraphTypes, LabelTreeRootManager, PropertyTreeRootManager}
 import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.AspenTypeProvider
 import org.scalatest.funsuite.AnyFunSuite
@@ -17,6 +17,10 @@ class TypeProviderSuite extends AnyFunSuite with Matchers:
     val ours = providers.collect { case p: AmoebaGraphTypes => p }
     ours should have size 1
     ours.head.factories should contain(PropertyTreeRootManager)
+
+  test("the provider yields the label tree root manager, under its own type UUID"):
+    new AmoebaGraphTypes().factories should contain(LabelTreeRootManager)
+    LabelTreeRootManager.typeUUID should not be PropertyTreeRootManager.typeUUID
 
   test("clients register the same factories as the provider gives hosts"):
     GraphDatabase.typeFactories shouldBe new AmoebaGraphTypes().factories

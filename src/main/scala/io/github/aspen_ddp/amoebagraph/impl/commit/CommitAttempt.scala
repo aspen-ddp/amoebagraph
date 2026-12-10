@@ -45,7 +45,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   import CommitAttempt.sequentially
 
   /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse`, and with
-    * `ReadConflict`; with `CommitOutcomeUnknown` instead when `mayHaveCommitted`
+    * `ReadConflict`; with `CommitOutcomeUnknown` instead of those (`VertexTooLargeToDelete` aside) when
+    * `mayHaveCommitted`
     */
   def run(): Future[AttemptOutcome] =
     val recognised =
@@ -62,10 +63,15 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           _ <- commit(planned, validation)
         yield ()
     // After an attempt of unknown outcome, a change to what the caller read may be that attempt's own commit, which
-    // no token proves (`Recognition`): the transaction may have committed, and rerunning its logic could apply it twice
+    // no token proves (`Recognition`): the transaction may have committed, and rerunning its logic could apply it
+    // twice. So may a stored state at odds with the operations: that attempt may have removed the vertex or edge, or
+    // created the id
     val checked =
       if !mayHaveCommitted then Future.delegate(attempt)
-      else Future.delegate(attempt).recoverWith { case _: ReadConflict => Future.failed(CommitOutcomeUnknown()) }
+      else Future.delegate(attempt).recoverWith:
+        case _: ReadConflict => Future.failed(CommitOutcomeUnknown())
+        case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound) =>
+          Future.failed(CommitOutcomeUnknown(s"an attempt's outcome was unknown, then: ${e.getMessage}"))
     checked.map(_ => AttemptOutcome.Committed).recover:
       case _: TransactionAborted => AttemptOutcome.Collision
       case _: TransactionOutcomeUnknown => AttemptOutcome.Unknown

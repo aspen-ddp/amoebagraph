@@ -20,7 +20,8 @@ import scala.concurrent.{ExecutionContext, Future}
   * Without that proof, every operation is replayed (property sets and removes are idempotent) but the removal of a
   * vertex or edge already gone (no entry, or a tombstone of another transaction): it may be the earlier attempt's own
   * removal, its tombstone since replaced, and is taken as applied. An add finding its id held by another transaction's
-  * vertex or edge fails `IdAlreadyInUse` as usual.
+  * vertex or edge, or an operation finding its vertex or edge missing, fails `CommitOutcomeUnknown` (`CommitAttempt`):
+  * the earlier attempt may have committed, and what it wrote changed since.
   */
 private[commit] object Recognition:
 

@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
-import io.github.aspen_ddp.amoebagraph.error.TooManyCollisions
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, TooManyCollisions}
 
 import java.util.concurrent.{CompletableFuture, ThreadLocalRandom, TimeUnit}
 import scala.concurrent.duration.{Duration, FiniteDuration}
@@ -27,13 +27,16 @@ object CommitLoop:
   /** Runs `attempt` until one commits, at most `maxAttempts` times, waiting `backoff(n)` after the n-th.
     *
     * `attempt` is given `mayHaveCommitted`, true once an earlier attempt ended `Unknown`. A `Collision` or `Unknown`
-    * is retried; a failed attempt fails the loop at once. Fails `TooManyCollisions` when no attempt commits.
+    * is retried; a failed attempt fails the loop at once. Fails `TooManyCollisions` when no attempt commits, or
+    * `CommitOutcomeUnknown` when one of them may have (an attempt ended `Unknown`, the last one included).
     */
   def run(maxAttempts: Int, backoff: Int => FiniteDuration, attempt: Boolean => Future[AttemptOutcome])
          (using ExecutionContext): Future[Unit] =
     def retry(n: Int, mayHaveCommitted: Boolean): Future[Unit] =
       if n >= maxAttempts then
-        Future.failed(TooManyCollisions(maxAttempts))
+        Future.failed:
+          if mayHaveCommitted then CommitOutcomeUnknown(s"no attempt of $maxAttempts settled an unknown outcome")
+          else TooManyCollisions(maxAttempts)
       else
         delay(backoff(n)).flatMap(_ => loop(n + 1, mayHaveCommitted))
 

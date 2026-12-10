@@ -164,7 +164,8 @@ class ConcurrencySuite extends GraphTestSuite:
       again should be(AttemptOutcome.Committed)
       vAfter should be(vBefore)
       aAfter should be(aBefore)
-      other shouldBe a[IdAlreadyInUse]
+      // Not its own, but the earlier attempt's vertex may have been removed and the id taken again since
+      other shouldBe a[CommitOutcomeUnknown]
 
   atest("a retry after an unknown outcome takes a removal as applied when its target is gone"):
     given ExecutionContext = executionContext
@@ -369,6 +370,24 @@ class ConcurrencySuite extends GraphTestSuite:
       q should be(None)
       retried shouldBe a[CommitOutcomeUnknown]
       runs.get should be(1)
+
+  atest("after an unknown outcome, a missing vertex or edge or an id in use fails CommitOutcomeUnknown"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person"))
+      // Each may be the earlier attempt's own commit: it removed the edge or vertex, or created the id
+      attempt = (ops: Vector[Operation]) => new CommitAttempt(db, ops, UUID.randomUUID(), true).run().failed
+      noEdge <- attempt(Vector(Operation.SetEdgeProperty(id("e"), "k", str("v"))))
+      noVertex <- attempt(Vector(Operation.SetVertexProperty(id("x"), "k", str("v"))))
+      inUse <- attempt(Vector(Operation.AddVertex(id("a"), "person", Map())))
+      fresh <- new CommitAttempt(db, Vector(Operation.SetEdgeProperty(id("e"), "k", str("v"))), UUID.randomUUID(),
+        false).run().failed
+    yield
+      noEdge shouldBe a[CommitOutcomeUnknown]
+      noVertex shouldBe a[CommitOutcomeUnknown]
+      inUse shouldBe a[CommitOutcomeUnknown]
+      fresh shouldBe a[EdgeNotFound]
 
   atest("removing a vertex whose property tree is empty, racing the tree's first insert, orphans nothing"):
     given ExecutionContext = executionContext

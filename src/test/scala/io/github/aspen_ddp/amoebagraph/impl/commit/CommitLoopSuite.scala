@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.GraphId
-import io.github.aspen_ddp.amoebagraph.error.{TooManyCollisions, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, TooManyCollisions, VertexNotFound}
 import org.scalatest.funsuite.AsyncFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -45,6 +45,18 @@ class CommitLoopSuite extends AsyncFunSuite with Matchers:
     val s = Script(ok(AttemptOutcome.Unknown), ok(AttemptOutcome.Collision), ok(AttemptOutcome.Committed))
     CommitLoop.run(10, noDelay, s.attempt).map: _ =>
       s.calls should be(Vector(false, true, true))
+
+  test("exhausting the attempts after an unknown outcome fails CommitOutcomeUnknown"):
+    val s = Script(ok(AttemptOutcome.Unknown) +: Seq.fill(9)(ok(AttemptOutcome.Collision))*)
+    CommitLoop.run(10, noDelay, s.attempt).failed.map: err =>
+      err shouldBe a[CommitOutcomeUnknown]
+      s.calls.size should be(10)
+
+  test("a last attempt of unknown outcome fails CommitOutcomeUnknown"):
+    val s = Script(ok(AttemptOutcome.Collision), ok(AttemptOutcome.Unknown))
+    CommitLoop.run(2, noDelay, s.attempt).failed.map: err =>
+      err shouldBe a[CommitOutcomeUnknown]
+      s.calls should be(Vector(false, false))
 
   test("a failure other than a collision is not retried"):
     val s = Script(Future.failed(VertexNotFound(GraphId(com.google.protobuf.ByteString.copyFromUtf8("v")))))

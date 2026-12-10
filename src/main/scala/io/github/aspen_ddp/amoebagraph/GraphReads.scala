@@ -33,7 +33,8 @@ trait GraphReads:
 
   // The walks. Each walks its index or label tree node by node, never holding the whole of it, and runs `fn` on one
   // element at a time, each after the previous one's future completes, so a slow `fn` slows the walk. A failing `fn`
-  // ends the walk and fails it. Committed elements come in id order; in a transaction, those it creates follow them.
+  // ends the walk and fails it. Committed vertices come in id order, committed edges in no particular order (each
+  // vertex's outgoing edges are read together); in a transaction, the elements it creates follow them.
   //
   // A walk is not isolated: an element committed or removed while it runs may or may not be seen. In a transaction, a
   // walk sees the transaction's own buffered writes (it yields the elements the transaction adds and skips those it

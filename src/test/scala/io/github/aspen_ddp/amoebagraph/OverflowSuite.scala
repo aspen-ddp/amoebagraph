@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.impl.{IndexWalks, ObjectReads}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexWalks, ObjectReads, ReadEdge}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.InvalidObject
@@ -497,3 +497,32 @@ class OverflowSuite extends GraphTestSuite:
       _ <- walkH(db, counting(db, nodeReads), _.exists(_.edgeId == id("target")))
     yield
       nodeReads.get shouldBe (list.indexWhere(_._2.edges.exists(_.edgeId == id("target"))) + 1)
+
+  /** What a walk hands its function, in order */
+  private def walked(walk: (ReadEdge => Future[Unit]) => Future[Unit])(using ExecutionContext): Future[Vector[Edge]] =
+    var found = Vector.empty[Edge]
+    walk(re => Future.successful { found :+= re.edge }).map(_ => found)
+
+  atest("a walk of every edge reads each overflow node of a hub's outgoing list once"):
+    given ExecutionContext = executionContext
+    val nodeReads = java.util.concurrent.atomic.AtomicInteger()
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      found <- walked(new IndexWalks(db.client, db.indexes, counting(db, nodeReads)).edges)
+    yield
+      nodeReads.get shouldBe list.size
+      found.map(_.id).toSet shouldBe list.flatMap(_._2.edges).map(_.edgeId).toSet
+      found.size shouldBe list.map(_._2.edges.size).sum
+
+  atest("a walk of every edge whose overflow node is unlinked by an unrelated removal yields each live edge once"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      found <- walked(new IndexWalks(db.client, db.indexes, unlinkingSecond(db, list)).edges)
+    yield
+      val ids = found.map(_.id)
+      ids.distinct shouldBe ids
+      ids should contain(id("target"))
+      ids.toSet.intersect(list(1)._2.edges.map(_.edgeId).toSet) shouldBe empty

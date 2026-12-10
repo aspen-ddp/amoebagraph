@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.aspen.client.InvalidObject
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.{ExecutionContext, Future}
@@ -68,7 +69,7 @@ class WalkSuite extends GraphTestSuite:
     db.indexes.tree(kind).flatMap(_.foreachNode((tier, _) => Future.successful(if tier == 0 then count.incrementAndGet())))
       .map(_ => count.get)
 
-  atest("walks yield every vertex and edge, and those of each label, in id order across many index nodes"):
+  atest("walks yield every vertex and edge, and those of each label, across many index nodes; vertices in id order"):
     given ExecutionContext = executionContext
     for
       db <- populated()
@@ -79,9 +80,11 @@ class WalkSuite extends GraphTestSuite:
       vertexNodes should be > 3
       edgeNodes should be > 3
       vs should be(vertices)
-      es should be(edges)
+      es.toSet should be(edges.toSet)
+      es.size should be(edges.size)
       byVertexLabel should be(vertices.groupBy(_.label))
-      byEdgeLabel should be(edges.groupBy(_.label))
+      byEdgeLabel.view.mapValues(_.toSet).toMap should be(edges.groupBy(_.label).view.mapValues(_.toSet).toMap)
+      byEdgeLabel.view.mapValues(_.size).toMap should be(edges.groupBy(_.label).view.mapValues(_.size).toMap)
 
   atest("walks skip removed vertices and edges, and a label with no elements yields nothing"):
     given ExecutionContext = executionContext
@@ -100,12 +103,15 @@ class WalkSuite extends GraphTestSuite:
       val keptVertices = vertices.filterNot(_.id == v(0))
       val keptEdges = edges.filterNot(e => e.id == id("e001") || e.outId == v(0) || e.inId == v(0))
       vs should be(keptVertices)
-      es should be(keptEdges)
+      es.toSet should be(keptEdges.toSet)
+      es.size should be(keptEdges.size)
       byVertexLabel("a") should be(keptVertices.filter(_.label == "a"))
       byVertexLabel("gone") should be(empty)
       byVertexLabel("never") should be(empty)
-      byEdgeLabel("x") should be(keptEdges.filter(_.label == "x"))
-      byEdgeLabel("y") should be(keptEdges.filter(_.label == "y"))
+      byEdgeLabel("x").toSet should be(keptEdges.filter(_.label == "x").toSet)
+      byEdgeLabel("x").size should be(keptEdges.count(_.label == "x"))
+      byEdgeLabel("y").toSet should be(keptEdges.filter(_.label == "y").toSet)
+      byEdgeLabel("y").size should be(keptEdges.count(_.label == "y"))
       byEdgeLabel("gone-too") should be(empty)
       byEdgeLabel("never") should be(empty)
 
@@ -199,8 +205,8 @@ class WalkSuite extends GraphTestSuite:
         found :+= x
         if x.id == v(0) then commit(db)(_.removeVertex(v(1))) else Future.unit
       .map(_ => found)
-    // Likewise e002 and e003 share e000's. Removing e003 rewrites v003 without it; removing v002 deletes the vertex
-    // e002 is read through
+    // The edge walk goes by vertex, and v002 and v003, the outgoing vertices of e002 and e003, share v000's index
+    // node. Removing e003 rewrites v003 without it; removing v002 deletes the vertex e002 is read through
     def edgeWalk(db: GraphDatabase): Future[Vector[Edge]] =
       var found = Vector.empty[Edge]
       db.foreachEdge: e =>
@@ -219,4 +225,22 @@ class WalkSuite extends GraphTestSuite:
     yield
       def incident(e: Edge, x: GraphId) = e.outId == x || e.inId == x
       vs should be(vertices.filterNot(_.id == v(1)))
-      es should be(edges.filterNot(e => e.id == id("e003") || incident(e, v(1)) || incident(e, v(2))))
+      val expected = edges.filterNot(e => e.id == id("e003") || incident(e, v(1)) || incident(e, v(2)))
+      es.toSet should be(expected.toSet)
+      es.size should be(expected.size)
+
+  atest("an edge walk fails with its function's own InvalidObject, calling it no more"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      pointer <- db.reads.vertexPointer(v(0)).map(_.get)
+      thrown = InvalidObject(pointer, provesDeletion = true)
+      calls = AtomicInteger()
+      err <- db.foreachEdge(_ => Future.failed { calls.incrementAndGet(); thrown }).failed
+      labelCalls = AtomicInteger()
+      labelErr <- db.foreachEdgeWithLabel("x")(_ => Future.failed { labelCalls.incrementAndGet(); thrown }).failed
+    yield
+      err shouldBe theSameInstanceAs(thrown)
+      calls.get shouldBe 1
+      labelErr shouldBe theSameInstanceAs(thrown)
+      labelCalls.get shouldBe 1

@@ -85,8 +85,13 @@ object Limits:
     * objects, an index node size (`indexNodeSize`, after the index allocator's cap) below `indexNodeFloor` of
     * `propertyKeyLimit`, and a property tree node size below `propertyNodeFloor` of `propertyKeyLimit` and
     * `embeddedValueLimit`. The floors follow Aspen's node encodings, with allowances (`PointerAllowance`,
-    * `IndexValueAllowance`, `StoredValueFraming`) for the pointers and protobuf framing they cannot know exactly;
-    * they are sized for a replicated IDA, which stores whole values
+    * `IndexValueAllowance`, `StoredValueFraming`) for the pointers and protobuf framing they cannot know exactly.
+    *
+    * They count each KeyValue value at its own length. That is what a Replication IDA stores, and a ReedSolomon IDA
+    * stores no more for the values sized here (a slice of `n / k + 1` bytes). A RandomAccessReedSolomon IDA is not
+    * covered: its slices hold whole rows of `cellSize` bytes, so a small value can grow to a cell, and with large
+    * cells an index tree's nodes may need far more than the floor. The index allocator's KeyValue node limit still
+    * caps the node size, but nothing here checks that splits fit under such an IDA
     */
   def from(config: DatabaseConfig, nodeMaxObjectSize: Option[Int], indexKvNodeLimit: Option[Int]): Either[InvalidConfig, Limits] =
     val objectLimit = nodeMaxObjectSize.fold(DefaultObjectLimit)(m => math.min(m, DefaultObjectLimit))

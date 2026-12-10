@@ -107,16 +107,6 @@ Removal bounded by bytes, not objects
   - Find the size Aspen's stores accept for one prepare (a message size limit) and set the budget well under it.
   - Durable removal (above) removes the need for one large transaction altogether.
 
-A multi-node initial property tree
-  PropertyTree.newHost (impl), CommitAttempt.stageProperties
-  A vertex or edge whose properties move to a tree writes them all into a single initial node (Aspen's Root.create),
-  which may be over propertyTreeNodeSize: later inserts split it, but the first write of a large property set makes one
-  oversized node, possibly over the node allocator's object limit.
-  Notes:
-  - Build the initial tier-0 list as a chain of nodes each within the node size, as an allocateChain-like helper would
-    (allocate, write, link each to the next, all in the creating transaction), and a root over them.
-  - Aspen may be the right place for such a builder (Root.create taking a node size); check its tkvl package first.
-
 Concurrent creation of one database name
   GraphDatabase.create
   Two processes creating a database under the same name at once both pass the name check; the registry insert of the

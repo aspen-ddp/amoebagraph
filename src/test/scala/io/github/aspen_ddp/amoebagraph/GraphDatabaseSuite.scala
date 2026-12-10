@@ -2,7 +2,9 @@ package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, InvalidConfig, NoSuchDatabase}
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Indexes, Limits}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListPointer, Root}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.objects.Key
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -101,3 +103,40 @@ class GraphDatabaseSuite extends GraphTestSuite:
     yield
       db.limits.indexNodeSize should be(Limits.indexNodeFloor(1024))
       found.flatten should have size 6
+
+  /** The stored size of each tier-0 node of the tree rooted in `host`, leftmost first */
+  private def treeNodeSizes(host: KeyValueObjectPointer)(using ExecutionContext): Future[List[Int]] =
+    def from(ptr: KeyValueObjectPointer): Future[List[Int]] =
+      client.read(ptr).flatMap: kvos =>
+        val rest = kvos.right.fold(Future.successful(List.empty[Int]))(r => from(KeyValueListPointer(r.bytes).pointer))
+        rest.map(kvos.sizeOnStore :: _)
+    // Down the leftmost entries of the upper tiers, a split's finalization having added tier 1
+    def leftmostLeaf(ptr: KeyValueObjectPointer, tier: Int): Future[KeyValueObjectPointer] =
+      if tier == 0 then
+        Future.successful(ptr)
+      else
+        client.read(ptr).flatMap: kvos =>
+          val lowest = kvos.contents.keys.toList.sortWith((a, b) => ByteArrayKeyOrdering.compare(a, b) < 0).head
+          leftmostLeaf(KeyValueObjectPointer(kvos.contents(lowest).value.bytes), tier - 1)
+    client.read(host).flatMap: kvos =>
+      val root = Root(client, kvos.contents(Indexes.RootKey).value.bytes)
+      root.rootKeyValuePointer.fold(Future.successful(List.empty[Int]))(p => leftmostLeaf(p, root.tier).flatMap(from))
+
+  atest("a transaction putting more than a node of new entries under a new label builds its tree of nodes that fit"):
+    given ExecutionContext = executionContext
+    val ids = (0 until 10).map(i => GraphId(ByteString.copyFrom(Array.fill[Byte](16 * 1024)(('a' + i).toByte))))
+    for
+      db <- newDatabase()
+      tx = db.newTransaction()
+      _ = ids.foreach(tx.addVertex(_, "fresh"))
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      host <- db.indexes.tree(IndexKind.VertexLabel).flatMap(_.get(Key("fresh")))
+        .map(vs => KeyValueObjectPointer(vs.get.value.bytes))
+      sizes <- treeNodeSizes(host)
+      found = java.util.concurrent.ConcurrentLinkedQueue[GraphId]()
+      _ <- db.foreachVertexWithLabel("fresh")(v => Future.successful(found.add(v.id)).map(_ => ()))
+    yield
+      sizes.size should be > 1
+      all(sizes) should be <= db.limits.indexNodeSize
+      found.toArray.toList should be(ids.toList)

@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.PropertyTreeRootManager
 import io.github.aspen_ddp.amoebagraph.impl.records.PropertySet
 import io.github.aspen_ddp.aspen.client.tkvl.SplitFinalizationAction
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -75,6 +75,23 @@ class PropertyTreeRootManagerSuite extends GraphTestSuite:
     yield
       settled should be(Some(()))
       gone should be(None)
+
+  atest("a new vertex with more properties than a tree node holds starts its tree with nodes that fit"):
+    given ExecutionContext = executionContext
+    val v = id("v")
+    val props = (1 to 20).map(i => f"p$i%02d" -> filled(300, i)).toMap
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- db.newTransaction().tap(_.addVertex(v, "person", props)).commit()
+      _ <- waitForTransactionsToComplete()
+      host <- treeHost(db, v)
+      (_, leaves) <- db.reads.treeLeaves(host)
+      sizes <- Future.sequence(leaves.map(n => client.read(DataObjectPointer(n.pointer.toArray)).map(_.data.size)))
+      read <- db.vertexProperties(v)
+    yield
+      leaves.size should be > 1
+      all(sizes) should be <= db.config.propertyTreeNodeSize
+      read should be(props)
 
   extension (tx: GraphTransaction)
     private def tap(f: GraphTransaction => Unit): GraphTransaction =

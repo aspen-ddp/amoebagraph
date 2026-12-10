@@ -6,8 +6,8 @@ import io.github.aspen_ddp.amoebagraph.error.ReadConflict
 import io.github.aspen_ddp.amoebagraph.impl.commit.{IndexRef, ReadSet}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
-import io.github.aspen_ddp.aspen.client.tkvl.ListNode
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
+import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, Root}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -20,7 +20,9 @@ import scala.concurrent.{ExecutionContext, Future}
   * say). The transaction's view then cannot be completed, and its commit would fail anyway: the read fails
   * `ReadConflict`.
   */
-class TransactionReads(client: AspenClient, reads: ObjectReads):
+class TransactionReads(client: AspenClient, reads: ObjectReads,
+                       afterTreeRootRead: () => Future[Unit] = () => Future.unit):
+  // `afterTreeRootRead` runs once a key lookup's read of a tree's host found the tree empty; tests use it
 
   private given ExecutionContext = client.clientContext
 
@@ -96,11 +98,19 @@ class TransactionReads(client: AspenClient, reads: ObjectReads):
       case PropertySet.Tree(host) =>
         treeKeys((host.id, key)):
           conflictOnRemoval:
-            reads.propertyTree(host).flatMap(_.getContainingNode(PropertyTree.key(key))).flatMap:
-              case None => emptyTree(host).map(_ => None)
-              case Some(node) =>
-                recordNode(node)
-                Future.successful(node.get(PropertyTree.key(key)).map(PropertyTree.storedValue))
+            // One read of the host decides whether the tree is empty, and gives the revision recorded if it is
+            client.read(host).flatMap: kvos =>
+              val rootKey = kvos.contents(Indexes.RootKey)
+              if Root(client, rootKey.value.bytes).orootObject.isEmpty then
+                readSet.recordEmptyTree(host, rootKey.revision)
+                afterTreeRootRead().map(_ => None)
+              else
+                // The node found holds the key's range, and its revision covers the key. A tree found empty now has
+                // changed since the host was read
+                reads.propertyTree(host).flatMap(_.getContainingNode(PropertyTree.key(key))).map: found =>
+                  val node = found.getOrElse(throw ReadConflict())
+                  recordNode(node)
+                  node.get(PropertyTree.key(key)).map(PropertyTree.storedValue)
     stored.flatMap:
       case None => Future.successful(None)
       case Some(v) => value(v).map(Some(_))
@@ -112,8 +122,8 @@ class TransactionReads(client: AspenClient, reads: ObjectReads):
       case PropertySet.Tree(host) =>
         wholeTrees(host.id):
           conflictOnRemoval:
-            reads.treeLeaves(host).map: (hostRevision, leaves) =>
-              if leaves.isEmpty then readSet.recordObject(host, hostRevision)
+            reads.treeLeaves(host).map: (rootRevision, leaves) =>
+              if leaves.isEmpty then readSet.recordEmptyTree(host, rootRevision)
               leaves.foreach(recordNode)
               leaves.flatMap(_.entries).map((k, v) => PropertyTree.property(k) -> PropertyTree.storedValue(v)).toMap
     stored.flatMap(s => Future.sequence(s.toList.map((k, v) => value(v).map(k -> _)))).map(_.toMap)
@@ -121,10 +131,6 @@ class TransactionReads(client: AspenClient, reads: ObjectReads):
   private def value(v: StoredValue): Future[ByteString] = conflictOnRemoval(reads.value(v))
 
   private def recordNode(node: ListNode): Unit = readSet.recordObject(node.pointer, node.revision)
-
-  /** A tree with no node: its host, which changes when a node is added, stands for it */
-  private def emptyTree(host: KeyValueObjectPointer): Future[Unit] =
-    client.readMetadata(host).map(m => readSet.recordObject(host, m.revision))
 
   private def conflictOnRemoval[A](read: Future[A]): Future[A] =
     read.recoverWith:

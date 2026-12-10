@@ -160,7 +160,7 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
       case Some(d) => readTreeNode(ObjectPointer(d.bytes), root)
 
   /** The tier-0 nodes of the property tree hosted at `host`, leftmost first, walked along their links, and the
-    * host's revision as read
+    * revision of the host's root key as read (every root change, the first node's creation included, rewrites it)
     */
   def treeLeaves(host: KeyValueObjectPointer): Future[(ObjectRevision, Vector[ListNode])] =
     def leftmostLeaf(node: ListNode, tier: Int, root: Root): Future[ListNode] =
@@ -173,7 +173,7 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
         case None => Future.successful(Vector())
         case Some(p) => readTreeNode(p, root).flatMap(leftmostLeaf(_, root.tier, root)).flatMap(along(_, root))
     yield
-      (kvos.revision, leaves)
+      (kvos.contents(Indexes.RootKey).revision, leaves)
 
   /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge. An overflow list
     * is read only as far as the node holding the edge

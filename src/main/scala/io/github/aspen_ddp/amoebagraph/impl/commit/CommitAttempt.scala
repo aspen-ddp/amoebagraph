@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdAlreadyInUse, ReadConflict, VertexNotFound, VertexTooLargeToDelete}
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict, VertexNotFound, VertexTooLargeToDelete}
 import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, PropertyTree, ReadIndexEntry, ReadNode}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
@@ -43,7 +43,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   import CommitAttempt.sequentially
 
   /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse`, and with
-    * `ReadConflict`
+    * `ReadConflict`; with `CommitOutcomeUnknown` instead when `mayHaveCommitted`
     */
   def run(): Future[AttemptOutcome] =
     val recognised =
@@ -59,7 +59,12 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           _ <- afterPlan()
           _ <- commit(planned, validation)
         yield ()
-    Future.delegate(attempt).map(_ => AttemptOutcome.Committed).recover:
+    // After an attempt of unknown outcome, a change to what the caller read may be that attempt's own commit, which
+    // no token proves (`Recognition`): the transaction may have committed, and rerunning its logic could apply it twice
+    val checked =
+      if !mayHaveCommitted then Future.delegate(attempt)
+      else Future.delegate(attempt).recoverWith { case _: ReadConflict => Future.failed(CommitOutcomeUnknown()) }
+    checked.map(_ => AttemptOutcome.Committed).recover:
       case _: TransactionAborted => AttemptOutcome.Collision
       case _: TransactionOutcomeUnknown => AttemptOutcome.Unknown
       case _: Collided => AttemptOutcome.Collision

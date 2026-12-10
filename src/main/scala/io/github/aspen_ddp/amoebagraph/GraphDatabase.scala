@@ -35,8 +35,9 @@ class GraphDatabase(val client: AspenClient,
   /** Runs `fn` on a new transaction and commits it. When `fn` or the commit fails `ReadConflict` (what `fn` read
     * changed before the commit), runs `fn` again on another new transaction, after a randomized backoff, up to
     * `maxAttempts` runs in all; then fails `TooManyCollisions`. Each commit retries its own collisions as `commit`
-    * does. Any other failure fails at once. `fn` must do its work through the transaction alone: it may run more than
-    * once
+    * does. Any other failure fails at once, `CommitOutcomeUnknown` included: the transaction may have committed, and
+    * running `fn` again could apply its work twice. `fn` must do its work through the transaction alone: it may run
+    * more than once
     */
   def withRetries[T](maxAttempts: Int = 10)(fn: GraphTransaction => Future[T]): Future[T] =
     def run(n: Int): Future[T] =

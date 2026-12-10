@@ -283,14 +283,19 @@ creates. When retrying after an unknown outcome:
 - a create that finds its id in use by an object holding this transaction's token is already applied
 - a remove that finds its target gone is already applied
 
-If every operation is found already applied, the commit returns success without writing. (Decided in Task 12: a
-token found, in a created vertex or edge copy or in a removal's tombstone, proves that an attempt committed, and an
-attempt commits whole, so the retry then returns success without writing anything, property changes included. Without
-that proof the operations are replayed, but removals of targets already gone (no entry, or another transaction's
-tombstone) are taken as applied; the read-set objects and keys the replay itself writes are not checked, since the
-earlier attempt may have changed them.) Builder's call how
-property-only transactions recognise themselves (for example a token kept in each vertex it writes); the rule from
-Aspen is that a retry must recognise its own committed attempt and never report its own work as a conflict.
+If every operation is found already applied, the commit returns success without writing. Decided in Task 12:
+- A token found, in a created vertex or edge copy or in a removal's tombstone, proves that an attempt committed, and an
+  attempt commits whole, so the retry returns success without writing anything, property changes included
+- Without that proof the operations are replayed, but removals of targets already gone (no entry, or another
+  transaction's tombstone) are taken as applied. A create that did commit, but whose vertex or edge another transaction
+  has removed since, is not recognised (its tombstone holds the other token) and is created again by the replay
+- Property-only transactions write no token, so they are never proven and always replay (sets and removes are
+  idempotent)
+- In a retry without proof, a change to a read-set object or key that the replay itself writes is not checked, since
+  the earlier attempt may have made it. A change to any other part of the read set fails `CommitOutcomeUnknown`, not
+  `ReadConflict`: the transaction may have committed, so its logic must not simply run again (`withRetries` does not
+  rerun on it). The rule from Aspen is that a retry must recognise its own committed attempt and never report its own
+  work as a conflict
 
 ### Removing a vertex
 

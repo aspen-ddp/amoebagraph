@@ -1,10 +1,12 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdAlreadyInUse, ReadConflict}
-import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Indexes, PropertyTree, TransactionReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, CommitLoop, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeSet, IndexEntry}
+import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, PropertySet, RecordCodec}
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
 
 import java.util.UUID
@@ -291,3 +293,79 @@ class ConcurrencySuite extends GraphTestSuite:
     yield
       attempts.get should be(2)
       into.map(_.id).toSet should be(Set(id("e1"), id("e2")))
+
+  /** Gives the vertex an empty property tree: a host whose tree has no node yet */
+  private def withEmptyTree(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[KeyValueObjectPointer] =
+    given tx: Transaction = db.client.newTransaction()
+    for
+      rv <- db.reads.vertex(v).map(_.get)
+      host <- PropertyTree.newHost(db.client, db.nodeAllocator, db.limits.config.propertyTreeNodeSize, Map())
+      record = rv.record.copy(properties = PropertySet.Tree(host))
+      _ = tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(RecordCodec.encode(record)))
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+    yield
+      host
+
+  /** The revision of a property tree host's root key */
+  private def rootRevision(db: GraphDatabase, host: KeyValueObjectPointer)(using ExecutionContext): Future[ObjectRevision] =
+    db.client.read(host).map(_.contents(Indexes.RootKey).revision)
+
+  atest("a key read absent from an empty tree records the root as the read that found it empty"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person"))
+      host <- withEmptyTree(db, id("a"))
+      before <- rootRevision(db, host)
+      // The tree's first insert lands right after the read found the tree empty
+      reads = new TransactionReads(db.client, db.reads, once(commit(db)(_.setVertexProperty(id("a"), "k", str("v")))))
+      value <- reads.propertyValue(PropertySet.Tree(host), "k")
+      after <- rootRevision(db, host)
+    yield
+      value should be(None)
+      after should not be(before)
+      reads.readSet.emptyTrees(host.id)._2 should be(before)
+
+  atest("a key read absent from an empty tree, then inserted by another commit, fails ReadConflict"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person")
+        tx.addVertex(id("b"), "person")
+      _ <- withEmptyTree(db, id("a"))
+      tx1 = db.newTransaction()
+      absent <- tx1.vertexProperty(id("a"), "k")
+      _ <- commit(db)(_.setVertexProperty(id("a"), "k", str("v")))
+      _ = tx1.setVertexProperty(id("b"), "q", str("1"))
+      err <- tx1.commit().failed
+    yield
+      absent should be(None)
+      err shouldBe a[ReadConflict]
+
+  atest("after an unknown outcome without proof, a changed read the replay does not write fails CommitOutcomeUnknown"):
+    given ExecutionContext = executionContext
+    val runs = AtomicInteger()
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("p" -> str("1")))
+        tx.addVertex(id("b"), "person")
+      tx = db.newTransaction()
+      _ <- tx.vertexProperty(id("a"), "p")
+      // As the earlier attempt's own commit may have changed it
+      _ <- commit(db)(_.setVertexProperty(id("a"), "p", str("2")))
+      ops = Vector(Operation.SetVertexProperty(id("b"), "q", str("1")))
+      err <- new CommitAttempt(db, ops, tx.token, true, readSet = tx.readSet).run().failed
+      _ <- waitForTransactionsToComplete()
+      q <- db.vertexProperty(id("b"), "q")
+      retried <- db.withRetries(): _ =>
+        runs.incrementAndGet()
+        Future.failed[Unit](CommitOutcomeUnknown())
+      .failed
+    yield
+      err shouldBe a[CommitOutcomeUnknown]
+      q should be(None)
+      retried shouldBe a[CommitOutcomeUnknown]
+      runs.get should be(1)

@@ -208,17 +208,20 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
 
   /** The buffered operations with their removals resolved as the commit resolves them (`Operation.expand`), from the
     * committed edges they remove; but a `RemoveEdge` of an edge that does not exist is left out, failing only `commit`.
-    * Kept until another operation is buffered
+    * Kept until another operation is buffered, or until it fails, so a later read tries again
     */
   private def expanded: Future[Vector[Operation]] =
     val ops = buffered
-    synchronized:
+    val (result, fresh) = synchronized:
       expansion match
-        case Some((n, result)) if n == ops.size => result
+        case Some((n, result)) if n == ops.size => (result, false)
         case _ =>
           val result = expand(ops)
           expansion = Some((ops.size, result))
-          result
+          (result, true)
+    if fresh then
+      result.failed.foreach(_ => synchronized { if expansion.exists(_._2 eq result) then expansion = None })
+    result
 
   private def expand(ops: Vector[Operation]): Future[Vector[Operation]] =
     val edgeIds = ops.collect { case Operation.RemoveEdge(id) => id }.distinct

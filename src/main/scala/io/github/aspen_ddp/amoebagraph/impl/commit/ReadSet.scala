@@ -2,8 +2,9 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.GraphDatabase
 import io.github.aspen_ddp.amoebagraph.error.ReadConflict
-import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Indexes}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAbsent, KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRevision}
 
@@ -14,8 +15,9 @@ enum IndexRef:
   case Index(kind: IndexKind)
   case LabelTree(host: KeyValueObjectPointer)
 
-/** What a graph transaction's own reads saw: the revision of each object they read, and of each index key they looked
-  * up (None: read absent). Only the first read of each is recorded; the transaction's reads read each once
+/** What a graph transaction's own reads saw: the revision of each object they read, of each index key they looked up
+  * (None: read absent), and of the root key of each property tree they found empty (a tree with no node has no node
+  * to record; the first node's creation rewrites the key, which does not change its host's object revision). Only the first read of each is recorded; the transaction's reads read each once
   * (`TransactionReads`), and a second, different revision would fail the commit anyway. Reads served from the
   * transaction's own buffered writes reach nothing, and record nothing.
   *
@@ -24,10 +26,14 @@ enum IndexRef:
 final class ReadSet:
   private var objectRevisions = Map.empty[ObjectId, (ObjectPointer, ObjectRevision)]
   private var keyRevisions = Map.empty[(IndexRef, Key), Option[ObjectRevision]]
+  private var emptyTreeRevisions = Map.empty[ObjectId, (KeyValueObjectPointer, ObjectRevision)]
 
   def objects: Map[ObjectId, (ObjectPointer, ObjectRevision)] = synchronized(objectRevisions)
 
   def keys: Map[(IndexRef, Key), Option[ObjectRevision]] = synchronized(keyRevisions)
+
+  /** The property trees read empty: each one's host, and the revision of the host's root key as read */
+  def emptyTrees: Map[ObjectId, (KeyValueObjectPointer, ObjectRevision)] = synchronized(emptyTreeRevisions)
 
   def recordObject(pointer: ObjectPointer, revision: ObjectRevision): Unit = synchronized:
     if !objectRevisions.contains(pointer.id) then
@@ -36,6 +42,10 @@ final class ReadSet:
   def recordKey(tree: IndexRef, key: Key, revision: Option[ObjectRevision]): Unit = synchronized:
     if !keyRevisions.contains((tree, key)) then
       keyRevisions += (tree, key) -> revision
+
+  def recordEmptyTree(host: KeyValueObjectPointer, rootRevision: ObjectRevision): Unit = synchronized:
+    if !emptyTreeRevisions.contains(host.id) then
+      emptyTreeRevisions += host.id -> (host, rootRevision)
 
 
 /** How a commit attempt validates a transaction's read set.
@@ -110,24 +120,39 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
         case e: KeyAlreadyExists if read.contains(e.key) => Future.failed(ReadConflict())
 
   /** Checks each object read, after everything else is staged: an object at a revision other than the one read fails
-    * `ReadConflict`, as does one deleted since; one the transaction does not update gets a shared lock at its revision
+    * `ReadConflict`, as does one deleted since; one the transaction does not update gets a shared lock at its revision.
+    * The root key of each property tree read empty is checked alike, with a requirement-only update of its host
     */
   def validateObjects()(using tx: Transaction): Future[Unit] =
     val objects = readSet.objects.values.toVector
-    Future.sequence(objects.map((ptr, rev) => ReadValidation.currentRevision(db, ptr).map(now => (ptr, rev, now))))
-      .map: found =>
-        found.foreach: (ptr, rev, now) =>
-          if now.contains(rev) then
-            if !tx.updates(ptr) then
-              tx.sharedLockRevision(ptr, rev)
-          else if !(tolerateWritten && tx.updates(ptr)) then
-            throw ReadConflict()
+    val trees = readSet.emptyTrees.values.toVector
+    for
+      objectsNow <- Future.sequence(objects.map((ptr, rev) => ReadValidation.currentRevision(db, ptr)))
+      treesNow <- Future.sequence(trees.map((host, _) => ReadValidation.rootRevision(db, host)))
+    yield
+      def check(ptr: ObjectPointer, rev: ObjectRevision, now: Option[ObjectRevision])(lock: => Unit): Unit =
+        if now.contains(rev) then
+          if !tx.updates(ptr) then lock
+        else if !(tolerateWritten && tx.updates(ptr)) then
+          throw ReadConflict()
+      objects.zip(objectsNow).foreach:
+        case ((ptr, rev), now) => check(ptr, rev, now)(tx.sharedLockRevision(ptr, rev))
+      trees.zip(treesNow).foreach:
+        case ((host, rev), now) =>
+          check(host, rev, now)(tx.update(host, None, None, KeyValueUpdate.KeyRevision(Indexes.RootKey, rev) :: Nil,
+            Nil))
 
 private[commit] object ReadValidation:
 
   /** The revision of the object now, None if it was deleted */
   def currentRevision(db: GraphDatabase, ptr: ObjectPointer)(using ExecutionContext): Future[Option[ObjectRevision]] =
     db.client.readMetadata(ptr).map(m => Some(m.revision)).recover:
+      case e: InvalidObject if e.provesDeletion => None
+
+  /** The revision of a property tree host's root key now, None if the host was deleted */
+  def rootRevision(db: GraphDatabase, host: KeyValueObjectPointer)
+                  (using ExecutionContext): Future[Option[ObjectRevision]] =
+    db.client.read(host).map(kvos => Some(kvos.contents(Indexes.RootKey).revision)).recover:
       case e: InvalidObject if e.provesDeletion => None
 
   /** Whether anything in the read set has changed since it was read: read afresh, outside any transaction */
@@ -137,7 +162,9 @@ private[commit] object ReadValidation:
     val keys = readSet.keys.toVector.map:
       case ((ref, key), rev) =>
         tree(db, ref).flatMap(_.get(key)).map(now => now.map(_.revision) != rev)
-    Future.sequence(objects ++ keys).map(_.exists(identity))
+    val trees = readSet.emptyTrees.values.toVector.map: (host, rev) =>
+      rootRevision(db, host).map(!_.contains(rev))
+    Future.sequence(objects ++ keys ++ trees).map(_.exists(identity))
 
   def tree(db: GraphDatabase, ref: IndexRef): Future[TieredKeyValueList] = ref match
     case IndexRef.Index(kind) => db.indexes.tree(kind)

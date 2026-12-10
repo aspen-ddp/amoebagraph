@@ -70,6 +70,19 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     */
   private val mayHaveWritten = mayHaveCommitted && ops.nonEmpty
 
+  @volatile private var staged: Option[AttemptPlan] = None
+
+  /** The ids this attempt wrote as tombstones (`IndexEntry.Removed(token)`) in the vertex and edge indexes, as staged
+    * for its commit. Empty for an attempt that staged nothing. Read once `run` has completed
+    */
+  def tombstoned: Vector[(IndexKind, GraphId)] =
+    staged.fold(Vector.empty): plan =>
+      plan.vertices.filter(v => v.writesIndex && v.change.created.isEmpty).map(v => (IndexKind.Vertex, v.change.id)) ++
+        plan.edges.filter(e => e.writesIndex && e.change.created.isEmpty).map(e => (IndexKind.Edge, e.change.id))
+
+  /** Whether this attempt staged the durable removal of a vertex. Read once `run` has completed */
+  def removedDurably: Boolean = staged.exists(_.vertices.exists(_.durable.isDefined))
+
   /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse`, and with
     * `ReadConflict`; with `CommitOutcomeUnknown` instead of those when `mayHaveCommitted` and there are operations.
     * Fails `TooManyRemovalsInProgress` and `TransactionTooLarge` in either case. An attempt with none, a transaction
@@ -124,6 +137,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   private def commit(left: Vector[Operation], planned: AttemptPlan, validation: ReadValidation): Future[Unit] =
     val staged = stageWithinBudget(left, planned, validation).flatMap: (tx, plan) =>
+      this.staged = Some(plan)
       val writtenTrees = plan.treeWrites.flatMap(_.existing).collect { case PropertySet.Tree(h) => h.id }.toSet
       // Operations that change nothing (removing an absent key), or none at all, still check what was read: the
       // transaction then holds the checks alone. With nothing read either, there is nothing to commit

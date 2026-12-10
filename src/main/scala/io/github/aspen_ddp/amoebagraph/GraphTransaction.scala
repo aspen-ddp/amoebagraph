@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdTooLarge, LabelTooLarge, PropertyKeyTooLarge, PropertyValueTooLarge, VertexNotFound}
-import io.github.aspen_ddp.amoebagraph.impl.{ObjectReads, TransactionReads}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, TransactionReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{CommitAttempt, CommitLoop, EdgeChange, Operation, ReadSet, VertexChange}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, VertexRecord}
 
@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 
 /** A graph transaction. Writes are buffered in memory and committed together, as one Aspen transaction, by `commit`.
   * Reads see the transaction's own buffered writes over what is committed.
@@ -132,8 +133,20 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     else if toCommit.isEmpty && readSet.isEmpty then
       Future.unit
     else
-      CommitLoop.run(maxAttempts, CommitLoop.defaultBackoff,
-        mayHaveCommitted => new CommitAttempt(db, toCommit, token, mayHaveCommitted, readSet = readSet).run())
+      // Every attempt's tombstones, as any of them may be the one that committed (an unknown outcome, recognised)
+      var tombstoned = Set.empty[(IndexKind, GraphId)]
+      var durable = false
+      CommitLoop.run(maxAttempts, CommitLoop.defaultBackoff, mayHaveCommitted =>
+        val attempt = new CommitAttempt(db, toCommit, token, mayHaveCommitted, readSet = readSet)
+        attempt.run().andThen: _ =>
+          tombstoned ++= attempt.tombstoned
+          durable ||= attempt.removedDurably
+      ).map: _ =>
+        // A durable removal's tombstones all wait for its cleanup to finish: the sweep gets them. The queue is no
+        // part of the commit, which has succeeded whatever offering does
+        if !durable && tombstoned.nonEmpty then
+          try db.offerTombstones(token, tombstoned.toVector)
+          catch case NonFatal(e) => scribe.warn(s"Queueing the tombstones of transaction $token failed", e)
 
   /** None too when the transaction's own writes would fail `VertexNotFound` on this vertex */
   def getVertex(id: GraphId): Future[Option[Vertex]] =

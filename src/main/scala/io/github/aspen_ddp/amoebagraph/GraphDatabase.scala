@@ -4,13 +4,14 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
-import io.github.aspen_ddp.amoebagraph.impl.tombstones.TombstoneSweep
+import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, TombstoneSweep}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
 
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 
@@ -37,6 +38,9 @@ class GraphDatabase(val client: AspenClient,
   private[amoebagraph] val reads: ObjectReads = new ObjectReads(client, indexes, removalRegister)
 
   private[amoebagraph] val walks: IndexWalks = new IndexWalks(client, indexes, reads)
+
+  /** The tombstone cleanup running on this instance, if any */
+  private val cleanup = AtomicReference[Option[CleanupService]](None)
 
   /** A new transaction: buffered writes and reads that see them, committed as one Aspen transaction */
   def newTransaction(): GraphTransaction = new GraphTransaction(this)
@@ -117,6 +121,24 @@ class GraphDatabase(val client: AspenClient,
       Future.failed(IllegalArgumentException(s"batchPause $batchPause is negative"))
     else
       TombstoneSweep.run(this, minAge, batchSize, batchPause, now)
+
+  /** Starts deleting the index tombstones once they are safe to delete (`TombstoneCleanupSettings`): those this
+    * instance's commits write, `queueDelay` after each commit, and the rest by a sweep about every `sweepInterval`.
+    * Only commits made while it runs are queued. `now` is the clock, in millis, tombstones are aged by. Fails
+    * `IllegalStateException` if a cleanup started on this instance is running; once it is stopped, another may start
+    */
+  def startTombstoneCleanup(settings: TombstoneCleanupSettings = TombstoneCleanupSettings(),
+                            now: () => Long = () => System.currentTimeMillis()): TombstoneCleanup =
+    lazy val service: CleanupService =
+      new CleanupService(this, settings, now, onStop = () => cleanup.updateAndGet(c => if c.contains(service) then None else c))
+    if !cleanup.compareAndSet(None, Some(service)) then
+      throw IllegalStateException(s"a tombstone cleanup is already running on database $uuid")
+    service.start()
+    service
+
+  /** Queues the index keys the committed transaction `token` wrote as tombstones, when the cleanup runs */
+  private[amoebagraph] def offerTombstones(token: UUID, keys: Vector[(IndexKind, GraphId)]): Unit =
+    cleanup.get.foreach(_.offer(token, keys))
 
   private def existingVertex(id: GraphId): Future[ReadVertex] =
     reads.vertex(id).flatMap:

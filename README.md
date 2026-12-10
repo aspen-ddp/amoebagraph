@@ -11,7 +11,7 @@ any Aspen change), then:
 
     sbt test
 
-The design is in `docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md`; open work is in `Backlog.txt`.
+The design is described in `docs/Design.md`; open work is in `Backlog.txt`.
 
 ## Using the library
 

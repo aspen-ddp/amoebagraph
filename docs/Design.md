@@ -1,0 +1,165 @@
+# AmoebaGraph Design
+
+This document describes AmoebaGraph as it is implemented: how it stores a graph in Aspen, how it commits changes, the
+trade-offs behind those choices, the workloads it suits, and the ones it does not. It is kept up to date with the code
+(see `CLAUDE.md`). The dated specs in `docs/superpowers/specs/` record how each part was decided; where they and this
+document differ, this document and the code are current.
+
+## What it is
+
+AmoebaGraph is a property graph database used as a Scala 3 library, built on Aspen, a distributed transactional object
+store. Vertices and edges have caller-supplied ids, a label and properties. Every graph transaction commits as exactly
+one Aspen transaction, so readers never see a partial change and a crash never leaves one behind. There is no server of
+its own: each process using the library is an Aspen client, and Aspen's hosts store the data (and run AmoebaGraph's
+background cleanup, below).
+
+Not included: a query language, property indexes, full-text or geo search, id generation, multi-valued properties or
+meta-properties. A TinkerPop frontend is meant to be built on top as a separate project.
+
+## Storage model
+
+### Databases
+
+Each database is named, registered in Aspen's registry under `"amoebagraph"`, and has a root KeyValue object holding:
+its UUID, its configuration (`DatabaseConfig`, fixed at creation), pointers to the four index hosts and to the removal
+register. Two allocators are configured: an index allocator (root, index trees, label hosts, register) and a node
+allocator (vertices, overflow nodes, property trees, large values).
+
+### Vertices
+
+A vertex is one DataObject holding a protobuf record: id, label, the creating transaction's token, its properties and
+its edges.
+
+- **Properties** are embedded while they fit 128 KiB (default). Beyond that, all of them move into a property tree (an
+  Aspen TKVL whose root lives in its own small host object) and stay there.
+- **Edges** are embedded as two lists of copies (outgoing and incoming) while the vertex fits the object limit (the
+  allocator's `maxObjectSize`, at most 10 MiB). Beyond that, all edges move to two singly linked **overflow lists** of
+  DataObjects, one per direction. New copies go into the list head; a full head gets a new head in front of it.
+
+### Edges
+
+An edge is stored twice: a copy in its outgoing vertex and a copy in its incoming vertex. Each copy holds the edge id,
+label, the other end's pointer and id, the creating token, and the edge's properties (embedded up to 32 KiB, otherwise
+the pointer of a property tree shared by both copies). Property values over 64 KiB are stored in their own objects
+(shared by both copies for edges), up to an absolute 10 MiB. Labels and endpoints never change after creation.
+
+So a vertex and its adjacency are read in one object read in the common case, and walking a vertex's neighbours needs
+no extra reads.
+
+### Indexes
+
+Four KeyValue TKVLs: vertex id → vertex pointer, edge id → outgoing vertex pointer, vertex label → label host, edge
+label → label host (each label host roots a tree of the ids with that label). Removing a vertex or edge overwrites its
+id's entry with a tombstone carrying the removing transaction's token instead of deleting the key; readers treat a
+tombstone as absent. Tombstones are not yet swept (Backlog).
+
+### The removal register
+
+One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk
+and commit treats an edge copy whose other end the register names as absent.
+
+## Transactions
+
+A `GraphTransaction` buffers writes in memory, reads its own writes, and remembers each object revision it read (the
+read set). `commit`:
+
+1. Reads every object the buffered operations touch, and the register.
+2. Plans each object's single new state with pure planners (`impl/plan`): property spills, overflow moves, new list
+   heads, unlinking emptied nodes.
+3. Stages one Aspen transaction: one update per object at the revision read, allocations with their pointers stored,
+   one batch per index or tree, deletions. It always contains a pin, and is held to the byte budget.
+4. On a collision, re-reads and replays the buffered operations (up to 10 attempts, randomized backoff), unless a
+   read-set object changed, which fails `ReadConflict` so the caller reruns its logic (`withRetries` does that).
+5. After an unknown outcome, a retry recognises its own commit by its token (in a created copy or a tombstone) rather
+   than doing the work twice or reporting it as a conflict.
+
+Errors a retry cannot fix fail at once: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`, size limits,
+`TransactionTooLarge`, `TooManyRemovalsInProgress`.
+
+### The byte budget
+
+An Aspen store silently drops a transaction larger than its CRL accepts (about half a CRL stream, so 32 MiB with
+default stream sizes); the client sees only an unknown outcome. Every commit therefore sums what it writes (whole
+objects regardless of IDA, index and tree batches, a fixed allowance per object touched) and must stay within
+`maxTransactionBytes`, 24 MiB by default. The fallbacks, in order:
+
+1. Plan normally.
+2. Re-plan without unlinking emptied overflow nodes (an empty node may stay in a list; a later commit with room
+   unlinks it).
+3. If any vertex removal was inline, re-plan with every removed vertex durable.
+4. Fail `TransactionTooLarge`; the caller splits the transaction.
+
+The budget must be at least two largest objects plus four index nodes, which is what one edge operation may write, so a
+single-edge change always fits.
+
+### Removing a vertex
+
+A vertex removal is **inline** when it touches at most 1000 objects and the plan fits the budget: its edges' copies in
+every neighbour, their index and label entries, property trees and large values, and the vertex's own objects all go in
+the one transaction.
+
+Otherwise it is **durable**. The commit tombstones the vertex's index entry, removes its label entry, adds it to the
+register (from which point its edges disappear from every read and commit) and enrolls one Aspen system durable task
+for all the vertices the commit removes durably. The task id comes from the token and the vertices' object pointers, so
+a retry after an unknown outcome never enrolls twice. Hosts run the task (`VertexCleanupTask`): in budgeted batches it
+removes each edge's copy from the neighbour, the edge's entries and tree, then rewrites the vertex so its lists record
+the progress. The last batch deletes the vertex's objects and its register entry. Batches lock every object they read,
+so two runners cannot double-apply; a batch that races halves its budget, down to one edge, and grows back after a
+success. Failures are retried forever: races logged at debug, anything else at warn (rate-limited).
+
+## Key trade-offs
+
+| Choice | Gain | Cost |
+|---|---|---|
+| Whole-object rewrite of vertices and list heads | Simple; works on every IDA; one read for a vertex and its edges | Every edge insert rewrites up to 10 MiB per end; hub vertices are write hot spots |
+| Both copies of every edge stored in its endpoints | Adjacency in either direction without index reads | Two objects written per edge change; edge properties embedded in both copies |
+| Edge index points at the outgoing vertex, not the copy | Copies can move freely between nodes | Finding an edge by id scans the outgoing vertex's overflow list |
+| One graph transaction = one Aspen transaction | Atomic, crash-safe, no partial state | Size is capped by the byte budget; large changes must be split |
+| Optimistic validation with replay of blind writes | No locks; writes to unread objects retry automatically | Hot objects collide; bounded attempts end in `TooManyCollisions` |
+| Tombstones in the id indexes | Create-only commits stay replay-safe without pins | Tombstones accumulate until a sweep exists |
+| Durable removal of large vertices through a host task | Any vertex can be removed; the commit stays small | Cleanup is asynchronous; hosts need the jar; any transaction that read edges conflicts while a removal starts or ends |
+| One register object for removals in progress | One small extra read per edge scan | Bounded capacity; register changes conflict with every edge-reading transaction |
+| Configuration fixed at creation | Stored objects always match the limits | Limits can't be tuned later |
+
+## Ideal use cases
+
+- Large graphs, distributed across an Aspen cluster, where most transactions touch a few vertices and edges.
+- Workloads where collisions are uncommon: writes spread across many vertices rather than concentrated on a few.
+- Read-heavy traversal: neighbour expansion reads one object per vertex for vertices with embedded edges, and lists of
+  copies (with the other end's id) for larger ones.
+- Applications that need strict atomicity and crash safety for multi-element changes without running a separate
+  database server.
+- Vertices of modest degree (up to tens of thousands of edges, depending on copy size) and properties of modest size.
+
+## Where it is not appropriate
+
+- **Hub vertices with heavy write traffic.** Every edge added to or removed from a vertex rewrites its object or list
+  head (up to 10 MiB), and concurrent writers to one vertex collide. Celebrity accounts, popular tags or global counters
+  modelled as vertices become bottlenecks and see `TooManyCollisions`. Appending instead of rewriting is a Backlog item.
+- **Heavy contention in general.** Concurrency control is optimistic: contended transactions retry and eventually fail
+  rather than queue. Workloads where many writers update the same vertex, edge or property need to be restructured.
+- **Very large vertices and edges.** A vertex with millions of edges spans many 10 MiB overflow nodes; finding one of
+  its edges by id scans them, and removing it runs as a long background task. Properties are capped at 10 MiB per value;
+  each object at 10 MiB. Large blobs belong elsewhere, referenced by id.
+- **Frequent removal of hub vertices.** Durable removal is the rare path: it is slow, holds a register slot until done,
+  may stall behind busy neighbours, and its start and end conflict with every concurrent edge-reading transaction.
+- **Large bulk transactions.** A transaction must fit the byte budget (24 MiB by default). Bulk loads and mass
+  deletions must be split into many transactions.
+- **Analytical whole-graph scans.** Walks are not isolated snapshots, and a walk of all edges reads each edge through
+  its outgoing vertex, re-reading high-degree vertices' lists once per edge. Export to an analytics system instead.
+- **Rich querying.** There are no property indexes or query language; lookups are by id or label only.
+- **Workloads with constant id churn.** Removed ids leave tombstones in the indexes until a sweep exists.
+
+## Operational requirements
+
+- Every client registers `GraphDatabase.typeFactories`; every Aspen host loads AmoebaGraph's jar, or durable removals
+  and property-tree finalization actions never run.
+- `maxTransactionBytes` must stay below what the cluster's smallest CRL accepts (half a CRL stream), and at least two
+  object limits plus four index nodes.
+- Databases created before the removal register existed cannot be loaded and must be recreated.
+
+## Open work
+
+`Backlog.txt` lists what is known and not yet done: sweeping tombstones, stale label entries after id reuse, cleanup
+batches on busy neighbours, empty label trees, cheaper edge walks, concurrent creation of one name, an index into
+overflow lists, changing limits after creation, and appending edges.

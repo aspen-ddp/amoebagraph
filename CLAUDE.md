@@ -1,7 +1,13 @@
 ## Project Overview
 
-AmoebaGraph is a graph database library built on Aspen, written in Scala 3. `README.md` describes it for users. The design
-is `docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md`; open work is in `Backlog.txt`.
+AmoebaGraph is a graph database library built on Aspen, written in Scala 3. `README.md` describes it for users.
+`docs/Design.md` describes the design as implemented: the storage model, transactions, key trade-offs, the workloads it
+suits and those it does not. The dated specs in `docs/superpowers/specs/` record how each part was decided; open work is
+in `Backlog.txt`.
+
+**Keep `docs/Design.md` current.** Every important design decision, and every change that affects what it describes
+(the stored format, commit behaviour, limits and defaults, trade-offs, suitable and unsuitable workloads, operational
+requirements), updates `docs/Design.md` in the same change.
 
 ## Aspen
 - Aspen is a library here: `sbt publishLocal` in an Aspen checkout (normally `../aspen`) publishes its classes and its test

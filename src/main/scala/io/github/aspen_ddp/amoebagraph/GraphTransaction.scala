@@ -37,6 +37,9 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
 
   private var ops: Vector[Operation] = Vector()
 
+  /** Whether `commit` was called */
+  private var committing = false
+
   /** The buffered operations expanded (`expanded`), with how many operations they are of */
   private var expansion: Option[(Int, Future[Expansion])] = None
 
@@ -95,10 +98,18 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     checkId(id)
     buffer(Operation.RemoveEdge(id))
 
-  /** Commits every buffered write, retrying collisions with other transactions up to `maxAttempts` attempts in all */
+  /** Commits every buffered write, retrying collisions with other transactions up to `maxAttempts` attempts in all.
+    * A transaction commits once: a second call fails `IllegalStateException`, whatever the first's outcome
+    */
   def commit(maxAttempts: Int = 10): Future[Unit] =
+    val first = synchronized:
+      val was = committing
+      committing = true
+      !was
     val toCommit = buffered
-    if toCommit.isEmpty then
+    if !first then
+      Future.failed(IllegalStateException("commit was already called on this transaction"))
+    else if toCommit.isEmpty then
       Future.unit
     else
       CommitLoop.run(maxAttempts, CommitLoop.defaultBackoff,

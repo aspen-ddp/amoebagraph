@@ -284,6 +284,25 @@ class VertexSuite extends GraphTestSuite:
       hostAfter should be(host)
       c should not be empty
 
+  atest("a second commit fails IllegalStateException and applies nothing again"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("a"), "person", Map("p" -> str("1")))
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      _ <- commit(db)(_.setVertexProperty(id("a"), "p", str("2")))
+      again <- tx.commit().failed
+      empty = db.newTransaction()
+      _ <- empty.commit()
+      emptyAgain <- empty.commit().failed
+      p <- db.vertexProperty(id("a"), "p")
+    yield
+      again shouldBe a[IllegalStateException]
+      emptyAgain shouldBe a[IllegalStateException]
+      p should be(Some(str("2")))
+
   atest("ids, labels and keys over the limit fail the call at once"):
     given ExecutionContext = executionContext
     for

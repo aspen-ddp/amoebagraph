@@ -227,3 +227,108 @@ class CleanupBatchSuite extends GraphTestSuite:
       val read = NeighbourRead.Read(rh, Map(Direction.In -> nodes))
       val expected = rh.state.data.size.toLong + nodes.size.toLong * StagedBytes.DeletionAllowance
       Plan.neighbourBytes(read, Map(Direction.In -> ids), vp) shouldBe Bytes(expected, expected)
+
+  /** o -> h twenty a transaction until h's in list has at least two nodes, then v -> h as `e`: `e`'s copy is in h's
+    * in head, which every edge added to h rewrites
+    */
+  private def headHub()(using ExecutionContext): Future[GraphDatabase] =
+    def round(db: GraphDatabase, n: Int): Future[Unit] =
+      commit(db)(tx => (0 until 20).foreach(i => tx.addEdge(id(s"f-$n-$i"), "knows", id("o"), id("h"))))
+        .flatMap(_ => inList(db, id("h")))
+        .flatMap(nodes => if nodes.size >= 2 then Future.unit else round(db, n + 1))
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db)(tx => Seq("v", "h", "o").foreach(x => tx.addVertex(id(x), "person")))
+      _ <- round(db, 0)
+      _ <- commit(db)(_.addEdge(id("e"), "knows", id("v"), id("h")))
+      nodes <- inList(db, id("h"))
+    yield
+      nodes.head.edges.map(_.edgeId) should contain(id("e"))
+      db
+
+  atest("a batch apart commits though an edge is added to the neighbour's head after it read it"):
+    given ExecutionContext = executionContext
+    for
+      db <- headHub()
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      b <- batch(db, v, token)
+      p <- b.prepare()
+      _ <- commit(db)(_.addEdge(id("late"), "knows", id("o"), id("h")))
+      progress <- b.commitApart(p)
+      _ <- waitForTransactionsToComplete()
+      after <- inList(db, id("h"))
+      entry <- db.reads.indexEntry(IndexKind.Edge, id("e")).map(_.map(_.entry))
+      register <- db.reads.removals()
+    yield
+      progress shouldBe CleanupProgress.Done
+      val ids = after.flatMap(_.edges).map(_.edgeId)
+      ids should contain(id("late"))
+      ids should not contain id("e")
+      entry shouldBe Some(IndexEntry.Removed(token))
+      register.entries shouldBe empty
+
+  atest("a batch apart leaves a node it empties in the neighbour's list"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db)(tx => Seq("v", "h", "o").foreach(x => tx.addVertex(id(x), "person")))
+      _ <- outRounds(db, "v", "h", 0)
+      vNodes <- outList(db, id("v"))
+      _ <- commit(db)(tx => (0 until 60).foreach(i => tx.addEdge(id(s"p-$i"), "knows", id("o"), id("h"))))
+      before <- inList(db, id("h"))
+      vHead = vNodes.head.edges.map(_.edgeId)
+      at = before.indexWhere(_.edges.map(_.edgeId) == vHead)
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      b <- batch(db, v, token)
+      p <- b.prepare()
+      progress <- b.commitApart(p)
+      _ <- waitForTransactionsToComplete()
+      after <- inList(db, id("h"))
+      read <- RemovalTestSupport.edges(db, id("h"), Direction.In)
+    yield
+      at should be > 0
+      p.plan.works.map(_.copy.edgeId) shouldBe vHead
+      progress shouldBe CleanupProgress.Continuing
+      after.size shouldBe before.size
+      after(at).edges shouldBe empty
+      val ps = (0 until 60).map(i => id(s"p-$i")).toSet
+      after.flatMap(_.edges).map(_.edgeId).toSet shouldBe before.flatMap(_.edges).map(_.edgeId).toSet -- vHead
+      // v's copies the batch did not take are dangling: reads hide them
+      read.map(_.id).toSet shouldBe ps
+
+  atest("a batch apart clears several copies in one neighbour, and writes nothing for a neighbour already cleared"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("v", "h", "x").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("v"), id("h"))
+        tx.addEdge(id("e2"), "knows", id("v"), id("h"))
+        tx.addEdge(id("e3"), "knows", id("v"), id("x"))
+      v <- pointer(db, id("v"))
+      hp <- pointer(db, id("h"))
+      token <- beginRemoval(db, id("v"))
+      b <- batch(db, v, token)
+      p <- b.prepare()
+      b2 <- batch(db, v, token)
+      p2 <- b2.prepare()
+      progress <- b.commitApart(p)
+      _ <- waitForTransactionsToComplete()
+      hAfter <- db.reads.readVertex(hp)
+      hEdges <- RemovalTestSupport.edges(db, id("h"), Direction.In)
+      xEdges <- RemovalTestSupport.edges(db, id("x"), Direction.In)
+      failure2 <- recoverToExceptionIf[Throwable](b2.commitApart(p2))
+      _ <- waitForTransactionsToComplete()
+      hLater <- db.reads.readVertex(hp)
+      _ <- cleanUp(db, v, token)
+      register <- db.reads.removals()
+    yield
+      progress shouldBe CleanupProgress.Done
+      hAfter.record.edges shouldBe EdgeSet.Embedded(Vector(), Vector())
+      hEdges shouldBe empty
+      xEdges shouldBe empty
+      failure2 should (be(a[TransactionAborted]) or be(a[Collided]))
+      hLater.state.revision shouldBe hAfter.state.revision
+      register.entries shouldBe empty

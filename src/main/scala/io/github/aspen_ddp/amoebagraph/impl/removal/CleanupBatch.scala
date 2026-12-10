@@ -34,6 +34,10 @@ import scala.concurrent.{ExecutionContext, Future}
   * neighbour do not abort it: copies move only forward along a list (a split moves a node's later copies into nodes
   * inserted after it, rewriting it), an unlink rewrites the predecessor and deletes the node, each an object the batch
   * writes if it depends on it, and no transaction adds a copy whose other end is a vertex the register names.
+  *
+  * A batch after a raced one runs apart (`commitApart`): the node holding a copy, on a hub often its head, may change
+  * faster than the batch reads. Removing a dangling copy is safe on its own, for the same reason, so each neighbour
+  * loses its copies first in a small transaction of its own that reads it afresh, and the batch then writes none.
   */
 private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister, v: ReadVertex, token: UUID,
                                     budget: Long):
@@ -49,8 +53,9 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
   /** The copy is V's copy of an edge, in a neighbour: the edge's other end is V */
   private def toV(c: EdgeCopy): Boolean = c.other.id == vertex.id
 
-  def run(): Future[CleanupProgress] =
-    prepare().flatMap(commit).recoverWith:
+  /** Prepares and commits the batch; `apart` (a step after a raced step), with `commitApart` */
+  def run(apart: Boolean = false): Future[CleanupProgress] =
+    prepare().flatMap(p => if apart then commitApart(p) else commit(p)).recoverWith:
       case e: InvalidObject if e.provesDeletion => Future.failed(Collided("an object the batch read was deleted"))
 
   /** Reads what the batch takes and decides it, staging nothing */
@@ -67,6 +72,55 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
   def commit(p: Prepared): Future[CleanupProgress] =
     stageAndCommit(p.place, p.plan, p.unlink, p.done, p.vOwned)
       .map(_ => if p.done then CleanupProgress.Done else CleanupProgress.Continuing)
+
+  /** Removes the neighbours' copies of what `prepare` decided in small transactions of their own, one neighbour at a
+    * time, then commits the rest with no neighbour object written. Each small transaction reads its neighbour afresh,
+    * so it races the neighbour's writers over one read and one commit, not over the batch's reads
+    */
+  def commitApart(p: Prepared): Future[CleanupProgress] =
+    clearNeighbours(p).flatMap(_ => commit(p.withoutNeighbourWrites))
+
+  // ---- Clearing neighbours apart ----
+
+  private def clearNeighbours(p: Prepared): Future[Unit] =
+    p.plan.removals.foldLeft(Future.unit): (acc, entry) =>
+      val (id, removes) = entry
+      p.plan.neighbours.get(id) match
+        case Some(NeighbourRead.Read(rv, _)) => acc.flatMap(_ => clearNeighbour(rv.pointer, removes))
+        case _ => acc
+
+  /** Removes V's copies of the edges in `removes` (by direction) from the neighbour at `n`, read afresh, in a
+    * transaction of its own that writes only the objects holding them, at their revisions as read (its pin), and
+    * unlinks no node it empties: unlinking rewrites the predecessor, often a busy head. None when the neighbour is
+    * deleted or holds none of the copies
+    */
+  private def clearNeighbour(n: DataObjectPointer, removes: Map[Direction, Set[GraphId]]): Future[Unit] =
+    readFresh(n, removes).flatMap:
+      case NeighbourRead.Deleted => Future.unit
+      case r: NeighbourRead.Read =>
+        val holds = removes.exists((d, ids) => r.copies(d).exists(c => ids.contains(c.edgeId) && toV(c)))
+        if !holds then
+          Future.unit
+        else
+          val tx = db.client.newTransaction()
+          stageNeighbour(r, removes, unlink = false)(using tx)
+          tx.commit().map(_ => ())
+
+  /** The neighbour at `n` as it is now: its vertex, and of each direction in `removes`, its list head first as far as
+    * the node holding the last of V's copies of those edges, or to its end. Deleted when its object is
+    */
+  private def readFresh(n: DataObjectPointer, removes: Map[Direction, Set[GraphId]]): Future[NeighbourRead] =
+    optional(reads.readVertex(n)).flatMap:
+      case None => Future.successful(NeighbourRead.Deleted)
+      case Some(rv) =>
+        rv.record.edges match
+          case EdgeSet.Embedded(_, _) => Future.successful(NeighbourRead.Read(rv, Map()))
+          case EdgeSet.Overflow(outHead, inHead) =>
+            val lists = removes.toVector.map: (d, ids) =>
+              def enough(ns: Vector[ReadNode]) =
+                ids.subsetOf(ns.flatMap(_.node.edges).filter(toV).map(_.edgeId).toSet)
+              reads.listNodes(if d == Direction.Out then outHead else inHead, enough).map(d -> _)
+            Future.sequence(lists).map(ls => NeighbourRead.Read(rv, ls.toMap))
 
   // ---- Reading and choosing the batch ----
 
@@ -335,7 +389,9 @@ private[removal] object CleanupBatch:
     * it empties, whether it is V's last batch, and what V owns (read only for the last batch)
     */
   final case class Prepared(place: Option[CleanupPlan.Place], plan: CleanupPlan.Plan, unlink: Boolean, done: Boolean,
-                            vOwned: OwnedObjects)
+                            vOwned: OwnedObjects):
+    /** As prepared, with no neighbour losing a copy: once `commitApart` removed them, no neighbour object is written */
+    def withoutNeighbourWrites: Prepared = copy(plan = plan.copy(removals = Map()))
 
   /** The read's result, None if it found its object deleted */
   def optional[A](read: Future[A])(using ExecutionContext): Future[Option[A]] =

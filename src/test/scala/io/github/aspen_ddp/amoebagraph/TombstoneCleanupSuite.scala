@@ -224,7 +224,7 @@ class TombstoneCleanupSuite extends GraphTestSuite:
       result <- CommitLoop.run(10, _ => Duration.Zero, may =>
         if first.compareAndSet(true, false) then
           for
-            outcome <- new CommitAttempt(db, ops, token, may).run()
+            outcome <- new CommitAttempt(db, ops, token, may.isDefined).run()
             _ <- waitForTransactionsToComplete()
             _ <- commit(db)(_.removeVertex(id("a")))
             _ = clock.offset = 4.minutes
@@ -234,7 +234,7 @@ class TombstoneCleanupSuite extends GraphTestSuite:
             deleted = n
             AttemptOutcome.Unknown
         else
-          new CommitAttempt(db, ops, token, may).run()
+          new CommitAttempt(db, ops, token, may.isDefined).run()
       , now = clock.now).transform(t => Success(t))
       _ <- waitForTransactionsToComplete()
       vertex <- db.getVertex(id("a"))
@@ -245,3 +245,103 @@ class TombstoneCleanupSuite extends GraphTestSuite:
         case Success(_) | Failure(_: CommitOutcomeUnknown) =>
         case Failure(e) => fail(s"unexpected failure $e")
       vertex should be (None)
+
+
+  /** Runs the commit loop over `ops` as `GraphTransaction.commit` does, on `clock`, but with `first` as the first
+    * attempt: it reports `Unknown` whatever it did, and what it read of the added ids' keys (`addedIndexReads`, None if
+    * it staged no attempt) is given to every later attempt. Later attempts run `afterPlan` between plan and staging
+    */
+  private def unknownFirst(db: GraphDatabase, ops: Vector[Operation], token: UUID, clock: Clock,
+                           afterPlan: () => Future[Unit] = () => Future.unit)
+                          (first: => Future[Option[CommitAttempt.IndexReads]])
+                          (using ExecutionContext): Future[Try[Unit]] =
+    val isFirst = AtomicBoolean(true)
+    @volatile var firstReads: Option[CommitAttempt.IndexReads] = None
+    CommitLoop.run(10, _ => Duration.Zero, deadline =>
+      if isFirst.compareAndSet(true, false) then
+        first.map: reads =>
+          firstReads = reads
+          AttemptOutcome.Unknown
+      else
+        new CommitAttempt(db, ops, token, deadline.isDefined, afterPlan, deadline = deadline,
+          firstUnknownReads = firstReads).run()
+    , now = clock.now).transform(t => Success(t))
+
+  /** Runs a first attempt of `ops` that commits, then commits `remove` in another transaction */
+  private def committedThenRemoved(db: GraphDatabase, ops: Vector[Operation], token: UUID)
+                                  (remove: GraphTransaction => Unit)
+                                  (using ExecutionContext): Future[Option[CommitAttempt.IndexReads]] =
+    val attempt = new CommitAttempt(db, ops, token, false)
+    for
+      outcome <- attempt.run()
+      _ <- waitForTransactionsToComplete()
+      _ <- commit(db)(remove)
+    yield
+      outcome should be (AttemptOutcome.Committed)
+      Some(attempt.addedIndexReads)
+
+  atest("a retry does not re-create a vertex another transaction removed after an unknown attempt committed it"):
+    given ExecutionContext = executionContext
+    val ops = Vector(Operation.AddVertex(id("a"), "person", Map()))
+    val token = UUID.randomUUID()
+    for
+      db <- newDatabase()
+      result <- unknownFirst(db, ops, token, Clock()):
+        committedThenRemoved(db, ops, token)(_.removeVertex(id("a")))
+      _ <- waitForTransactionsToComplete()
+      vertex <- db.getVertex(id("a"))
+      left <- tombstones(db, IndexKind.Vertex)
+    yield
+      vertex should be (None)
+      result.failed.get shouldBe a[CommitOutcomeUnknown]
+      left.size should be (1)
+
+  atest("a retry does not re-create an edge another transaction removed after an unknown attempt committed it"):
+    given ExecutionContext = executionContext
+    val ops = Vector(Operation.AddEdge(id("e"), "knows", id("a"), id("b"), Map()))
+    val token = UUID.randomUUID()
+    for
+      db <- graph()
+      result <- unknownFirst(db, ops, token, Clock()):
+        committedThenRemoved(db, ops, token)(_.removeEdge(id("e")))
+      _ <- waitForTransactionsToComplete()
+      edge <- db.getEdge(id("e"))
+      left <- tombstones(db, IndexKind.Edge)
+    yield
+      edge should be (None)
+      result.failed.get shouldBe a[CommitOutcomeUnknown]
+      left.size should be (1)
+
+  atest("a retry adds over a tombstone that was there before an unknown attempt which did not commit"):
+    given ExecutionContext = executionContext
+    val ops = Vector(Operation.AddVertex(id("a"), "robot", Map()))
+    val token = UUID.randomUUID()
+    for
+      db <- graph()
+      _ <- commit(db)(_.removeVertex(id("a")))
+      // The first attempt stages over the tombstone, then fails before it commits: as Aspen's unknown outcome of a
+      // transaction that did not commit
+      result <- unknownFirst(db, ops, token, Clock()):
+        val attempt = new CommitAttempt(db, ops, token, false,
+          beforeCommit = () => Future.failed(Exception("the outcome is unknown")))
+        attempt.run().transform(_ => Success(Some(attempt.addedIndexReads)))
+      _ <- waitForTransactionsToComplete()
+      vertex <- db.getVertex(id("a"))
+    yield
+      result should be (Success(()))
+      vertex should be (Some(Vertex(id("a"), "robot")))
+
+  atest("an attempt whose staging ends past the unknown-outcome deadline does not commit"):
+    given ExecutionContext = executionContext
+    val clock = Clock()
+    val ops = Vector(Operation.AddVertex(id("b"), "person", Map()))
+    for
+      db <- newDatabase()
+      // The retry starts within the deadline; its plan and staging take it past
+      result <- unknownFirst(db, ops, UUID.randomUUID(), clock,
+        afterPlan = () => Future.successful { clock.offset = 3.minutes })(Future.successful(None))
+      _ <- waitForTransactionsToComplete()
+      vertex <- db.getVertex(id("b"))
+    yield
+      vertex should be (None)
+      result.failed.get shouldBe a[CommitOutcomeUnknown]

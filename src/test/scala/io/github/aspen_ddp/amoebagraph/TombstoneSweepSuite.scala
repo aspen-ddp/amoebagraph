@@ -170,7 +170,6 @@ class TombstoneSweepSuite extends GraphTestSuite:
     yield
       reports.map(_.deleted).sum + followUp.deleted should be (250)
       left shouldBe empty
-      left shouldBe empty
       remaining shouldBe empty
 
   atest("a sweep survives the nodes it empties being joined"):

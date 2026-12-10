@@ -124,8 +124,9 @@ class GraphDatabase(val client: AspenClient,
 
   /** Starts deleting the index tombstones once they are safe to delete (`TombstoneCleanupSettings`): those this
     * instance's commits write, `queueDelay` after each commit, and the rest by a sweep about every `sweepInterval`.
-    * Only commits made while it runs are queued. `now` is the clock, in millis, tombstones are aged by. Fails
-    * `IllegalStateException` if a cleanup started on this instance is running; once it is stopped, another may start
+    * Only commits made while it runs are queued. `now` is the clock, in millis, tombstones are aged by. Throws
+    * `IllegalStateException` if a cleanup started on this instance is running; once it is stopped, another may start.
+    * A failure to start is thrown too, the cleanup then stopped, so another may start
     */
   def startTombstoneCleanup(settings: TombstoneCleanupSettings = TombstoneCleanupSettings(),
                             now: () => Long = () => System.currentTimeMillis()): TombstoneCleanup =
@@ -133,7 +134,11 @@ class GraphDatabase(val client: AspenClient,
       new CleanupService(this, settings, now, onStop = () => cleanup.updateAndGet(c => if c.contains(service) then None else c))
     if !cleanup.compareAndSet(None, Some(service)) then
       throw IllegalStateException(s"a tombstone cleanup is already running on database $uuid")
-    service.start()
+    // Stopping clears the slot, so a cleanup that failed to start does not hold it
+    try service.start()
+    catch case e: Throwable =>
+      service.stop()
+      throw e
     service
 
   /** Queues the index keys the committed transaction `token` wrote as tombstones, when the cleanup runs */

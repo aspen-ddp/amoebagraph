@@ -63,21 +63,31 @@ they stay up for long periods. They are where the cleanup runs.
 ## A time limit on commit retries after an unknown outcome
 
 A deleted tombstone must not let a retry bring back a removed id. Suppose an attempt of transaction T1 adds V and its
-outcome is unknown, and while T1 retries, another transaction removes V. Today T1's retry meets the tombstone, finds
-the id held, and fails `CommitOutcomeUnknown` (`Recognition`). If the tombstone were deleted first, the retry would
-insert V under `DoesNotExist` and re-create it. Retries are bounded only by `maxAttempts` today (at the default of 10,
+outcome is unknown, and while T1 retries, another transaction removes V. T1's retry must meet the tombstone and fail
+`CommitOutcomeUnknown` (see the revision rule below; the final review found the retry overwriting it instead). If the
+tombstone were deleted first, the retry would insert V under `DoesNotExist` and re-create it. Retries are bounded only by `maxAttempts` today (at the default of 10,
 about 4 minutes, since an unknown attempt can take Aspen's client give-up of 22 s), so the window has no fixed bound.
 
 **Decision:** `CommitLoop` stops retrying once `CommitLoop.UnknownOutcomeDeadline` (2 minutes) has passed since the
 start of the first attempt whose outcome was unknown. It then fails `CommitOutcomeUnknown`, whatever attempts remain.
-An attempt already in flight runs to its end; no new attempt starts past the deadline. (`GraphDatabase.withRetries`
-does not retry `CommitOutcomeUnknown`, so it needs no change.) `GraphTransaction.commit`'s documentation states the
+No attempt's Aspen transaction is committed past the deadline, and so none is started past it, since Aspen takes a
+transaction's start timestamp when it commits: no new attempt starts past the deadline, and an attempt whose reads and
+staging carry it past the deadline aborts its transaction just before committing it (`CommitLoop.Deadline`, checked in
+`CommitAttempt`). (`GraphDatabase.withRetries` does not retry `CommitOutcomeUnknown`, so it needs no change.) `GraphTransaction.commit`'s documentation states the
 limit, and so does `docs/Design.md`.
 
 Why this bounds the window: the removal R saw V, so R started after the attempt that created V started, which is no
-earlier than the first unknown attempt's start t0. The last retry starts before t0 + 2 min and can commit only until
-its start plus the horizon (22 s with the lead). So once R's start is more than 2 min + 22 s in the past, no retry of
-T1 can still commit. That is the floor every deletion waits for (rule 1 below).
+earlier than the first unknown attempt's start t0. Every retry's Aspen transaction starts (commits) before t0 + 2 min,
+and a transaction can commit only until its start plus the horizon (22 s with the lead). So once R's start is more than
+2 min + 22 s in the past, no retry of T1 can still commit.
+
+Within the deadline, a retry must not re-create V over R's tombstone either: the retry overwrites a tombstone at the
+key's revision as read, and nothing in the tombstone shows that T1 created V. So the first attempt whose outcome was
+unknown hands later attempts the revision it read of each added id's index key (None if absent). A later attempt that
+finds the key a tombstone of another transaction at a different revision fails `CommitOutcomeUnknown` without writing;
+at the same revision no attempt of T1 can have written the key (the attempts before the first unknown one collided,
+so its read precedes any commit of T1's), and the add proceeds. A key absent then and absent now proceeds too: its
+tombstone, had there been one, is not deleted before the floor. That is the floor every deletion waits for (rule 1 below).
 
 The deadline is a library constant, not a setting, because the cleanup's floor is derived from it.
 
@@ -169,7 +179,7 @@ Settings may not set either age below the floor; the settings constructor refuse
   revision as read to the current batch. A full batch is deleted in one transaction, then the sweep pauses
   `batchPause` before continuing.
 - A batch that fails is dropped and the sweep goes on: another server or a create got there first. A failure to read
-  the index ends the sweep (logged at warn); the next one is scheduled as usual.
+  the removal register or an index ends the sweep (logged at warn); the next one is scheduled as usual.
 - The walk needs each key's `ValueState` (its timestamp and revision). Aspen's `TieredKeyValueList.foreach` already
   passes it to the callback.
 
@@ -217,8 +227,8 @@ Run against the in-memory Aspen system (`GraphTestSuite`). Waiting out the floor
 the sweep and `CommitLoop`'s deadline take a clock (`() => Long`, millis, defaulting to the wall clock); tests advance
 it. The floor on settings still holds; tests move time instead of lowering it. The tests that matter:
 
-- Commit: after an unknown outcome, no attempt starts past the deadline, and the commit fails
-  `CommitOutcomeUnknown` even with attempts left.
+- Commit: after an unknown outcome, no attempt's Aspen transaction commits past the deadline, even one that started
+  before it, and the commit fails `CommitOutcomeUnknown` even with attempts left.
 - A retry of an add whose outcome was unknown, after the id was removed, fails rather than re-creating it, with the
   cleanup running.
 - A tombstone younger than the age is kept; an older one is deleted; a key re-created over a tombstone after it was

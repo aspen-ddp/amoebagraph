@@ -35,7 +35,7 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 
 | Package | Holds |
 |---|---|
-| (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads` |
+| (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads`, `TombstoneCleanup`, `TombstoneCleanupSettings`, `SweepReport` |
 | `impl` | `Limits`, `DatabaseRoot`, `Indexes`, `Allocation`, `ObjectReads` (every read of stored objects), `TransactionReads` (a transaction's remembered reads), `IndexWalks`, `PropertyTree` and its `PropertyTreeRootManager`, and the type registration: `AmoebaGraphTypes` (the `AspenTypeProvider`) and `StaticTypeRegistry` |
 | `impl/records` | The persisted records and their encoding |
 | `impl/plan` | The pure planners: `PropertyPlanner`, `EdgeListPlanner`, `ReservedPointer` |

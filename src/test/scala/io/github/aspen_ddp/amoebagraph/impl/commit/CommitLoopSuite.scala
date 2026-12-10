@@ -12,13 +12,15 @@ class CommitLoopSuite extends AsyncFunSuite with Matchers:
 
   private val noDelay: Int => FiniteDuration = _ => Duration.Zero
 
-  /** An attempt function answering from `outcomes` in turn, recording the `mayHaveCommitted` of each call */
+  /** An attempt function answering from `outcomes` in turn, recording whether each call was given a deadline (an
+    * earlier attempt may have committed)
+    */
   private class Script(outcomes: Future[AttemptOutcome]*):
     private var remaining = outcomes.toList
     var calls: Vector[Boolean] = Vector()
 
-    def attempt(mayHaveCommitted: Boolean): Future[AttemptOutcome] = synchronized:
-      calls :+= mayHaveCommitted
+    def attempt(deadline: Option[CommitLoop.Deadline]): Future[AttemptOutcome] = synchronized:
+      calls :+= deadline.isDefined
       val next = remaining.head
       remaining = remaining.tail
       next
@@ -69,11 +71,13 @@ class CommitLoopSuite extends AsyncFunSuite with Matchers:
     private var remaining = steps.toList
     private var clock = 0L
     var starts: Vector[Long] = Vector()
+    var deadlines: Vector[Option[Long]] = Vector()
 
     def now(): Long = synchronized(clock)
 
-    def attempt(mayHaveCommitted: Boolean): Future[AttemptOutcome] = synchronized:
+    def attempt(deadline: Option[CommitLoop.Deadline]): Future[AttemptOutcome] = synchronized:
       starts :+= clock
+      deadlines :+= deadline.map(_.at)
       val (outcome, step) = remaining.head
       remaining = remaining.tail
       clock += step.toMillis
@@ -99,6 +103,13 @@ class CommitLoopSuite extends AsyncFunSuite with Matchers:
       AttemptOutcome.Unknown -> secs(30), AttemptOutcome.Committed -> secs(30))
     CommitLoop.run(10, noDelay, s.attempt, now = s.now).map: _ =>
       s.starts.size should be(4)
+
+  test("attempts after an unknown one are given the instant the deadline passes, on the loop's clock"):
+    val s = TimedScript(
+      AttemptOutcome.Collision -> secs(10), AttemptOutcome.Unknown -> secs(20),
+      AttemptOutcome.Collision -> secs(30), AttemptOutcome.Committed -> secs(1))
+    CommitLoop.run(10, noDelay, s.attempt, now = s.now).map: _ =>
+      s.deadlines should be(Vector(None, None, Some(10000L + 120000L), Some(10000L + 120000L)))
 
   test("the default backoff stays within its window and under one second"):
     for attempt <- 1 to 20 do

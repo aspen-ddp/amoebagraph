@@ -47,7 +47,7 @@ class ConcurrencySuite extends GraphTestSuite:
     val afterPlan = once(commit(db)(race))
     CommitLoop.run(10, _ => Duration.Zero, may =>
       attempts.incrementAndGet()
-      new CommitAttempt(db, ops, tx.token, may, afterPlan, readSet = tx.readSet).run())
+      new CommitAttempt(db, ops, tx.token, may.isDefined, afterPlan, readSet = tx.readSet).run())
 
   atest("two transactions adding an edge to one hub at once both commit"):
     given ExecutionContext = executionContext
@@ -456,7 +456,7 @@ class ConcurrencySuite extends GraphTestSuite:
           .flatMap(_ => db.reads.treeLeaves(host)).map(found => leaf = found._2.headOption.map(_.pointer))
       _ <- CommitLoop.run(10, _ => Duration.Zero, may =>
         attempts.incrementAndGet()
-        new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), UUID.randomUUID(), may, race).run())
+        new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), UUID.randomUUID(), may.isDefined, race).run())
       _ <- waitForTransactionsToComplete()
       vertex <- db.getVertex(id("a"))
       hostNow <- db.client.readMetadataOptional(host)
@@ -478,7 +478,7 @@ class ConcurrencySuite extends GraphTestSuite:
       // The first insert lands after the attempt's validation, just before it commits
       race = once(commit(db)(_.setVertexProperty(id("a"), "k", str("v"))))
       err <- CommitLoop.run(10, _ => Duration.Zero, may =>
-        new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), tx.token, may, readSet = tx.readSet,
+        new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), tx.token, may.isDefined, readSet = tx.readSet,
           beforeCommit = race).run()).failed
       _ <- waitForTransactionsToComplete()
       k <- db.vertexProperty(id("a"), "k")

@@ -9,7 +9,7 @@ import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -41,6 +41,13 @@ import scala.concurrent.{ExecutionContext, Future}
   *                        register's object fits; tests lower it
   * @param enrolTask stages the enrolment of a durable removal's task (its type, initial state and task id) in the
   *                  transaction. By default the client's `prepareSystemDurableTask`; tests make it fail
+  * @param deadline once an earlier attempt ended `Unknown`, the instant from which this attempt must not commit its
+  *                 Aspen transaction (`CommitLoop.Deadline`): reaching its commit past it, the attempt aborts and
+  *                 fails `CommitOutcomeUnknown`
+  * @param firstUnknownReads when `mayHaveCommitted`, what the first attempt that ended `Unknown` read of the index
+  *                          key of each id the operations add (`addedIndexReads`). An add finding a tombstone of
+  *                          another transaction at a revision other than that one fails `CommitOutcomeUnknown`; see
+  *                          `Recognition`. None, as when no such attempt staged, is taken as knowing no revision
   */
 class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
                     afterPlan: () => Future[Unit] = () => Future.unit,
@@ -50,7 +57,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
                     beforeCommit: () => Future[Unit] = () => Future.unit,
                     maxTransactionBytes: Long = CommitAttempt.DatabaseBudget,
                     removalCapacity: Int = CommitAttempt.RegisterCapacity,
-                    enrolTask: Option[CommitAttempt.EnrolTask] = None):
+                    enrolTask: Option[CommitAttempt.EnrolTask] = None,
+                    deadline: Option[CommitLoop.Deadline] = None,
+                    firstUnknownReads: Option[CommitAttempt.IndexReads] = None):
 
   private val client = db.client
   private val reads = db.reads
@@ -79,6 +88,17 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     staged.fold(Vector.empty): plan =>
       plan.vertices.filter(v => v.writesIndex && v.change.created.isEmpty).map(v => (IndexKind.Vertex, v.change.id)) ++
         plan.edges.filter(e => e.writesIndex && e.change.created.isEmpty).map(e => (IndexKind.Edge, e.change.id))
+
+  /** The revision this attempt read of the vertex or edge index key of each id its operations add, None where the
+    * index did not hold it, as staged for its commit. Empty for an attempt that staged nothing. Read once `run` has
+    * completed: the commit loop carries the first unknown attempt's to the attempts after it (`firstUnknownReads`)
+    */
+  def addedIndexReads: CommitAttempt.IndexReads =
+    staged.fold(Map.empty): plan =>
+      plan.vertices.filter(_.change.created.isDefined)
+        .map(v => (IndexKind.Vertex, v.change.id) -> v.index.map(_.revision)).toMap ++
+        plan.edges.filter(_.change.created.isDefined)
+          .map(e => (IndexKind.Edge, e.change.id) -> e.index.map(_.revision)).toMap
 
   /** Whether this attempt staged the durable removal of a vertex. Read once `run` has completed */
   def removedDurably: Boolean = staged.exists(_.vertices.exists(_.durable.isDefined))
@@ -134,6 +154,26 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound) if !mayHaveWritten =>
         ReadValidation.changed(db, readSet).recover(_ => false).flatMap: changed =>
           Future.failed(if changed then ReadConflict() else e)
+    .flatMap: planned =>
+      overRemoval(planned) match
+        case Some(err) if mayHaveWritten => Future.failed(err)
+        case _ => Future.successful(planned)
+
+  /** After an attempt of unknown outcome, an add over a tombstone of another transaction that the first such attempt
+    * did not read: that attempt may have created the id, and another transaction removed it since (`Recognition`)
+    */
+  private def overRemoval(planned: AttemptPlan): Option[CommitOutcomeUnknown] =
+    val known = firstUnknownReads.getOrElse(Map.empty)
+    def removedSince(kind: IndexKind, id: GraphId, index: Option[ReadIndexEntry]) = index.exists: read =>
+      read.entry match
+        case IndexEntry.Removed(other) if other != token => !known.get((kind, id)).contains(Some(read.revision))
+        case _ => false
+    val vertices = planned.vertices.filter(v => v.change.created.isDefined &&
+      removedSince(IndexKind.Vertex, v.change.id, v.index)).map(_.change.id)
+    val edges = planned.edges.filter(e => e.change.created.isDefined &&
+      removedSince(IndexKind.Edge, e.change.id, e.index)).map(_.change.id)
+    (vertices ++ edges).headOption.map: id =>
+      CommitOutcomeUnknown(s"an attempt's outcome was unknown, then $id was removed by another transaction")
 
   private def commit(left: Vector[Operation], planned: AttemptPlan, validation: ReadValidation): Future[Unit] =
     val staged = stageWithinBudget(left, planned, validation).flatMap: (tx, plan) =>
@@ -157,18 +197,29 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // rather than deleting the key, so a delayed replay of a create finds the key held, live or tombstone, and
         // aborts, even after what it created was removed. A create over a tombstone is not such a transaction: it
         // overwrites the tombstone at the key's revision as read, which pins it. (The allocation of each new vertex is
-        // no argument once objects are deleted.) Tombstones are deleted only past the floor
-        // (`TombstoneCleanupSettings.floor`: the commit retry deadline plus the transaction horizon, which no replay or
-        // retry of a create outlives): see `impl/tombstones`. The checks of the read set (shared locks, key
-        // requirements) are no pin, and write nothing: one whose operations write nothing, a transaction that only read included,
-        // replays harmlessly
+        // no argument once objects are deleted.) Nor is a retry of the commit, which may run after an attempt of
+        // unknown outcome committed the create and another transaction removed it: it fails `CommitOutcomeUnknown`
+        // when it finds the key a tombstone of another transaction at a revision other than the one the first
+        // attempt of unknown outcome read (`Recognition`, `firstUnknownReads`). Tombstones are deleted only past the
+        // floor (`TombstoneCleanupSettings.floor`: the commit retry deadline plus the transaction horizon, which no
+        // replay or retry of a create outlives): see `impl/tombstones`. The checks of the read set (shared locks, key
+        // requirements) are no pin, and write nothing: one whose operations write nothing, a transaction that only
+        // read included, replays harmlessly
         if ops.isEmpty then
           tx.replaySafe("a transaction that only read: the checks of its reads alone, which write nothing")
         else if !plan.writesExisting then
           tx.replaySafe("only creates vertices and edges between them, each id inserted into the vertex or edge " +
             "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again. Read " +
             "checks write nothing")
-        beforeCommit().flatMap(_ => tx.commit()).map(_ => ())
+        // Aspen starts the transaction at its commit: none of a commit's attempts may start one past the deadline,
+        // however long its reads and staging took after the loop let it begin (`CommitLoop.run`)
+        beforeCommit().flatMap: _ =>
+          if deadline.exists(_.passed) then
+            val err = CommitOutcomeUnknown("no attempt settled an unknown outcome within the commit deadline")
+            tx.abort(err)
+            Future.failed(err)
+          else
+            tx.commit().map(_ => ())
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
 
@@ -523,6 +574,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     .map(_ => ())
 
 object CommitAttempt:
+
+  /** The revision read of the vertex or edge index key of each id added, None where the index did not hold it */
+  type IndexReads = Map[(IndexKind, GraphId), Option[ObjectRevision]]
 
   /** `maxTransactionBytes` meaning the database's setting */
   val DatabaseBudget: Long = -1L

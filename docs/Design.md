@@ -71,9 +71,12 @@ read set). `commit`:
 4. On a collision, re-reads and replays the buffered operations (up to 10 attempts, randomized backoff), unless a
    read-set object changed, which fails `ReadConflict` so the caller reruns its logic (`withRetries` does that).
 5. After an unknown outcome, a retry recognises its own commit by its token (in a created copy or a tombstone) rather
-   than doing the work twice or reporting it as a conflict. Retries after an unknown outcome stop 2 minutes
-   (`CommitLoop.UnknownOutcomeDeadline`) after the first attempt that ended unknown: no new attempt starts past it, and
-   the commit fails `CommitOutcomeUnknown`. The bound is what lets tombstones be deleted, below.
+   than doing the work twice or reporting it as a conflict. A retry that finds an id it adds now a tombstone of another
+   transaction, at a revision other than the one the first unknown attempt read, fails `CommitOutcomeUnknown` rather
+   than re-creating what may be its own vertex or edge, since removed. Retries after an unknown outcome stop 2 minutes
+   (`CommitLoop.UnknownOutcomeDeadline`) after the start of the first attempt that ended unknown: no attempt's Aspen
+   transaction commits (and so starts) past it, an attempt reaching its commit late aborting instead, and the commit
+   fails `CommitOutcomeUnknown`. The bound is what lets tombstones be deleted, below.
 
 Errors a retry cannot fix fail at once: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`, size limits,
 `TransactionTooLarge`, `TooManyRemovalsInProgress`.
@@ -141,8 +144,8 @@ Two parts delete, with different margins:
 
 Deletions go in batches of at most 100, each one Aspen transaction on one index, with a pause of 1 second after it, so
 the cleanup stays out of the way of commits. A batch that fails (a key changed, a collision, the network) is dropped,
-not split or retried; the sweep counts its keys as skipped and a later one gets them. Only a failure to read an index
-ends a sweep. Neither queue delay nor sweep age may be set below the floor, and the floor assumes Aspen's default
+not split or retried; the sweep counts its keys as skipped and a later one gets them. Only a failure to read the removal
+register or an index ends a sweep. Neither queue delay nor sweep age may be set below the floor, and the floor assumes Aspen's default
 transaction horizon unless `transactionHorizon` is set: a deployment whose hosts run a longer horizon must say so.
 
 `GraphDatabase.sweepTombstones` runs one sweep on demand (the `sweep-tombstones` command), and returns what it did:

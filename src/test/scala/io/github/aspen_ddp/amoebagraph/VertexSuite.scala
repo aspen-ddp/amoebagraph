@@ -155,7 +155,7 @@ class VertexSuite extends GraphTestSuite:
       attempts = java.util.concurrent.atomic.AtomicInteger()
       loopErr <- CommitLoop.run(10, _ => Duration.Zero, may =>
         attempts.incrementAndGet()
-        new CommitAttempt(db, ops, UUID.randomUUID(), may).run()).failed
+        new CommitAttempt(db, ops, UUID.randomUUID(), may.isDefined).run()).failed
       _ <- waitForTransactionsToComplete()
       first <- db.getVertex(id("a"))
       second <- db.getVertex(id("b"))

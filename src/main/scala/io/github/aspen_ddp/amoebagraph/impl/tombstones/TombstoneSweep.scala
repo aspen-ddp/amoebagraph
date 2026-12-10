@@ -25,7 +25,8 @@ import scala.util.{Failure, Success}
   * were read at, into batches of `batchSize`, each deleted in one transaction (`TombstoneDeletion.deleteBatch`),
   * with a pause of `batchPause` after it so the sweep stays out of the way of commits. A batch that fails is dropped,
   * never split or retried, its keys counted as skipped, and the sweep goes on: another sweep or a create most likely
-  * got there first, and a later sweep gets whatever is left. Only a failure to read an index ends the sweep.
+  * got there first, and a later sweep gets whatever is left. Only a failure to read the removal register or an index
+  * ends the sweep.
   */
 object TombstoneSweep extends Logging:
 

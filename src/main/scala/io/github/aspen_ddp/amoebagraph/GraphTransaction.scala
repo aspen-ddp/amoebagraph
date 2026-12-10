@@ -3,13 +3,14 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdTooLarge, LabelTooLarge, PropertyKeyTooLarge, PropertyValueTooLarge, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, TransactionReads}
-import io.github.aspen_ddp.amoebagraph.impl.commit.{CommitAttempt, CommitLoop, EdgeChange, Operation, ReadSet, VertexChange}
+import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, CommitLoop, EdgeChange, Operation, ReadSet, VertexChange}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, VertexRecord}
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Success
 import scala.util.control.NonFatal
 
 /** A graph transaction. Writes are buffered in memory and committed together, as one Aspen transaction, by `commit`.
@@ -113,9 +114,10 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     *  - `ReadConflict` when something the transaction read changed: nothing was committed, and the transaction's logic
     *    can run again in a new transaction (`GraphDatabase.withRetries` does);
     *  - `TooManyCollisions` when every attempt collided with other transactions: nothing was committed;
-    *  - `CommitOutcomeUnknown` when an attempt's outcome was unknown and no later attempt settled it, within
-    *    `CommitLoop.UnknownOutcomeDeadline` (2 minutes) of the first unknown attempt's start: the transaction may have
-    *    committed;
+    *  - `CommitOutcomeUnknown` when an attempt's outcome was unknown and no later attempt settled it: no attempt
+    *    commits its Aspen transaction `CommitLoop.UnknownOutcomeDeadline` (2 minutes) or more after the first unknown
+    *    attempt's start, nor once what the unknown attempt may have written has changed (a vertex or edge it adds
+    *    removed by another transaction since, say). The transaction may have committed;
     *  - the domain errors of its writes: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` and `TransactionTooLarge`
     *    (it would stage more than `DatabaseConfig.maxTransactionBytes`, even with every vertex it removes removed
     *    durably); nothing was committed;
@@ -136,11 +138,16 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
       // Every attempt's tombstones, as any of them may be the one that committed (an unknown outcome, recognised)
       var tombstoned = Set.empty[(IndexKind, GraphId)]
       var durable = false
-      CommitLoop.run(maxAttempts, CommitLoop.defaultBackoff, mayHaveCommitted =>
-        val attempt = new CommitAttempt(db, toCommit, token, mayHaveCommitted, readSet = readSet)
-        attempt.run().andThen: _ =>
+      // What the first attempt that ended Unknown read of the keys of the ids added, for the attempts after it
+      var firstUnknownReads: Option[CommitAttempt.IndexReads] = None
+      CommitLoop.run(maxAttempts, CommitLoop.defaultBackoff, deadline =>
+        val attempt = new CommitAttempt(db, toCommit, token, deadline.isDefined, readSet = readSet,
+          deadline = deadline, firstUnknownReads = firstUnknownReads)
+        attempt.run().andThen: outcome =>
           tombstoned ++= attempt.tombstoned
           durable ||= attempt.removedDurably
+          if outcome == Success(AttemptOutcome.Unknown) && firstUnknownReads.isEmpty then
+            firstUnknownReads = Some(attempt.addedIndexReads)
       ).map: _ =>
         // A durable removal's tombstones all wait for its cleanup to finish: the sweep gets them. The queue is no
         // part of the commit, which has succeeded whatever offering does

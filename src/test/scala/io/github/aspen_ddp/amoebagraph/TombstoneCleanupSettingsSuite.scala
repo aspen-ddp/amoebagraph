@@ -36,5 +36,6 @@ class TombstoneCleanupSettingsSuite extends AnyFunSuite with Matchers:
     an [IllegalArgumentException] should be thrownBy TombstoneCleanupSettings(queueCapacity = 0)
     an [IllegalArgumentException] should be thrownBy TombstoneCleanupSettings(batchSize = 0)
     an [IllegalArgumentException] should be thrownBy TombstoneCleanupSettings(sweepInterval = -1.second)
+    an [IllegalArgumentException] should be thrownBy TombstoneCleanupSettings(sweepInterval = Duration.Zero)
     an [IllegalArgumentException] should be thrownBy TombstoneCleanupSettings(batchPause = -1.second)
-    TombstoneCleanupSettings(sweepInterval = Duration.Zero, batchPause = Duration.Zero)
+    TombstoneCleanupSettings(sweepInterval = 1.millisecond, batchPause = Duration.Zero)

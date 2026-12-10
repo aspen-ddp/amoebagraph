@@ -35,7 +35,7 @@ final case class TombstoneCleanupSettings(queueDelay: FiniteDuration = 3.minutes
   require(sweepMinAge >= floor, s"sweepMinAge $sweepMinAge is below the floor $floor")
   require(queueCapacity >= 1, s"queueCapacity $queueCapacity is below 1")
   require(batchSize >= 1, s"batchSize $batchSize is below 1")
-  require(sweepInterval >= Duration.Zero, s"sweepInterval $sweepInterval is negative")
+  require(sweepInterval > Duration.Zero, s"sweepInterval $sweepInterval is not positive")
   require(batchPause >= Duration.Zero, s"batchPause $batchPause is negative")
 
 object TombstoneCleanupSettings:

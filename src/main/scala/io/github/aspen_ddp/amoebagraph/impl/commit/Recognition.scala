@@ -22,6 +22,15 @@ import scala.concurrent.{ExecutionContext, Future}
   * removal, its tombstone since replaced, and is taken as applied. An add finding its id held by another transaction's
   * vertex or edge, or an operation finding its vertex or edge missing, fails `CommitOutcomeUnknown` (`CommitAttempt`):
   * the earlier attempt may have committed, and what it wrote changed since.
+  *
+  * Neither proves the case of an add whose vertex or edge the earlier attempt created, and another transaction then
+  * removed: the key holds that transaction's tombstone, with no trace of the token. So an add finding its key a
+  * tombstone of another transaction fails `CommitOutcomeUnknown` too (`CommitAttempt`), unless the key is at the
+  * revision the first attempt of unknown outcome read of it. Every attempt before that one collided, so its reads
+  * precede any commit of the transaction's: the same revision proves that no attempt of the transaction wrote the key
+  * since, and the add proceeds over the tombstone. A key absent then and absent now proceeds too: had an attempt
+  * created the id and another transaction removed it, its tombstone is not deleted before the deletion floor
+  * (`TombstoneCleanupSettings.floor`), which no retry outlives (`CommitLoop.UnknownOutcomeDeadline`).
   */
 private[commit] object Recognition:
 

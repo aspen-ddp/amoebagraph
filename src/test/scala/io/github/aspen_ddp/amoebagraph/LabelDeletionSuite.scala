@@ -1,9 +1,9 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, IndexWalks, ObjectReads}
+import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, IndexWalks, Limits, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.tombstones.LabelDeletion
-import io.github.aspen_ddp.aspen.client.InvalidObject
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
 
@@ -154,3 +154,46 @@ class LabelDeletionSuite extends GraphTestSuite:
     yield
       outcome should be (LabelDeletion.Outcome.Deleted)
       visited should be (0)
+
+  /** A database whose label "big" spans several tier-0 nodes, its second tier-0 node then deleted under the tree, as
+    * no join would: its left neighbour still links to it. With the label's state and its tier-0 nodes as first read
+    */
+  private def danglingBig()
+                         (using ExecutionContext): Future[(GraphDatabase, ValueState, Vector[KeyValueObjectPointer])] =
+    for
+      // Long ids in small nodes, so the label's 60 entries take several tier-0 nodes
+      db <- newDatabase(config = _.copy(propertyKeyLimit = 256, indexTreeNodeSize = Limits.indexNodeFloor(256)))
+      _ <- commit(db)(tx => (0 until 60).foreach(n => tx.addVertex(id(f"$n%03d" + "x" * 200), "big")))
+      state <- stateOf(db, "big")
+      tier0 <- {
+        var found = Vector.empty[KeyValueObjectPointer]
+        db.indexes.labelTree(host(state))
+          .flatMap(_.foreachNode((tier, p) => Future.successful { if tier == 0 then found :+= p }))
+          .map(_ => found)
+      }
+      second <- client.read(tier0(1))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        Allocation.deleteAt(tier0(1), second.revision, second.refcount)
+        Future.unit
+      _ <- waitForTransactionsToComplete()
+    yield
+      (db, state, tier0)
+
+  atest("a label walk that cannot read a node of a live host fails"):
+    given ExecutionContext = executionContext
+    for
+      (db, _, tier0) <- danglingBig()
+      walked <- labelled(db, "big").map(Right(_)).recover { case e: InvalidObject => Left(e.provesDeletion) }
+    yield
+      tier0.size should be > 2
+      walked should be (Left(true))
+
+  atest("a label holding an entry is not walked node by node"):
+    given ExecutionContext = executionContext
+    for
+      // A walk of every node would end at the deleted node, incomplete: Raced. The first entry decides first
+      (db, state, _) <- danglingBig()
+      outcome <- LabelDeletion.deleteIfEmpty(db, IndexKind.VertexLabel, Key("big"), state)
+    yield
+      outcome should be (LabelDeletion.Outcome.NotEmpty)

@@ -8,6 +8,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, Value}
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.Failure
 import scala.util.control.NoStackTrace
 
 /** Walks of the committed vertices and edges: of the vertex and edge indexes, and of label trees. Each walks its tree
@@ -67,8 +68,10 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
       case e: InvalidObject if e.provesDeletion => None
 
   /** Walks the label's tree. A host deleted after the label index named it, by the deletion of the label's empty tree
-    * (`LabelDeletion`), is an empty label: opening or walking the tree proving it deleted ends the walk there, without failing it.
-    * A failing `visit` fails the walk as it is
+    * (`LabelDeletion`), is an empty label: when opening or walking the tree fails proving an object deleted, the host
+    * is read again, and if that read proves it deleted too the walk ends there without failing. Otherwise (a node
+    * deleted by joins the walk could not get past) the walk fails with the original error. A failing `visit` fails
+    * the walk as it is
     */
   private def walkLabel(kind: IndexKind, label: String)(visit: (Key, Value) => Future[Unit]): Future[Unit] =
     reads.labelHost(kind, label).flatMap:
@@ -77,7 +80,10 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
         walk(indexes.labelTree(host)): (key, value) =>
           Future.delegate(visit(key, value)).recoverWith { case e => Future.failed(IndexWalks.VisitFailed(e)) }
         .recoverWith:
-          case e: InvalidObject if e.provesDeletion => Future.unit
+          case e: InvalidObject if e.provesDeletion =>
+            client.read(host).transformWith:
+              case Failure(again: InvalidObject) if again.provesDeletion => Future.unit
+              case _ => Future.failed(e)
           case e: IndexWalks.VisitFailed => Future.failed(e.cause)
 
   /** Runs `visit` on each entry of the tree in turn. `TieredKeyValueList.foreach` logs a failing callback and goes on,

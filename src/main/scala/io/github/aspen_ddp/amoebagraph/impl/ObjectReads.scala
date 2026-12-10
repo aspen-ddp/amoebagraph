@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebagraph.{Direction, Edge, EdgeEnd, GraphId}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.{AspenClient, DataObjectState, InvalidObject}
 import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectNodeEncoding, DataObjectTKVL, ListNode, Root}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision, Value}
 
 import java.nio.charset.StandardCharsets
 import scala.concurrent.{ExecutionContext, Future}
@@ -240,6 +240,12 @@ object ObjectReads:
 
   /** The key of an id in the vertex and edge indexes and in label trees */
   def idKey(id: GraphId): Key = Key(id.bytes.toByteArray)
+
+  /** The id whose key, in the vertex and edge indexes and in label trees, is `key` */
+  def keyId(key: Key): GraphId = GraphId(ByteString.copyFrom(key.bytes))
+
+  /** The pointer a label tree's entry holds: the vertex's, for an edge its outgoing vertex's */
+  def labelEntryPointer(value: Value): DataObjectPointer = DataObjectPointer(value.bytes)
 
   /** A copy's end of its edge */
   def end(c: EdgeCopy): EdgeEnd = EdgeEnd(c.edgeId, c.label, c.otherId)

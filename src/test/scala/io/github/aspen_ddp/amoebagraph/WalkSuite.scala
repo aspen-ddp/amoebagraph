@@ -1,0 +1,222 @@
+package io.github.aspen_ddp.amoebagraph
+
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.chaining.*
+
+/** Walks of the vertex and edge indexes and of label trees, from a database and inside a transaction.
+  *
+  * Index tree nodes are 1 KiB, so that a few hundred entries span many nodes of each tree.
+  */
+class WalkSuite extends GraphTestSuite:
+
+  private def smallIndexNodes(c: DatabaseConfig): DatabaseConfig = c.copy(indexTreeNodeSize = 1024)
+
+  private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
+
+  private def v(i: Int): GraphId = id(f"v$i%03d")
+
+  private def vertexLabel(i: Int): String = Seq("a", "b", "c")(i % 3)
+
+  private val vertices: Vector[Vertex] = (0 until 300).map(i => Vertex(v(i), vertexLabel(i))).toVector
+
+  private val edges: Vector[Edge] = (0 until 200).map: i =>
+    Edge(id(f"e$i%03d"), if i % 2 == 0 then "x" else "y", v(i), v((i * 7 + 3) % 300))
+  .toVector
+
+  private def commit(db: GraphDatabase)(ops: GraphTransaction => Unit)(using ExecutionContext): Future[Unit] =
+    val tx = db.newTransaction()
+    ops(tx)
+    tx.commit().flatMap(_ => waitForTransactionsToComplete())
+
+  /** A database holding `vertices` and `edges`, committed fifty to a transaction */
+  private def populated()(using ExecutionContext): Future[GraphDatabase] =
+    def inBatches[A](as: Vector[A])(add: (GraphTransaction, A) => Unit)(db: GraphDatabase): Future[Unit] =
+      as.grouped(50).foldLeft(Future.unit): (acc, batch) =>
+        acc.flatMap(_ => commit(db)(tx => batch.foreach(add(tx, _))))
+    for
+      db <- newDatabase(config = smallIndexNodes)
+      _ <- inBatches(vertices)((tx, x) => tx.addVertex(x.id, x.label))(db)
+      _ <- inBatches(edges)((tx, e) => tx.addEdge(e.id, e.label, e.outId, e.inId))(db)
+    yield
+      db
+
+  /** What a walk hands its function, in order */
+  private def collect[A](walk: (A => Future[Unit]) => Future[Unit])(using ExecutionContext): Future[Vector[A]] =
+    var found = Vector.empty[A]
+    walk(a => Future.successful { found :+= a }).map(_ => found)
+
+  /** Every walk's result: all vertices, all edges, the vertices of each of `vertexLabels`, the edges of each of
+    * `edgeLabels`
+    */
+  private def walkAll(r: GraphReads, vertexLabels: Seq[String], edgeLabels: Seq[String])
+                     (using ExecutionContext): Future[(Vector[Vertex], Vector[Edge], Map[String, Vector[Vertex]],
+                                                       Map[String, Vector[Edge]])] =
+    for
+      vs <- collect[Vertex](r.foreachVertex)
+      es <- collect[Edge](r.foreachEdge)
+      byVertexLabel <- Future.sequence(vertexLabels.map(l => collect[Vertex](r.foreachVertexWithLabel(l)).map(l -> _)))
+      byEdgeLabel <- Future.sequence(edgeLabels.map(l => collect[Edge](r.foreachEdgeWithLabel(l)).map(l -> _)))
+    yield
+      (vs, es, byVertexLabel.toMap, byEdgeLabel.toMap)
+
+  private def tier0Nodes(db: GraphDatabase, kind: IndexKind)(using ExecutionContext): Future[Int] =
+    val count = AtomicInteger()
+    db.indexes.tree(kind).flatMap(_.foreachNode((tier, _) => Future.successful(if tier == 0 then count.incrementAndGet())))
+      .map(_ => count.get)
+
+  atest("walks yield every vertex and edge, and those of each label, in id order across many index nodes"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      vertexNodes <- tier0Nodes(db, IndexKind.Vertex)
+      edgeNodes <- tier0Nodes(db, IndexKind.Edge)
+      (vs, es, byVertexLabel, byEdgeLabel) <- walkAll(db, Seq("a", "b", "c"), Seq("x", "y"))
+    yield
+      vertexNodes should be > 3
+      edgeNodes should be > 3
+      vs should be(vertices)
+      es should be(edges)
+      byVertexLabel should be(vertices.groupBy(_.label))
+      byEdgeLabel should be(edges.groupBy(_.label))
+
+  atest("walks skip removed vertices and edges, and a label with no elements yields nothing"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      _ <- commit(db): tx =>
+        tx.removeVertex(v(0))
+        tx.removeEdge(id("e001"))
+        tx.addVertex(id("lonely"), "gone")
+        tx.addEdge(id("lonely-edge"), "gone-too", v(5), v(6))
+      _ <- commit(db): tx =>
+        tx.removeVertex(id("lonely"))
+        tx.removeEdge(id("lonely-edge"))
+      (vs, es, byVertexLabel, byEdgeLabel) <- walkAll(db, Seq("a", "gone", "never"), Seq("x", "y", "gone-too", "never"))
+    yield
+      val keptVertices = vertices.filterNot(_.id == v(0))
+      val keptEdges = edges.filterNot(e => e.id == id("e001") || e.outId == v(0) || e.inId == v(0))
+      vs should be(keptVertices)
+      es should be(keptEdges)
+      byVertexLabel("a") should be(keptVertices.filter(_.label == "a"))
+      byVertexLabel("gone") should be(empty)
+      byVertexLabel("never") should be(empty)
+      byEdgeLabel("x") should be(keptEdges.filter(_.label == "x"))
+      byEdgeLabel("y") should be(keptEdges.filter(_.label == "y"))
+      byEdgeLabel("gone-too") should be(empty)
+      byEdgeLabel("never") should be(empty)
+
+  atest("inside a transaction, walks yield its buffered additions and skip its buffered removals"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("new"), "a")
+      _ = tx.removeVertex(v(2))
+      // Removed and added again under another label
+      _ = tx.removeVertex(v(4))
+      _ = tx.addVertex(v(4), "c")
+      _ = tx.addEdge(id("new-edge"), "x", id("new"), v(1))
+      _ = tx.removeEdge(id("e010"))
+      // Removed and added again under another label, between other vertices
+      _ = tx.removeEdge(id("e020"))
+      _ = tx.addEdge(id("e020"), "y", v(7), v(8))
+      // The buffered removals are expanded, reading what they remove, before the walks
+      _ <- tx.getVertex(v(2))
+      before = (tx.readSet.objects, tx.readSet.keys, tx.readSet.emptyTrees)
+      (vs, es, byVertexLabel, byEdgeLabel) <- walkAll(tx, Seq("a", "b", "c"), Seq("x", "y"))
+      fromDb <- collect[Vertex](db.foreachVertex)
+    yield
+      def incident(e: Edge, x: GraphId) = e.outId == x || e.inId == x
+      val keptVertices = vertices.filterNot(x => x.id == v(2) || x.id == v(4))
+      val expectedVertices = keptVertices ++ Vector(Vertex(v(4), "c"), Vertex(id("new"), "a"))
+      val keptEdges = edges.filterNot: e =>
+        incident(e, v(2)) || incident(e, v(4)) || e.id == id("e010") || e.id == id("e020")
+      val expectedEdges = keptEdges ++ Vector(Edge(id("e020"), "y", v(7), v(8)), Edge(id("new-edge"), "x", id("new"), v(1)))
+      vs.toSet should be(expectedVertices.toSet)
+      vs.size should be(expectedVertices.size)
+      es.toSet should be(expectedEdges.toSet)
+      es.size should be(expectedEdges.size)
+      byVertexLabel.view.mapValues(_.toSet).toMap should be(expectedVertices.groupBy(_.label).view.mapValues(_.toSet).toMap)
+      byEdgeLabel.view.mapValues(_.toSet).toMap should be(expectedEdges.groupBy(_.label).view.mapValues(_.toSet).toMap)
+      // The walks recorded nothing
+      (tx.readSet.objects, tx.readSet.keys, tx.readSet.emptyTrees) should be(before)
+      // Nothing was committed
+      fromDb should be(vertices)
+
+  atest("walks in a transaction of additions alone record no reads"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("new"), "a")
+      _ = tx.addEdge(id("new-edge"), "x", id("new"), v(1))
+      (vs, es, byVertexLabel, byEdgeLabel) <- walkAll(tx, Seq("a"), Seq("x"))
+    yield
+      vs.size should be(301)
+      es.size should be(201)
+      byVertexLabel("a") should contain(Vertex(id("new"), "a"))
+      byEdgeLabel("x") should contain(Edge(id("new-edge"), "x", id("new"), v(1)))
+      tx.readSet.objects should be(empty)
+      tx.readSet.keys should be(empty)
+      tx.readSet.emptyTrees should be(empty)
+
+  atest("a walk runs its function on one element at a time, and fails with it, calling it no more"):
+    given ExecutionContext = executionContext
+    final class Boom extends Exception
+    def walk(r: GraphReads): Future[(Int, Int, Throwable)] =
+      val calls = AtomicInteger()
+      val running = AtomicInteger()
+      val most = AtomicInteger()
+      r.foreachVertex: _ =>
+        val n = calls.incrementAndGet()
+        most.accumulateAndGet(running.incrementAndGet(), math.max)
+        Future.unit.map: _ =>
+          running.decrementAndGet()
+          if n == 5 then throw Boom()
+      .failed.map(err => (calls.get, most.get, err))
+    for
+      db <- populated()
+      (dbCalls, dbMost, dbErr) <- walk(db)
+      (txCalls, txMost, txErr) <- walk(db.newTransaction().tap(_.addVertex(id("new"), "a")))
+    yield
+      dbCalls should be(5)
+      dbMost should be(1)
+      dbErr shouldBe a[Boom]
+      txCalls should be(5)
+      txMost should be(1)
+      txErr shouldBe a[Boom]
+
+  atest("a walk skips an element removed after it read the element's entry"):
+    given ExecutionContext = executionContext
+    // v001 shares v000's index node, which the walk has read when it reaches v000
+    def vertexWalk(db: GraphDatabase): Future[Vector[Vertex]] =
+      var found = Vector.empty[Vertex]
+      db.foreachVertex: x =>
+        found :+= x
+        if x.id == v(0) then commit(db)(_.removeVertex(v(1))) else Future.unit
+      .map(_ => found)
+    // Likewise e002 and e003 share e000's. Removing e003 rewrites v003 without it; removing v002 deletes the vertex
+    // e002 is read through
+    def edgeWalk(db: GraphDatabase): Future[Vector[Edge]] =
+      var found = Vector.empty[Edge]
+      db.foreachEdge: e =>
+        found :+= e
+        if e.id == id("e000") then
+          commit(db): tx =>
+            tx.removeEdge(id("e003"))
+            tx.removeVertex(v(2))
+        else
+          Future.unit
+      .map(_ => found)
+    for
+      db <- populated()
+      vs <- vertexWalk(db)
+      es <- edgeWalk(db)
+    yield
+      def incident(e: Edge, x: GraphId) = e.outId == x || e.inId == x
+      vs should be(vertices.filterNot(_.id == v(1)))
+      es should be(edges.filterNot(e => e.id == id("e003") || incident(e, v(1)) || incident(e, v(2))))

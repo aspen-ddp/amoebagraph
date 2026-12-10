@@ -8,6 +8,7 @@ import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, Vert
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
 
 /** A graph transaction. Writes are buffered in memory and committed together, as one Aspen transaction, by `commit`.
@@ -37,7 +38,7 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
   private var ops: Vector[Operation] = Vector()
 
   /** The buffered operations expanded (`expanded`), with how many operations they are of */
-  private var expansion: Option[(Int, Future[Vector[Operation]])] = None
+  private var expansion: Option[(Int, Future[Expansion])] = None
 
   /** What the transaction's reads saw */
   private[amoebagraph] def readSet: ReadSet = reads.readSet
@@ -137,6 +138,75 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
       _ <- Edge.foreachInTurn(edges)(fn)
     yield ()
 
+  def foreachVertex(fn: Vertex => Future[Unit]): Future[Unit] =
+    walkVertices(db.foreachVertex, _ => true)(fn)
+
+  def foreachEdge(fn: Edge => Future[Unit]): Future[Unit] =
+    walkEdges(db.foreachEdge, _ => true)(fn)
+
+  def foreachVertexWithLabel(label: String)(fn: Vertex => Future[Unit]): Future[Unit] =
+    walkVertices(db.foreachVertexWithLabel(label), _ == label)(fn)
+
+  def foreachEdgeWithLabel(label: String)(fn: Edge => Future[Unit]): Future[Unit] =
+    walkEdges(db.foreachEdgeWithLabel(label), _ == label)(fn)
+
+  private def walkVertices(committed: (Vertex => Future[Unit]) => Future[Unit], wanted: String => Boolean)
+                          (fn: Vertex => Future[Unit]): Future[Unit] =
+    expanded.flatMap: expansion =>
+      val own = expansion.ops.flatMap(op => op.vertexIds.map(_ -> op)).groupMap(_._1)(_._2)
+      walkApplying(committed, _.id, _.label, wanted, own, expansion.existingVertices, fn): (id, existed, ops) =>
+        VertexChange(id, existed, ops) match
+          case Left(e: VertexNotFound) if e.id == id => Right(WalkChange(None, removes = true))
+          case other => other.map(c => WalkChange(c.created.map(Vertex(id, _)), c.removesExisting))
+
+  private def walkEdges(committed: (Edge => Future[Unit]) => Future[Unit], wanted: String => Boolean)
+                       (fn: Edge => Future[Unit]): Future[Unit] =
+    expanded.flatMap: expansion =>
+      val own = expansion.ops.flatMap(op => op.edgeId.map(_ -> op)).groupMap(_._1)(_._2)
+      walkApplying(committed, _.id, _.label, wanted, own, expansion.existingEdges, fn): (id, existed, ops) =>
+        EdgeChange(id, existed, ops) match
+          case Left(e: EdgeNotFound) if e.id == id => Right(WalkChange(None, removes = true))
+          case other => other.map(c => WalkChange(c.created, c.removesExisting))
+
+  /** What a transaction's operations do to a walked element: the element they create, if any, and whether they remove
+    * the element as committed
+    */
+  private final case class WalkChange[A](created: Option[A], removes: Boolean)
+
+  /** Runs `fn` on each element of the `committed` walk that has a `wanted` label as this transaction's operations leave
+    * it, then on each element the transaction creates with a `wanted` label that the walk did not reach, in id order.
+    * Records nothing in the read set: the committed walk reads outside the transaction, and the elements the
+    * transaction creates were read, if at all, by its expansion. As the transaction's other reads do, an element whose
+    * operations would fail `commit` fails the walk; one they would fail as not found is absent.
+    *
+    * @param own each element's operations, from the transaction's expansion, in order
+    * @param existing the elements among those `own` names that the expansion read as existing. An element the walk did
+    *                 not reach existed, as the transaction sees it, only if it is among them
+    * @param change what `own` operations do to an element, from whether it existed
+    */
+  private def walkApplying[A](committed: (A => Future[Unit]) => Future[Unit], idOf: A => GraphId, label: A => String,
+                              wanted: String => Boolean, own: Map[GraphId, Vector[Operation]], existing: Set[GraphId],
+                              fn: A => Future[Unit])
+                             (change: (GraphId, Boolean, Vector[Operation]) => Either[Exception, WalkChange[A]])
+      : Future[Unit] =
+    // Only elements with operations are remembered, so this holds no more than the transaction does
+    val reached = AtomicReference(Set.empty[GraphId])
+    def visit(element: Option[A]): Future[Unit] =
+      element.filter(a => wanted(label(a))).fold(Future.unit)(fn)
+    def visitCommitted(a: A): Future[Unit] =
+      val id = idOf(a)
+      own.get(id) match
+        case None => visit(Some(a))
+        case Some(ops) =>
+          reached.updateAndGet(_ + id)
+          Future.fromTry(change(id, true, ops).toTry).flatMap: c =>
+            visit(c.created.orElse(if c.removes then None else Some(a)))
+    def visitCreated(id: GraphId): Future[Unit] =
+      Future.fromTry(change(id, existing.contains(id), own(id)).toTry).flatMap(c => visit(c.created))
+    def visitUnreached(): Future[Unit] =
+      (own.keySet -- reached.get).toVector.sorted.foldLeft(Future.unit)((acc, id) => acc.flatMap(_ => visitCreated(id)))
+    committed(visitCommitted).flatMap(_ => visitUnreached())
+
   /** A vertex as this transaction sees it.
     *
     * @param base the committed properties the transaction starts from, None for a vertex it creates
@@ -151,13 +221,19 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
                                       addOut: Vector[EdgeEnd], addIn: Vector[EdgeEnd], removeOut: Set[GraphId] = Set(),
                                       removeIn: Set[GraphId] = Set())
 
+  /** The buffered operations as `Operation.expand` resolves them, and which of the vertices and edges they remove (an
+    * edge removed with its vertex included) exist as the transaction read them
+    */
+  private final case class Expansion(ops: Vector[Operation], existingVertices: Set[GraphId],
+                                     existingEdges: Set[GraphId])
+
   /** An edge as this transaction sees it; `base` and `changes` as in `VertexView` */
   private final case class EdgeView(edge: Edge, base: Option[PropertySet], changes: Map[String, Option[ByteString]])
 
   /** The committed vertex with this transaction's operations on it applied, as the commit applies them */
   private def view(id: GraphId): Future[Option[VertexView]] =
     for
-      ops <- expanded
+      ops <- expanded.map(_.ops)
       read <- reads.vertex(id)
       change <- Future.fromTry(VertexChange(id, read.isDefined, ops.filter(_.vertexIds.contains(id))).toTry)
     yield
@@ -177,7 +253,7 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
   /** The committed edge with this transaction's operations on it applied, as the commit applies them */
   private def edgeView(id: GraphId): Future[Option[EdgeView]] =
     for
-      ops <- expanded
+      ops <- expanded.map(_.ops)
       read <- reads.edge(id)
       change <- Future.fromTry(EdgeChange(id, read.isDefined, ops.filter(_.edgeId.contains(id))).toTry)
     yield
@@ -210,7 +286,7 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     * committed edges they remove; but a `RemoveEdge` of an edge that does not exist is left out, failing only `commit`.
     * Kept until another operation is buffered, or until it fails, so a later read tries again
     */
-  private def expanded: Future[Vector[Operation]] =
+  private def expanded: Future[Expansion] =
     val ops = buffered
     val (result, fresh) = synchronized:
       expansion match
@@ -223,26 +299,26 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
       result.failed.foreach(_ => synchronized { if expansion.exists(_._2 eq result) then expansion = None })
     result
 
-  private def expand(ops: Vector[Operation]): Future[Vector[Operation]] =
+  private def expand(ops: Vector[Operation]): Future[Expansion] =
     val edgeIds = ops.collect { case Operation.RemoveEdge(id) => id }.distinct
     val vertexIds = ops.collect { case Operation.RemoveVertex(id) => id }.distinct
     if edgeIds.isEmpty && vertexIds.isEmpty then
-      Future.successful(ops)
+      Future.successful(Expansion(ops, Set(), Set()))
     else
       val removedEdges = edgeIds.map(id => reads.edge(id).map(_.map(re => id -> (re.edge.outId, re.edge.inId))))
       val incident = vertexIds.map: v =>
         reads.vertex(v).flatMap:
-          case None => Future.successful(Vector())
+          case None => Future.successful(None)
           case Some(rv) =>
             reads.edgeCopies(rv.record).map: (out, in) =>
-              out.map(c => c.edgeId -> (v, c.otherId)) ++ in.map(c => c.edgeId -> (c.otherId, v))
+              Some(v -> (out.map(c => c.edgeId -> (v, c.otherId)) ++ in.map(c => c.edgeId -> (c.otherId, v))))
       for
         edges <- Future.sequence(removedEdges)
-        ends <- Future.sequence(incident)
-        result <- Future.fromTry(Operation.expand(ops, (edges.flatten ++ ends.flatten).toMap,
-          skipMissing = true).toTry)
+        removedVertices <- Future.sequence(incident)
+        existing = (edges.flatten ++ removedVertices.flatten.flatMap(_._2)).toMap
+        result <- Future.fromTry(Operation.expand(ops, existing, skipMissing = true).toTry)
       yield
-        result
+        Expansion(result, removedVertices.flatten.map(_._1).toSet, existing.keySet)
 
   private def buffer(op: Operation): Unit = synchronized:
     ops :+= op

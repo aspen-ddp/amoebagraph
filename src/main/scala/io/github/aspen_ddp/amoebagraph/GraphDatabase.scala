@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
-import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
@@ -29,6 +29,8 @@ class GraphDatabase(val client: AspenClient,
 
   private[amoebagraph] val reads: ObjectReads = new ObjectReads(client, indexes)
 
+  private[amoebagraph] val walks: IndexWalks = new IndexWalks(client, indexes, reads)
+
   /** A new transaction: buffered writes and reads that see them, committed as one Aspen transaction */
   def newTransaction(): GraphTransaction = new GraphTransaction(this)
 
@@ -52,7 +54,7 @@ class GraphDatabase(val client: AspenClient,
       run(1)
 
   def getVertex(id: GraphId): Future[Option[Vertex]] =
-    reads.vertex(id).map(_.map(rv => Vertex(id, rv.record.label)))
+    reads.vertex(id).map(_.map(GraphDatabase.vertex))
 
   def vertexProperty(id: GraphId, key: String): Future[Option[ByteString]] =
     existingVertex(id).flatMap(rv => reads.propertyValue(rv.record.properties, key))
@@ -77,6 +79,18 @@ class GraphDatabase(val client: AspenClient,
       _ <- Edge.foreachInTurn(edges)(fn)
     yield ()
 
+  def foreachVertex(fn: Vertex => Future[Unit]): Future[Unit] =
+    walks.vertices(rv => fn(GraphDatabase.vertex(rv)))
+
+  def foreachEdge(fn: Edge => Future[Unit]): Future[Unit] =
+    walks.edges(re => fn(re.edge))
+
+  def foreachVertexWithLabel(label: String)(fn: Vertex => Future[Unit]): Future[Unit] =
+    walks.verticesWithLabel(label)(rv => fn(GraphDatabase.vertex(rv)))
+
+  def foreachEdgeWithLabel(label: String)(fn: Edge => Future[Unit]): Future[Unit] =
+    walks.edgesWithLabel(label)(re => fn(re.edge))
+
   private def existingVertex(id: GraphId): Future[ReadVertex] =
     reads.vertex(id).flatMap:
       case Some(rv) => Future.successful(rv)
@@ -90,6 +104,8 @@ class GraphDatabase(val client: AspenClient,
 object GraphDatabase:
   /** The Aspen registry namespace database names are registered in */
   val RegistryNamespace = "amoebagraph"
+
+  private[amoebagraph] def vertex(rv: ReadVertex): Vertex = Vertex(rv.record.id, rv.record.label)
 
   /** Creates a database named `name`. Fails `InvalidConfig`, before anything is allocated, if the allocators cannot
     * hold what `config` asks for, and `DatabaseNameInUse` if the name is taken.

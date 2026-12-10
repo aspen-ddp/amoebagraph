@@ -34,6 +34,7 @@ class TransactionReads(client: AspenClient, reads: ObjectReads,
   private val nodes = Memo[ObjectId, ReadNode]()
   private val treeKeys = Memo[(ObjectId, String), Option[StoredValue]]()
   private val wholeTrees = Memo[ObjectId, Map[String, StoredValue]]()
+  private val register = Memo[Unit, RemovalRegister]()
 
   def indexEntry(kind: IndexKind, id: GraphId): Future[Option[ReadIndexEntry]] =
     entries((kind, id)):
@@ -53,26 +54,47 @@ class TransactionReads(client: AspenClient, reads: ObjectReads,
         readSet.recordObject(ptr, rv.state.revision)
         rv
 
-  /** The edge, found through the edge index in its outgoing vertex, as `ObjectReads.edge` finds it */
+  /** The removal register, read on the first edge read and recorded, so that a removal starting or finishing before
+    * the commit fails it `ReadConflict`. Only edge reads read it: a transaction that reads none does not conflict
+    * with removals
+    */
+  def removals(): Future[RemovalRegister] =
+    register(()):
+      reads.removals().map: r =>
+        readSet.recordObject(r.pointer, r.revision)
+        r
+
+  /** The edge, found through the edge index in its outgoing vertex, as `ObjectReads.edge` finds it: None too if the
+    * register names either end of it
+    */
   def edge(id: GraphId): Future[Option[ReadEdge]] =
     indexEntry(IndexKind.Edge, id).flatMap:
       _.flatMap(_.entry.live) match
         case None => Future.successful(None)
         case Some(ptr) =>
-          vertexAt(ptr).flatMap: rv =>
-            val out = rv.record.edges match
-              case EdgeSet.Embedded(out, _) => Future.successful(out)
-              case EdgeSet.Overflow(outHead, _) => listCopies(outHead, _.exists(_.edgeId == id))
-            out.map(_.find(_.edgeId == id).map(ReadEdge(rv, _)))
+          removals().flatMap: r =>
+            if r.names(ptr) then
+              Future.successful(None)
+            else
+              vertexAt(ptr).flatMap: rv =>
+                val out = rv.record.edges match
+                  case EdgeSet.Embedded(out, _) => Future.successful(out)
+                  case EdgeSet.Overflow(outHead, _) => listCopies(outHead, _.exists(_.edgeId == id))
+                out.map(_.find(_.edgeId == id).filterNot(r.dangling).map(ReadEdge(rv, _)))
 
-  /** The vertex's outgoing and incoming edge copies, as `ObjectReads.edgeCopies` reads them */
+  /** The vertex's outgoing and incoming edge copies, as `ObjectReads.edgeCopies` reads them, less those whose other
+    * end the register names
+    */
   def edgeCopies(record: VertexRecord, direction: Direction = Direction.Both)
-      : Future[(Vector[EdgeCopy], Vector[EdgeCopy])] = record.edges match
-    case EdgeSet.Embedded(out, in) => Future.successful((out, in))
-    case EdgeSet.Overflow(outHead, inHead) =>
-      def list(head: Option[DataObjectPointer], wanted: Boolean) =
-        if wanted then listCopies(head, _ => false) else Future.successful(Vector())
-      list(outHead, direction != Direction.In).zip(list(inHead, direction != Direction.Out))
+      : Future[(Vector[EdgeCopy], Vector[EdgeCopy])] =
+    val copies = record.edges match
+      case EdgeSet.Embedded(out, in) => Future.successful((out, in))
+      case EdgeSet.Overflow(outHead, inHead) =>
+        def list(head: Option[DataObjectPointer], wanted: Boolean) =
+          if wanted then listCopies(head, _ => false) else Future.successful(Vector())
+        list(outHead, direction != Direction.In).zip(list(inHead, direction != Direction.Out))
+    removals().zip(copies).map:
+      case (r, (out, in)) => (out.filterNot(r.dangling), in.filterNot(r.dangling))
 
   /** The copies of the list starting at `head`, read node after node until `enough` holds for them, or to its end */
   private def listCopies(head: Option[DataObjectPointer], enough: Vector[EdgeCopy] => Boolean)

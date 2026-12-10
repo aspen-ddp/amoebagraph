@@ -15,7 +15,9 @@ import scala.concurrent.{ExecutionContext, Future}
   * after the previous one's future completes.
   *
   * An entry naming no element is skipped: a tombstone, and an entry whose element was removed after the walk read the
-  * entry (its read proves the vertex deleted, or the outgoing vertex no longer holds the edge). An overflow node
+  * entry (its read proves the vertex deleted, or the outgoing vertex no longer holds the edge). An edge walk reads the
+  * removal register once, at its start, and skips each edge an end of which it names (`ObjectReads.edgeAt`): a vertex
+  * being removed has no entries left, but edges through its neighbours do. An overflow node
   * deleted under an edge's read, by any removal, is not proof: the list is read again from its vertex
   * (`ObjectReads.edgeAt`). Any other failure, a
   * failing `fn` included, ends the walk and fails it. Walks are not isolated: a change committed during a walk may or
@@ -32,8 +34,10 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
 
   /** Every edge the edge index holds */
   def edges(fn: ReadEdge => Future[Unit]): Future[Unit] =
-    walk(indexes.tree(IndexKind.Edge)): (key, value) =>
-      RecordCodec.decodeIndexEntry(value.bytes).live.fold(Future.unit)(edgeAt(_, ObjectReads.keyId(key), fn))
+    reads.removals().flatMap: register =>
+      walk(indexes.tree(IndexKind.Edge)): (key, value) =>
+        RecordCodec.decodeIndexEntry(value.bytes).live
+          .fold(Future.unit)(edgeAt(_, ObjectReads.keyId(key), register, fn))
 
   /** Every vertex the label's tree holds; none if the label has no tree */
   def verticesWithLabel(label: String)(fn: ReadVertex => Future[Unit]): Future[Unit] =
@@ -42,14 +46,16 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
 
   /** Every edge the label's tree holds; none if the label has no tree */
   def edgesWithLabel(label: String)(fn: ReadEdge => Future[Unit]): Future[Unit] =
-    walkLabel(IndexKind.EdgeLabel, label): (key, value) =>
-      edgeAt(ObjectReads.labelEntryPointer(value), ObjectReads.keyId(key), fn)
+    reads.removals().flatMap: register =>
+      walkLabel(IndexKind.EdgeLabel, label): (key, value) =>
+        edgeAt(ObjectReads.labelEntryPointer(value), ObjectReads.keyId(key), register, fn)
 
   private def vertexAt(ptr: DataObjectPointer, fn: ReadVertex => Future[Unit]): Future[Unit] =
     unlessRemoved(reads.readVertex(ptr).map(Some(_))).flatMap(_.fold(Future.unit)(fn))
 
-  private def edgeAt(outPointer: DataObjectPointer, id: GraphId, fn: ReadEdge => Future[Unit]): Future[Unit] =
-    unlessRemoved(reads.edgeAt(outPointer, id)).flatMap(_.fold(Future.unit)(fn))
+  private def edgeAt(outPointer: DataObjectPointer, id: GraphId, register: RemovalRegister,
+                     fn: ReadEdge => Future[Unit]): Future[Unit] =
+    unlessRemoved(reads.edgeAt(outPointer, id, register)).flatMap(_.fold(Future.unit)(fn))
 
   /** None when the read proves an object it read deleted */
   private def unlessRemoved[A](read: Future[Option[A]]): Future[Option[A]] =

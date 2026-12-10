@@ -121,14 +121,15 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
   def edgeOutPointer(id: GraphId): Future[Option[DataObjectPointer]] =
     indexEntry(IndexKind.Edge, id).map(_.flatMap(_.entry.live))
 
-  /** The edge, found through the edge index in its outgoing vertex. None if either holds no such edge. An edge removed
-    * while it is read is read as the index then has it
+  /** The edge, found through the edge index in its outgoing vertex. None if either holds no such edge, or if an end of
+    * it is being removed (`edgeAt`). An edge removed while it is read is read as the index then has it
     */
   def edge(id: GraphId): Future[Option[ReadEdge]] =
-    ObjectReads.rereadOnRemoval:
-      edgeOutPointer(id).flatMap:
-        case None => Future.successful(None)
-        case Some(ptr) => edgeAt(ptr, id)
+    removals().flatMap: register =>
+      ObjectReads.rereadOnRemoval:
+        edgeOutPointer(id).flatMap:
+          case None => Future.successful(None)
+          case Some(ptr) => edgeAt(ptr, id, register)
 
   /** The property tree hosted at `host`, read whole for its deletion: the host, and every node of every tier, each
     * tier walked from its leftmost node along its links, so that a node a split has not yet entered in the tier above
@@ -185,19 +186,29 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
     yield
       (kvos.contents(Indexes.RootKey).revision, leaves)
 
-  /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge. An overflow list
-    * is read only as far as the node holding the edge, and again from the vertex when a node of it was deleted
-    * (`fromVertex`). Fails `InvalidObject` if the vertex is deleted
+  /** The edge, found in the outgoing vertex at `outPointer`, as `edgeAt` with the register finds it, the register read
+    * now
     */
   def edgeAt(outPointer: DataObjectPointer, id: GraphId): Future[Option[ReadEdge]] =
+    removals().flatMap(edgeAt(outPointer, id, _))
+
+  /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge, or if `register`
+    * names either end of it: the outgoing vertex, or the copy's other end. An overflow list is read only as far as the
+    * node holding the edge, and again from the vertex when a node of it was deleted (`fromVertex`). Fails
+    * `InvalidObject` if the vertex is deleted
+    */
+  def edgeAt(outPointer: DataObjectPointer, id: GraphId, register: RemovalRegister): Future[Option[ReadEdge]] =
     def holds(c: EdgeCopy) = c.edgeId == id
-    readVertex(outPointer).flatMap: vertex =>
-      fromVertex(vertex): rv =>
-        val out = rv.record.edges match
-          case EdgeSet.Embedded(out, _) => Future.successful(out)
-          case EdgeSet.Overflow(outHead, _) =>
-            listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
-        out.map(_.find(holds).map(ReadEdge(rv, _)))
+    if register.names(outPointer) then
+      Future.successful(None)
+    else
+      readVertex(outPointer).flatMap: vertex =>
+        fromVertex(vertex): rv =>
+          val out = rv.record.edges match
+            case EdgeSet.Embedded(out, _) => Future.successful(out)
+            case EdgeSet.Overflow(outHead, _) =>
+              listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
+          out.map(_.find(holds).filterNot(register.dangling).map(ReadEdge(rv, _)))
 
   /** Runs `read` on the vertex as read and, when an overflow node it reads was deleted, again on the vertex read
     * afresh, at most `ObjectReads.MaxRereads` times in all. A node is deleted when a removal empties it, its
@@ -242,14 +253,16 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
         if wanted then listNodes(head).map(_.flatMap(_.node.edges)) else Future.successful(Vector())
       list(outHead, direction != Direction.In).zip(list(inHead, direction != Direction.Out))
 
-  /** The vertex's edges, filtered by direction and labels (empty `labels` keeps every label). Its lists are read
-    * again from the vertex when a node of them was deleted (`fromVertex`). Fails `InvalidObject` if the vertex is
-    * deleted
+  /** The vertex's edges, filtered by direction and labels (empty `labels` keeps every label), less those whose other
+    * end is being removed (`RemovalRegister.dangling`). Its lists are read again from the vertex when a node of them
+    * was deleted (`fromVertex`). Fails `InvalidObject` if the vertex is deleted
     */
   def edges(vertex: ReadVertex, direction: Direction, labels: Set[String]): Future[Vector[Edge]] =
-    fromVertex(vertex): rv =>
-      edgeCopies(rv.record, direction).map: (out, in) =>
-        Edge.adjacent(rv.record.id, out.map(ObjectReads.end), in.map(ObjectReads.end), direction, labels)
+    removals().flatMap: register =>
+      fromVertex(vertex): rv =>
+        edgeCopies(rv.record, direction).map: (out, in) =>
+          def ends(copies: Vector[EdgeCopy]) = copies.filterNot(register.dangling).map(ObjectReads.end)
+          Edge.adjacent(rv.record.id, ends(out), ends(in), direction, labels)
 
 object ObjectReads:
   /** How many times a read that ran into a deleted object starts over from the index */

@@ -20,7 +20,7 @@ class PropertyTreeRootManagerSuite extends GraphTestSuite:
 
   private def smallLimits(c: DatabaseConfig): DatabaseConfig =
     c.copy(vertexEmbeddedPropertiesLimit = 2 * 1024, edgeEmbeddedPropertiesLimit = 1024,
-      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 1024)
+      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 256)
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
   private def filled(size: Int, b: Int): ByteString = ByteString.copyFrom(Array.fill[Byte](size)(b.toByte))

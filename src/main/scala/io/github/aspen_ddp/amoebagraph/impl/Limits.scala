@@ -40,27 +40,46 @@ object Limits:
   /** `n` bytes with their length prefix */
   private def prefixed(n: Int): Int = varint(n) + n
 
-  /** The smallest index or label tree node (KeyValue objects) in which any node can split, with ids and labels up to
-    * `keyLimit` bytes. A split leaves at least one entry in the left node, which then stores its minimum, its maximum
-    * (the new right node's minimum) and its right link, which carries that minimum again with a pointer: four keys,
-    * as Aspen's `KeyValueListNode.planSplit` sizes the node (`nodeOverhead`, `idaEncodedPairSize`). Sized for a
-    * replicated IDA, whose segments are the whole value: an erasure-coded one stores less
+  /** Bytes allowed for a KeyValue node's count of entries, a varint */
+  val CountAllowance: Int = 5
+
+  /** The smallest index or label tree node (KeyValue objects) in which every split Aspen may plan with ids and labels
+    * up to `keyLimit` bytes finds a split point that fits. Aspen's two-way splits (`KeyValueListNode.planSplit`, from
+    * an insert, a rename or a relink) have no fallback to more nodes, so this must hold for each of them.
+    *
+    * Sizes follow `KeyValueListNode.nodeOverhead` and `KVObjectState.idaEncodedPairSize`. Every pair is at most `pair`
+    * bytes. The left node of a split stores, beside its pairs, its minimum, its maximum and its right link (that
+    * maximum again with a pointer): at most `left` bytes. The right node stores its minimum and its link: at most
+    * `right`. Before the split the node held pairs within `floor - held`, `held` being the least overhead of any
+    * node, and the split adds at most one pair (an insert, or a rename to a longer key); a relink adds none. So the
+    * pairs total at most `floor - held + pair`. A split point fits when the pairs left of it total at most
+    * `floor - left` and those right of it at most `floor - right`: an interval of length
+    * `2 floor - left - right - total`. As consecutive split points are at most `pair` apart, some split point, never
+    * the first or last, lies in an interval at least `pair` long, which holds when
+    * `floor >= 2 pair + left + right - held`. This covers pairs of every size, not only the largest.
     */
   def indexNodeFloor(keyLimit: Int): Int =
     val key = prefixed(keyLimit)
-    val rightLink = prefixed(key + PointerAllowance)
-    val entry = PairOverhead + key + prefixed(IndexValueAllowance)
-    1 + key + key + rightLink + varint(2) + entry
+    val link = prefixed(key + PointerAllowance)
+    val pair = PairOverhead + key + prefixed(IndexValueAllowance)
+    val left = 1 + key + key + link + CountAllowance
+    val right = 1 + key + link + CountAllowance
+    // A mask byte, an empty minimum (always counted) and a count of one
+    val held = 1 + prefixed(0) + varint(1)
+    2 * pair + left + right - held
 
-  /** The smallest property tree node (DataObjects) that takes a property whose key is `keyLimit` bytes and whose
-    * embedded value is `valueLimit` bytes: Aspen accepts an entry only if it fits beside the node's minimum and a link
-    * carrying the entry's own key (`DataObjectNodeEncoding.planInsert`), three keys in all
+  /** The smallest property tree node (DataObjects) in which every split Aspen may plan, of properties whose key is up
+    * to `keyLimit` bytes and whose embedded value is up to `valueLimit` bytes, finds a split point that fits. Aspen's
+    * inserts and relinks split DataObject nodes in two (`DataObjectNodeEncoding.planSplit`) with no fallback.
+    *
+    * The argument is `indexNodeFloor`'s, over `DataObjectNodeEncoding.nodeOverhead` and `entrySize`. Each node of a
+    * split stores its minimum and a link (a key and a pointer), at most `overhead` bytes beside its entries, and an
+    * empty node with no link stores one byte. Hence `floor >= 2 entry + 2 overhead - 1`.
     */
   def propertyNodeFloor(keyLimit: Int, valueLimit: Int): Int =
-    val minimum = varint(keyLimit << 1) + keyLimit
-    val link = prefixed(keyLimit) + PointerAllowance
+    val overhead = varint(keyLimit << 1) + keyLimit + prefixed(keyLimit) + PointerAllowance
     val entry = prefixed(keyLimit) + prefixed(math.max(valueLimit, PointerAllowance) + StoredValueFraming)
-    minimum + link + entry
+    2 * entry + 2 * overhead - 1
 
   /** Refuses with `InvalidConfig` a limit that is not positive, a size that does not fit the node allocator's
     * objects, an index node size (`indexNodeSize`, after the index allocator's cap) below `indexNodeFloor` of

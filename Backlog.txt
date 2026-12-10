@@ -4,19 +4,6 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Cleanup against a node rewritten faster than a read and a commit
-  The durable removal's cleanup (impl/removal/CleanupBatch.commitApart, VertexCleanupTask.apartAfter)
-  After a race a cleanup step removes each neighbour's copies in a small transaction of its own, re-reading the
-  neighbour: it races the neighbour's writers over one read and one commit. A node (often a hub's head) rewritten
-  faster than that still keeps V's cleanup, and V's register entry, from finishing: a liveness risk, not a safety one.
-  Notes:
-  - Writers could strip dangling copies from the nodes they rewrite: the busier the node, the sooner it is cleared.
-    It reverses the rule that only the task removes dangling copies (AttemptPlan.dangling) and needs the register in
-    every commit rewriting a list; a cached register is safe for this, as a vertex stays in it until its copies are
-    gone.
-  - Aspen appends (after "Appending edges instead of rewriting nodes"): a removal record appended to the node needs
-    no revision.
-
 Cleaning up empty label trees
   The label indexes (impl/Indexes), label host objects
   A label's host object and tree are created by the first transaction to use the label and kept forever, even when
@@ -49,6 +36,19 @@ Concurrent creation of one database name
     the name now held by another UUID.
   - Check what becomes of the losing transaction's allocations (the index hosts and the root object) once it aborts.
 
+Cleanup against a node rewritten faster than a read and a commit
+  The durable removal's cleanup (impl/removal/CleanupBatch.commitApart, VertexCleanupTask.apartAfter)
+  After a race a cleanup step removes each neighbour's copies in a small transaction of its own, re-reading the
+  neighbour: it races the neighbour's writers over one read and one commit. A node (often a hub's head) rewritten
+  faster than that still keeps V's cleanup, and V's register entry, from finishing: a liveness risk, not a safety one.
+  Notes:
+  - Writers could strip dangling copies from the nodes they rewrite: the busier the node, the sooner it is cleared.
+    It reverses the rule that only the task removes dangling copies (AttemptPlan.dangling) and needs the register in
+    every commit rewriting a list; a cached register is safe for this, as a vertex stays in it until its copies are
+    gone.
+  - Aspen appends (after "Appending edges instead of rewriting nodes"): a removal record appended to the node needs
+    no revision.
+    
 An index into overflow lists
   getEdge, removeEdge (impl), the edge index's value
   Finding an edge by id reads its outgoing vertex and scans the vertex's outgoing overflow list, up to many 10 MiB

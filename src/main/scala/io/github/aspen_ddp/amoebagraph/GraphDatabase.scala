@@ -4,12 +4,15 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
+import io.github.aspen_ddp.amoebagraph.impl.tombstones.TombstoneSweep
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.*
 
 /** A graph database, registered by name in Aspen.
   *
@@ -94,6 +97,26 @@ class GraphDatabase(val client: AspenClient,
 
   def foreachEdgeWithLabel(label: String)(fn: Edge => Future[Unit]): Future[Unit] =
     walks.edgesWithLabel(label)(re => fn(re.edge))
+
+  /** Sweeps the vertex and edge indexes once, deleting every tombstone at least `minAge` old, by `now` (millis), that
+    * no removal in progress holds, `batchSize` at a time with `batchPause` between batches. Meant for the command line;
+    * a tombstone a commit or a create races is left to a later sweep. Fails `IllegalArgumentException`, reading
+    * nothing, when `minAge` is below the floor of the default transaction horizon
+    * (`TombstoneCleanupSettings.floor`), when `batchSize` is below 1 or `batchPause` negative
+    */
+  def sweepTombstones(minAge: FiniteDuration = 1.hour,
+                      batchSize: Int = 100,
+                      batchPause: FiniteDuration = 1.second,
+                      now: () => Long = () => System.currentTimeMillis()): Future[SweepReport] =
+    val floor = TombstoneCleanupSettings.floor(TransactionHorizon.Horizon)
+    if minAge < floor then
+      Future.failed(IllegalArgumentException(s"minAge $minAge is below the floor $floor"))
+    else if batchSize < 1 then
+      Future.failed(IllegalArgumentException(s"batchSize $batchSize is below 1"))
+    else if batchPause < Duration.Zero then
+      Future.failed(IllegalArgumentException(s"batchPause $batchPause is negative"))
+    else
+      TombstoneSweep.run(this, minAge, batchSize, batchPause, now)
 
   private def existingVertex(id: GraphId): Future[ReadVertex] =
     reads.vertex(id).flatMap:

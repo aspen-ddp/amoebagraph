@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, IndexWalks, ObjectReads,
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.InvalidObject
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectId, ObjectRevision}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -570,3 +570,20 @@ class OverflowSuite extends GraphTestSuite:
       nodeReads should be <= (labelNodes * listNodes)
       found.map(_.id).distinct shouldBe found.map(_.id)
       found.map(_.id).toSet shouldBe knows
+
+  atest("walkOutgoing re-reading after each of more deleted nodes than MaxRereads goes on while each pass makes progress"):
+    given ExecutionContext = executionContext
+    // Each node but the head is found deleted the first time it is read, after the nodes before it were handed
+    val failed = java.util.concurrent.ConcurrentHashMap.newKeySet[ObjectId]()
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      reads = new ObjectReads(db.client, db.indexes, db.removalRegister, rn =>
+        if rn.pointer.id != list.head._1.id && failed.add(rn.pointer.id) then
+          Future.failed(InvalidObject(rn.pointer, provesDeletion = true))
+        else
+          Future.unit)
+      (copies, _) <- walkH(db, reads)
+    yield
+      list.size - 1 should be >= ObjectReads.MaxRereads
+      copies.map(_.edgeId) shouldBe list.flatMap(_._2.edges).map(_.edgeId)

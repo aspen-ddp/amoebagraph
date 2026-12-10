@@ -228,8 +228,9 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
   /** Runs `fn` on the vertex's outgoing copies, a batch at a time: the embedded copies in one batch, or each overflow
     * node's copies in list order, each node read only after `fn` on the previous batch completes. Stops after a batch
     * once `enough()` holds. A node deleted under the read: the vertex is read again and its list walked from the head,
-    * passing over the copies (by edge id and token) already handed to `fn`, at most `MaxRereads` reads in all
-    * (`fromVertex`). `fn` receives the vertex as last read, and every copy, dangling ones included. A failure of `fn`
+    * passing over the copies (by edge id and token) already handed to `fn`. A pass that hands new copies before its
+    * node is found deleted is progress: only `MaxRereads` passes in a row without progress fail, with
+    * `IllegalStateException`, so a long walk of a list that changes under it goes on while it advances. `fn` receives the vertex as last read, and every copy, dangling ones included. A failure of `fn`
     * ends the walk with that failure as is, never taken for a deleted node. Fails `InvalidObject` if the vertex itself
     * is deleted
     */
@@ -237,9 +238,11 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
                   (fn: (ReadVertex, Vector[EdgeCopy]) => Future[Unit]): Future[Unit] =
     // Read and written by one step at a time, each after the previous one's future completes
     var handed = Set.empty[(GraphId, UUID)]
+    var progressed = false
     def hand(rv: ReadVertex, copies: Vector[EdgeCopy]): Future[Unit] =
       val fresh = copies.filterNot(c => handed((c.edgeId, c.token)))
       handed ++= fresh.map(c => (c.edgeId, c.token))
+      if fresh.nonEmpty then progressed = true
       Future.delegate(fn(rv, fresh)).recoverWith { case e => Future.failed(ObjectReads.HandFailed(e)) }
     def from(rv: ReadVertex, next: Option[DataObjectPointer]): Future[Unit] = next match
       case None => Future.unit
@@ -250,12 +253,23 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
           _ <- hand(rv, rn.node.edges)
           _ <- if enough() then Future.unit else from(rv, rn.node.next)
         yield ()
-    fromVertex(vertex): rv =>
-      rv.record.edges match
-        case EdgeSet.Embedded(out, _) => hand(rv, out)
-        case EdgeSet.Overflow(outHead, _) => from(rv, outHead)
-    .recoverWith:
-      case e: ObjectReads.HandFailed => Future.failed(e.cause)
+    def pass(rv: ReadVertex): Future[Unit] = rv.record.edges match
+      case EdgeSet.Embedded(out, _) => hand(rv, out)
+      case EdgeSet.Overflow(outHead, _) => from(rv, outHead)
+    // `stalled`: the passes in a row, up to this one, found a node deleted without handing a new copy
+    def attempt(rv: ReadVertex, stalled: Int): Future[Unit] =
+      progressed = false
+      Future.delegate(pass(rv)).recoverWith:
+        case e: InvalidObject if e.provesDeletion =>
+          val now = if progressed then 1 else stalled + 1
+          if now < ObjectReads.MaxRereads then
+            readVertex(rv.pointer).flatMap(attempt(_, now))
+          else
+            Future.failed(IllegalStateException(
+              s"the edge lists of a vertex changed under each of ${ObjectReads.MaxRereads} reads", e))
+    attempt(vertex, 0)
+      .recoverWith:
+        case e: ObjectReads.HandFailed => Future.failed(e.cause)
 
   /** Runs `read` on the vertex as read and, when an overflow node it reads was deleted, again on the vertex read
     * afresh, at most `ObjectReads.MaxRereads` times in all. A node is deleted when a removal empties it, its

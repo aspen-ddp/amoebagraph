@@ -76,11 +76,13 @@ class TransactionReads(client: AspenClient, reads: ObjectReads,
             if r.names(ptr) then
               Future.successful(None)
             else
+              // A dangling copy is passed over for another of the same id (the id used again since)
+              def holds(c: EdgeCopy) = c.edgeId == id && !r.dangling(c)
               vertexAt(ptr).flatMap: rv =>
                 val out = rv.record.edges match
                   case EdgeSet.Embedded(out, _) => Future.successful(out)
-                  case EdgeSet.Overflow(outHead, _) => listCopies(outHead, _.exists(_.edgeId == id))
-                out.map(_.find(_.edgeId == id).filterNot(r.dangling).map(ReadEdge(rv, _)))
+                  case EdgeSet.Overflow(outHead, _) => listCopies(outHead, _.exists(holds))
+                out.map(_.find(holds).map(ReadEdge(rv, _)))
 
   /** The vertex's outgoing and incoming edge copies, as `ObjectReads.edgeCopies` reads them, less those whose other
     * end the register names

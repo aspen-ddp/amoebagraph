@@ -50,7 +50,10 @@ private[commit] object Recognition:
       Future.sequence(ids.map(id => reads.indexEntry(kind, id).map(id -> _)))
     for
       ownVertex <- Future.sequence(addedVertices.map(id => reads.vertex(id).map(_.exists(_.record.token == token))))
-      ownEdge <- Future.sequence(addedEdges.map(id => reads.edge(id).map(_.exists(_.copy.token == token))))
+      // Read whether or not an end of it is being removed: that removal may have started after the earlier attempt
+      ownEdge <- Future.sequence(addedEdges.map: id =>
+        ObjectReads.rereadOnRemoval(reads.edgeOutPointer(id).flatMap(_.fold(Future.successful(None)): ptr =>
+          reads.edgeAtUnfiltered(ptr, id))).map(_.exists(_.copy.token == token)))
       vertexEntries <- entries(IndexKind.Vertex, removedVertices)
       edgeEntries <- entries(IndexKind.Edge, removedEdges)
     yield

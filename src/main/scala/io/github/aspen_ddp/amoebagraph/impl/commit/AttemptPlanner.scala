@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.VertexTooLargeToDelete
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
@@ -18,6 +18,11 @@ import scala.util.Try
   * read at two revisions, and a plan made from the older one would be written under the newer one's revision. A list
   * read in part and needed further is read on from where the first read stopped.
   *
+  * An edge with an end whose durable removal runs (the removal register names it) does not exist for the plans: its
+  * copies left in the other end are neither found, removed nor counted, and its index entries are left to the
+  * removal. The register is read once, only when an operation names an edge or removes a vertex, and nothing is
+  * required of it: the transaction's own reads of it are in its read set
+  *
   * @param maxObjectsPerRemoval the most objects the removal of one vertex may touch (`removalSize`)
   * @param afterEdgeReads run once the edges are read, before the vertices; tests use it to commit a racing transaction
   */
@@ -30,19 +35,33 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
   /** An edge an operation names: its index entry as read, and the edge as read, if it exists */
   private final case class NamedEdge(index: Option[ReadIndexEntry], found: Option[ReadEdge])
 
+  /** The removal register as the attempt read it, None when no operation names an edge or removes a vertex */
+  private final case class Removals(register: Option[RemovalRegister]):
+    def names(vertex: DataObjectPointer): Boolean = register.exists(_.names(vertex))
+    def dangling(copy: EdgeCopy): Boolean = register.exists(_.dangling(copy))
+
   /** A vertex an operation removes, read whole: its index entry, the vertex and both lists of copies, every node */
-  private final case class RemovedRead(index: ReadIndexEntry, read: ReadVertex, out: CopiesRead, in: CopiesRead):
+  private final case class RemovedRead(index: ReadIndexEntry, read: ReadVertex, out: CopiesRead, in: CopiesRead,
+                                       removals: Removals):
+    /** Its copies but the dangling ones, out and in: those of its edges */
+    def outCopies: Vector[EdgeCopy] = out.copies.filterNot(removals.dangling)
+    def inCopies: Vector[EdgeCopy] = in.copies.filterNot(removals.dangling)
+
     /** The ends (out, in) of each of its edges */
     def ends: Map[GraphId, (GraphId, GraphId)] =
       val id = read.record.id
-      (out.copies.map(c => c.edgeId -> (id, c.otherId)) ++ in.copies.map(c => c.edgeId -> (c.otherId, id))).toMap
+      (outCopies.map(c => c.edgeId -> (id, c.otherId)) ++ inCopies.map(c => c.edgeId -> (c.otherId, id))).toMap
 
   def plan(): Future[AttemptPlan] =
     val removedIds = ops.collect { case Operation.RemoveVertex(id) => id }.distinct
+    val edgeIds = ops.flatMap(_.edgeId).distinct
     for
-      (named, preloaded) <- readEdges(ops.flatMap(_.edgeId).distinct)
+      removals <- if edgeIds.isEmpty && removedIds.isEmpty then Future.successful(Removals(None))
+                  else reads.removals().map(r => Removals(Some(r)))
+      (named, preloaded) <- readEdges(edgeIds, removals)
       _ <- afterEdgeReads()
-      removed <- Future.sequence(removedIds.map(id => readRemoved(id, preloaded.get(id)).map(_.map(id -> _))))
+      removed <- Future.sequence(removedIds.map(id =>
+        readRemoved(id, preloaded.get(id), removals).map(_.map(id -> _))))
         .map(_.flatten.toMap)
       existingEdges = named.collect { case (id, NamedEdge(_, Some(re))) => id -> (re.edge.outId, re.edge.inId) } ++
         removed.values.flatMap(_.ends)
@@ -59,10 +78,10 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
       vertexIds = (expanded.flatMap(_.vertexIds) ++ rewritten.flatMap(e => Seq(e.outId, e.inId))).distinct
       vertices <- Future.sequence(vertexIds.map: id =>
         planVertex(id, vertexOps.getOrElse(id, Vector()), preloaded.get(id), removed.get(id),
-          rewritten.filter(_.outId == id).map(_.id).toSet, rewritten.filter(_.inId == id).map(_.id).toSet))
+          rewritten.filter(_.outId == id).map(_.id).toSet, rewritten.filter(_.inId == id).map(_.id).toSet, removals))
       byId = vertices.map(v => v.change.id -> v).toMap
       _ <- confirmEndpoints(rewritten, byId)
-      removedCopies = removed.values.flatMap(r => r.out.copies ++ r.in.copies).map(c => c.edgeId -> c).toMap
+      removedCopies = removed.values.flatMap(r => r.outCopies ++ r.inCopies).map(c => c.edgeId -> c).toMap
       edgePlans <- Future.sequence(changes.map(c => planEdge(c, named.get(c.id), removedCopies.get(c.id),
         existingEdges.get(c.id))))
       _ <- confirmRemovedCopies(edgePlans, byId)
@@ -76,24 +95,28 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
 
   /** Each edge's index entry, and the edge as read if it exists. Each outgoing vertex is read once, and every edge out
     * of it is found in that one read, its overflow list read as far as the last of them. That read of each outgoing
-    * vertex and of its outgoing copies is also returned, by vertex id, for the vertex's own plan
+    * vertex and of its outgoing copies is also returned, by vertex id, for the vertex's own plan. An edge whose
+    * outgoing vertex the register names, or whose outgoing copy is dangling, does not exist; a vertex the register
+    * names is not read
     */
-  private def readEdges(ids: Vector[GraphId])
+  private def readEdges(ids: Vector[GraphId], removals: Removals)
       : Future[(Map[GraphId, NamedEdge], Map[GraphId, (ReadVertex, CopiesRead)])] =
     for
       indexed <- Future.sequence(ids.map(id => reads.indexEntry(IndexKind.Edge, id).map(id -> _)))
-      wanted = indexed.flatMap((id, index) => index.flatMap(_.entry.live).map(_ -> id)).groupMap(_._1)(_._2)
+      wanted = indexed.flatMap((id, index) => index.flatMap(_.entry.live).filterNot(removals.names).map(_ -> id))
+        .groupMap(_._1)(_._2)
       outVertices <- Future.sequence(wanted.toVector.map: (ptr, edgeIds) =>
         reads.readVertex(ptr).flatMap: rv =>
-          readCopies(rv.record, Direction.Out, edgeIds.toSet, false).map(ptr -> (rv, _)))
+          readCopies(rv.record, Direction.Out, edgeIds.toSet, false, removals).map(ptr -> (rv, _)))
     yield
       val byPointer = outVertices.toMap
       val named = indexed.map: (id, index) =>
-        val found = index.flatMap(_.entry.live).map: ptr =>
+        val found = index.flatMap(_.entry.live).filterNot(removals.names).flatMap: ptr =>
           val (rv, out) = byPointer(ptr)
-          out.copies.find(_.edgeId == id) match
-            case Some(copy) => ReadEdge(rv, copy)
-            case None => throw Collided("the edge index holds an edge its outgoing vertex does not")
+          out.copies.filter(_.edgeId == id).partition(removals.dangling) match
+            case (_, copy +: _) => Some(ReadEdge(rv, copy))
+            case (_ +: _, _) => None
+            case _ => throw Collided("the edge index holds an edge its outgoing vertex does not")
         id -> NamedEdge(index, found)
       // Plans are made per vertex id: two objects read for one id (one removed, the other created since) would plan
       // from both
@@ -102,11 +125,12 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
         throw Collided("two vertices with one id were read")
       (named.toMap, byId.map((id, read) => id -> read.head))
 
-  /** Reads one direction of a vertex's copies. Of an overflow list, as far as the last copy in `wanted`, and at least
-    * the head when `adding`, going on from `from`, the copies already read of that direction, if any
+  /** Reads one direction of a vertex's copies. Of an overflow list, as far as the last copy in `wanted` (a dangling copy
+    * of a wanted id is not it), and at least the head when `adding`, going on from `from`, the copies already read of
+    * that direction, if any
     */
   private def readCopies(record: VertexRecord, direction: Direction, wanted: Set[GraphId], adding: Boolean,
-                         from: Option[CopiesRead] = None): Future[CopiesRead] =
+                         removals: Removals, from: Option[CopiesRead] = None): Future[CopiesRead] =
     (record.edges, from) match
       case (_, Some(embedded: CopiesRead.Embedded)) => Future.successful(embedded)
       case (EdgeSet.Embedded(out, in), _) =>
@@ -115,7 +139,8 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
         val head = if direction == Direction.Out then outHead else inHead
         val already = from.fold(Vector.empty[ReadNode]) { case CopiesRead.Listed(_, nodes) => nodes; case _ => Vector() }
         def enough(nodes: Vector[ReadNode]) =
-          wanted.subsetOf(nodes.flatMap(_.node.edges.map(_.edgeId)).toSet) && (!adding || nodes.nonEmpty)
+          wanted.subsetOf(nodes.flatMap(_.node.edges.filterNot(removals.dangling).map(_.edgeId)).toSet) &&
+            (!adding || nodes.nonEmpty)
         if enough(already) then
           Future.successful(CopiesRead.Listed(head, already))
         else
@@ -131,11 +156,13 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
     else reads.listNodes(start, more => enough(already ++ more)).map(already ++ _)
 
   /** Reads a vertex an operation removes, whole, unless it does not exist. Stops reading its lists, and fails
-    * `VertexTooLargeToDelete`, as soon as what it read already makes the removal too large (`removalSize`)
+    * `VertexTooLargeToDelete`, as soon as what it read already makes the removal too large (`removalSize`). Its
+    * dangling copies count only through the nodes holding them
     *
     * @param preloaded the vertex and its outgoing copies, when `readEdges` read them
     */
-  private def readRemoved(id: GraphId, preloaded: Option[(ReadVertex, CopiesRead)]): Future[Option[RemovedRead]] =
+  private def readRemoved(id: GraphId, preloaded: Option[(ReadVertex, CopiesRead)],
+                          removals: Removals): Future[Option[RemovedRead]] =
     reads.indexEntry(IndexKind.Vertex, id).flatMap: index =>
       val read = (index.flatMap(_.entry.live), preloaded) match
         case (Some(ptr), Some((rv, _))) if ptr.id == rv.pointer.id => Future.successful(Some(rv))
@@ -148,7 +175,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
           // A lower bound of `removalSize`: a copy stands for its edge's two index entries and the neighbour holding
           // its other copy; a self-loop's two copies for its two index entries
           def bound(nodes: Int, copies: Vector[EdgeCopy]) =
-            nodes + copies.map(c => if c.otherId == id then 1 else 3).sum
+            nodes + copies.filterNot(removals.dangling).map(c => if c.otherId == id then 1 else 3).sum
           def size(copies: CopiesRead) = copies match
             case CopiesRead.Listed(_, nodes) => bound(nodes.size, copies.copies)
             case CopiesRead.Embedded(edges) => bound(0, edges)
@@ -159,7 +186,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
                 val already = from.fold(Vector.empty[ReadNode]) { case CopiesRead.Listed(_, n) => n; case _ => Vector() }
                 readOn(head, already, ns => bound(ns.size, ns.flatMap(_.node.edges)) > budget)
                   .map(CopiesRead.Listed(head, _))
-              case EdgeSet.Embedded(_, _) => readCopies(rv.record, direction, Set(), false, from)
+              case EdgeSet.Embedded(_, _) => readCopies(rv.record, direction, Set(), false, removals, from)
           def tooLarge = Future.failed(VertexTooLargeToDelete(id, maxObjectsPerRemoval))
           for
             out <- whole(Direction.Out, preloaded.map(_._2), maxObjectsPerRemoval - 1)
@@ -167,7 +194,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
             in <- whole(Direction.In, None, maxObjectsPerRemoval - 1 - size(out))
             _ <- if 1 + size(out) + size(in) > maxObjectsPerRemoval then tooLarge else Future.unit
           yield
-            Some(RemovedRead(index.get, rv, out, in))
+            Some(RemovedRead(index.get, rv, out, in, removals))
 
   /** Plans a vertex's change.
     *
@@ -176,8 +203,8 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
     * @param wantedOut the edges out of the vertex whose copies are rewritten; `wantedIn` likewise into it
     */
   private def planVertex(id: GraphId, vertexOps: Vector[Operation], preloaded: Option[(ReadVertex, CopiesRead)],
-                         removed: Option[RemovedRead], wantedOut: Set[GraphId],
-                         wantedIn: Set[GraphId]): Future[VertexPlan] =
+                         removed: Option[RemovedRead], wantedOut: Set[GraphId], wantedIn: Set[GraphId],
+                         removals: Removals): Future[VertexPlan] =
     val none = Future.successful(CopiesRead.Embedded(Vector()))
     // The index entry is needed only to create or remove the vertex. A vertex `readEdges` read is not created (it
     // exists), and not removed unless `removed` read it
@@ -197,8 +224,10 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
       props <- planProperties(existing.map(_.properties), change.properties,
         db.limits.config.vertexEmbeddedPropertiesLimit)
       out <- existing.fold(none): r =>
-        readCopies(r, Direction.Out, wantedOut ++ change.removeOut, change.addOut.nonEmpty, preloaded.map(_._2))
-      in <- existing.fold(none)(r => readCopies(r, Direction.In, wantedIn ++ change.removeIn, change.addIn.nonEmpty))
+        readCopies(r, Direction.Out, wantedOut ++ change.removeOut, change.addOut.nonEmpty, removals,
+          preloaded.map(_._2))
+      in <- existing.fold(none): r =>
+        readCopies(r, Direction.In, wantedIn ++ change.removeIn, change.addIn.nonEmpty, removals)
       removal <- removed.filter(_ => change.removesExisting) match
         case None => Future.successful(None)
         case Some(r) =>
@@ -206,7 +235,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
             def nodes(c: CopiesRead) = c match
               case CopiesRead.Listed(_, ns) => ns
               case CopiesRead.Embedded(_) => Vector()
-            Some(VertexRemoval(r.read, r.index, nodes(r.out) ++ nodes(r.in), r.out.copies, r.in.copies, owned))
+            Some(VertexRemoval(r.read, r.index, nodes(r.out) ++ nodes(r.in), r.outCopies, r.inCopies, owned))
     yield
       VertexPlan(change, read, index, props, out, in, removal)
 

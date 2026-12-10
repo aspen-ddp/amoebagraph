@@ -50,7 +50,8 @@ final case class OwnedObjects(tree: Option[ReadTree], large: Vector[(DataObjectP
   def count: Int = tree.fold(0)(t => 1 + t.nodes.size) + large.size
 
 /** A vertex's removal as planned: the vertex as read, its key's entry in the vertex index, every node of both its
-  * overflow lists, all of its copies and what its properties hold
+  * overflow lists, its copies but the dangling ones (whose other end's durable removal runs; they go with the vertex's
+  * objects, their edges left to that removal) and what its properties hold
   */
 final case class VertexRemoval(read: ReadVertex, index: ReadIndexEntry, nodes: Vector[ReadNode], out: Vector[EdgeCopy],
                                in: Vector[EdgeCopy], props: OwnedObjects):

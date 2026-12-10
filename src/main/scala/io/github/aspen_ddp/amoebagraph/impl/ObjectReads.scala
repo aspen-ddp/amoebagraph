@@ -186,29 +186,31 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
     yield
       (kvos.contents(Indexes.RootKey).revision, leaves)
 
-  /** The edge, found in the outgoing vertex at `outPointer`, as `edgeAt` with the register finds it, the register read
-    * now
+  /** The edge, found in the outgoing vertex at `outPointer`, whether or not an end of it is being removed: what
+    * recognising a transaction's own edge reads. Otherwise as `edgeAt`
     */
-  def edgeAt(outPointer: DataObjectPointer, id: GraphId): Future[Option[ReadEdge]] =
-    removals().flatMap(edgeAt(outPointer, id, _))
+  def edgeAtUnfiltered(outPointer: DataObjectPointer, id: GraphId): Future[Option[ReadEdge]] =
+    findEdge(outPointer, id, _ => false)
 
   /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge, or if `register`
-    * names either end of it: the outgoing vertex, or the copy's other end. An overflow list is read only as far as the
-    * node holding the edge, and again from the vertex when a node of it was deleted (`fromVertex`). Fails
-    * `InvalidObject` if the vertex is deleted
+    * names either end of it: the outgoing vertex, or the copy's other end. A dangling copy is passed over for another
+    * of the same id (the id used again since). An overflow list is read only as far as the node holding the edge, and
+    * again from the vertex when a node of it was deleted (`fromVertex`). Fails `InvalidObject` if the vertex is deleted
     */
   def edgeAt(outPointer: DataObjectPointer, id: GraphId, register: RemovalRegister): Future[Option[ReadEdge]] =
-    def holds(c: EdgeCopy) = c.edgeId == id
-    if register.names(outPointer) then
-      Future.successful(None)
-    else
-      readVertex(outPointer).flatMap: vertex =>
-        fromVertex(vertex): rv =>
-          val out = rv.record.edges match
-            case EdgeSet.Embedded(out, _) => Future.successful(out)
-            case EdgeSet.Overflow(outHead, _) =>
-              listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
-          out.map(_.find(holds).filterNot(register.dangling).map(ReadEdge(rv, _)))
+    if register.names(outPointer) then Future.successful(None)
+    else findEdge(outPointer, id, register.dangling)
+
+  private def findEdge(outPointer: DataObjectPointer, id: GraphId,
+                       dangling: EdgeCopy => Boolean): Future[Option[ReadEdge]] =
+    def holds(c: EdgeCopy) = c.edgeId == id && !dangling(c)
+    readVertex(outPointer).flatMap: vertex =>
+      fromVertex(vertex): rv =>
+        val out = rv.record.edges match
+          case EdgeSet.Embedded(out, _) => Future.successful(out)
+          case EdgeSet.Overflow(outHead, _) =>
+            listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
+        out.map(_.find(holds).map(ReadEdge(rv, _)))
 
   /** Runs `read` on the vertex as read and, when an overflow node it reads was deleted, again on the vertex read
     * afresh, at most `ObjectReads.MaxRereads` times in all. A node is deleted when a removal empties it, its

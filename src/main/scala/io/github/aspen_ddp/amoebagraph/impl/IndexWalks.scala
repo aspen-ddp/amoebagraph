@@ -44,11 +44,14 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
     walkLabel(IndexKind.VertexLabel, label): (_, value) =>
       vertexAt(ObjectReads.labelEntryPointer(value), fn)
 
-  /** Every edge the label's tree holds; none if the label has no tree */
+  /** Every edge the label's tree holds; none if the label has no tree. An entry left by a dangling edge whose id is
+    * used again since finds the new edge, which is passed over unless it has the label
+    */
   def edgesWithLabel(label: String)(fn: ReadEdge => Future[Unit]): Future[Unit] =
     reads.removals().flatMap: register =>
       walkLabel(IndexKind.EdgeLabel, label): (key, value) =>
-        edgeAt(ObjectReads.labelEntryPointer(value), ObjectReads.keyId(key), register, fn)
+        edgeAt(ObjectReads.labelEntryPointer(value), ObjectReads.keyId(key), register,
+          re => if re.copy.label == label then fn(re) else Future.unit)
 
   private def vertexAt(ptr: DataObjectPointer, fn: ReadVertex => Future[Unit]): Future[Unit] =
     unlessRemoved(reads.readVertex(ptr).map(Some(_))).flatMap(_.fold(Future.unit)(fn))

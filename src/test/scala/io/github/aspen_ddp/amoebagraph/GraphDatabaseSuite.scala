@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, InvalidConfig, NoSuchDatabase}
-import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits}
 import io.github.aspen_ddp.aspen.common.objects.Key
 
 import scala.concurrent.{ExecutionContext, Future}
@@ -63,3 +64,40 @@ class GraphDatabaseSuite extends GraphTestSuite:
       found <- Future.sequence(IndexKind.values.toList.map(k => db.indexes.tree(k).flatMap(_.get(Key(Array[Byte](1))))))
     yield
       found should be(List(None, None, None, None))
+
+  /** Adds `n` vertices, one a transaction, each with an id and a label of `size` bytes, then reads each back */
+  private def maxSizeVertices(db: GraphDatabase, n: Int, size: Int)(using ExecutionContext): Future[List[Option[Vertex]]] =
+    def filled(i: Int) = Array.fill[Byte](size)(('a' + i).toByte)
+    val vertices = (0 until n).toList.map(i => Vertex(GraphId(ByteString.copyFrom(filled(i))), String(filled(i), "UTF-8")))
+    for
+      _ <- vertices.foldLeft(Future.unit): (acc, v) =>
+        acc.flatMap: _ =>
+          val tx = db.newTransaction()
+          tx.addVertex(v.id, v.label)
+          tx.commit().flatMap(_ => waitForTransactionsToComplete())
+      found <- Future.sequence(vertices.map(v => db.getVertex(v.id)))
+      labelled <- Future.sequence(vertices.map: v =>
+        var seen = List.empty[Vertex]
+        db.foreachVertexWithLabel(v.label)(w => Future.successful { seen ::= w }).map(_ => seen))
+    yield
+      labelled should be(vertices.map(List(_)))
+      found should be(vertices.map(Some(_)))
+      found
+
+  atest("the default limits take six ids and labels of the largest size in the index and label index"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      found <- maxSizeVertices(db, 6, db.config.propertyKeyLimit)
+    yield
+      db.config.propertyKeyLimit should be(16 * 1024)
+      found.flatten should have size 6
+
+  atest("index nodes at the floor take six ids and labels of the largest size"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = _.copy(propertyKeyLimit = 1024, indexTreeNodeSize = Limits.indexNodeFloor(1024)))
+      found <- maxSizeVertices(db, 6, 1024)
+    yield
+      db.limits.indexNodeSize should be(Limits.indexNodeFloor(1024))
+      found.flatten should have size 6

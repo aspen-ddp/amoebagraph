@@ -13,7 +13,7 @@ import scala.util.chaining.*
   */
 class WalkSuite extends GraphTestSuite:
 
-  private def smallIndexNodes(c: DatabaseConfig): DatabaseConfig = c.copy(indexTreeNodeSize = 1024, propertyKeyLimit = 256)
+  private def smallIndexNodes(c: DatabaseConfig): DatabaseConfig = c.copy(indexTreeNodeSize = 1024, propertyKeyLimit = 128)
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
 

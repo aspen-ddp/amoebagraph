@@ -100,7 +100,7 @@ revisited). Stored as `DatabaseConfig`:
 | Vertex embedded properties limit | 128 KiB |
 | Edge embedded properties limit | 32 KiB |
 | Property TKVL node size | 256 KiB |
-| Index and label TKVL node size | 64 KiB (my call; capped at the index allocator's KeyValue limit) |
+| Index and label TKVL node size | 128 KiB (capped at the index allocator's KeyValue limit; must hold a split of 16 KiB keys, see below) |
 | Property key size limit | 16 KiB |
 | Embedded property value limit | 64 KiB |
 | Absolute property value limit | 10 MiB |
@@ -110,7 +110,11 @@ revisited). Stored as `DatabaseConfig`:
 objects.
 
 Creation validates the settings: the node size limits must fit the node allocator's `maxObjectSize`, the property
-TKVL node size must fit it too, and the absolute value limit is capped at the effective 10 MiB.
+TKVL node size must fit it too, and the absolute value limit is capped at the effective 10 MiB. Tree nodes must be
+able to split with keys at the key size limit (`Limits.indexNodeFloor`, `Limits.propertyNodeFloor`): an index or label
+node keeps at least one entry beside its minimum, its maximum and its right link, four keys in all, so 16 KiB keys need
+just over 64 KiB; a property TKVL node takes an entry beside its minimum and a link, three keys and an embedded value.
+The index node size was raised from 64 KiB to 128 KiB for this.
 
 ## Ids
 

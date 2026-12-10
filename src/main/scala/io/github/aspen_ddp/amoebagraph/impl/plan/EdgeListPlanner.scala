@@ -79,16 +79,17 @@ object EdgeListPlanner:
     * copies and precedes an unlinked node is one rewrite. A node holding a rewritten copy is rewritten even when the
     * copy's new state is the one it had, as a vertex holding one is: the write is what pins the transaction.
     *
-    * A node other than the head that the removals empty is unlinked: its predecessor (the nearest node before it that
+    * A node other than the head that is empty after the change, even one read empty, is unlinked: its predecessor (the nearest node before it that
     * stays) links past it. An emptied head stays, so that a vertex whose list holds edges always has its head, which
-    * an add may write alone. Only when the list is read to its end and is left without an edge is it `emptied`.
+    * an add may write alone. With `unlink` false none is unlinked: a node the removals empty is rewritten
+    * empty and stays, for a later change to unlink, which keeps this one small. Only when the list is read to its end and is left without an edge is it `emptied`.
     *
     * @param nodes the nodes read, head first: a prefix of the list holding every copy `rewrite` gives a new state and
     *              every copy in `remove`, and the head when there are adds
     * @param rewrite the new state of each copy rewritten, None for one left as it is
     */
   def planListChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId],
-                     adds: Vector[EdgeCopy], objectLimit: Int): ListChange =
+                     adds: Vector[EdgeCopy], objectLimit: Int, unlink: Boolean = true): ListChange =
     val changed = nodes.zipWithIndex.flatMap: (node, index) =>
       val kept = node.edges.filterNot(e => remove.contains(e.edgeId))
       val rewritten = kept.map(rewrite)
@@ -106,7 +107,11 @@ object EdgeListPlanner:
     if adds.isEmpty && readToEnd && nodes.indices.forall(emptyAfter) then
       ListChange(Map(), Vector(), nodes.indices.drop(1).toSet, emptied = true)
     else
-      val unlinked = changed.keySet.filter(i => i > 0 && changed(i).edges.isEmpty)
+      val unlinked =
+        if unlink then
+          nodes.indices.filter(i => i > 0 && emptyAfter(i)).toSet
+        else
+          Set[Int]()
       // The predecessor of each unlinked node links past it, so it is rewritten even when its contents stay
       val relinked = unlinked.map(i => (i - 1 to 0 by -1).find(j => !unlinked.contains(j)).get)
       val rewrites = (changed -- unlinked) ++

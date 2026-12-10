@@ -117,6 +117,24 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
     EdgeListPlanner.planListChange(nodes, _ => None, Set(gid("h1"), gid("m1"), gid("m2"), gid("t1"), gid("t2")),
       Vector(add), 100000) shouldBe ListChange(Map(0 -> NodeRewrite(Vector(add), Vector())), Vector(), Set(1, 2, 3))
 
+  test("without unlinking, an emptied non-head node is rewritten empty"):
+    val nodes = Vector(
+      OverflowNode(Vector(edge("a")), Some(ptr())),
+      OverflowNode(Vector(edge("b")), Some(ptr())),
+      OverflowNode(Vector(edge("c")), None))
+    val change = EdgeListPlanner.planListChange(nodes, _ => None, Set(gid("b")), Vector(), 100000, unlink = false)
+    change.unlinked shouldBe empty
+    change.rewrites shouldBe Map(1 -> NodeRewrite(Vector(), Vector()))
+
+  test("an already empty non-head node is unlinked by a later change"):
+    val nodes = Vector(
+      OverflowNode(Vector(edge("a")), Some(ptr())),
+      OverflowNode(Vector(), Some(ptr())),
+      OverflowNode(Vector(edge("c")), None))
+    val change = EdgeListPlanner.planListChange(nodes, _ => None, Set(), Vector(edge("d")), 100000)
+    change.unlinked shouldBe Set(1)
+    change.rewrites.keySet should contain(0)
+
   test("randomized adds and removes keep the list equal to the model with every node within the limit"):
     val rnd = Random(42)
     val limit = 6 * oneEdgeSize

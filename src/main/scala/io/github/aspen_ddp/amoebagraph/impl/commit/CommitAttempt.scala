@@ -108,15 +108,15 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           Future.failed(if changed then ReadConflict() else e)
 
   private def commit(plan: AttemptPlan, validation: ReadValidation): Future[Unit] =
-    val tx = client.newTransaction()
-    val staged = Future.delegate(stageWithinBudget(plan, validation)(using tx)).flatMap: _ =>
+    val staged = stageWithinBudget(plan, validation).flatMap: tx =>
       val writtenTrees = plan.treeWrites.flatMap(_.existing).collect { case PropertySet.Tree(h) => h.id }.toSet
       // Operations that change nothing (removing an absent key), or none at all, still check what was read: the
       // transaction then holds the checks alone. With nothing read either, there is nothing to commit
-      validation.validateObjects(writtenTrees)(using tx).map(_ => !tx.isEmpty)
-    // As AspenClient.transact: only a failure while staging aborts
-    staged.failed.foreach(err => tx.abort(err))
-    staged.flatMap: nonEmpty =>
+      validation.validateObjects(writtenTrees)(using tx).map(_ => (tx, !tx.isEmpty)).recoverWith: err =>
+        // As AspenClient.transact: only a failure while staging aborts
+        tx.abort(err)
+        Future.failed(err)
+    staged.flatMap: (tx, nonEmpty) =>
       if !nonEmpty then
         Future.unit
       else
@@ -142,20 +142,46 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
 
-  /** Stages the plan, and fails `TransactionTooLarge` if it staged more than the byte budget. This is the one place
-    * the budget is enforced
+  /** Stages the plan in a new Aspen transaction and returns it, or fails `TransactionTooLarge` if it staged more than
+    * the byte budget. This is the one place the budget is enforced. Over budget, each fallback restages the plan in a
+    * new transaction, the one before aborted: first without unlinking the nodes the removals empty, when staging
+    * unlinked any
     */
-  private def stageWithinBudget(plan: AttemptPlan, validation: ReadValidation)(using Transaction): Future[Unit] =
+  private def stageWithinBudget(plan: AttemptPlan, validation: ReadValidation): Future[Transaction] =
+    stagePass(plan, validation, unlink = true).flatMap: first =>
+      if first.bytes.total <= budget then
+        Future.successful(first.tx)
+      else if first.bytes.unlinkedAny then
+        first.tx.abort(TransactionTooLarge(first.bytes.total, budget))
+        stagePass(plan, validation, unlink = false).flatMap(withinBudget)
+      else
+        withinBudget(first)
+
+  /** The transaction of a staging pass and what it counted */
+  private case class Staged(tx: Transaction, bytes: StagedBytes)
+
+  /** The pass's transaction when it is within budget; otherwise it is aborted and the staging fails */
+  private def withinBudget(pass: Staged): Future[Transaction] =
+    if pass.bytes.total <= budget then
+      Future.successful(pass.tx)
+    else
+      val err = TransactionTooLarge(pass.bytes.total, budget)
+      pass.tx.abort(err)
+      Future.failed(err)
+
+  /** Stages the plan in a new transaction, which is aborted if staging fails */
+  private def stagePass(plan: AttemptPlan, validation: ReadValidation, unlink: Boolean): Future[Staged] =
+    val tx = client.newTransaction()
     val bytes = StagedBytes()
-    stage(plan, IndexStaging(db, validation, bytes))(using summon[Transaction], bytes).map: _ =>
-      if bytes.total > budget then
-        throw TransactionTooLarge(bytes.total, budget)
+    val staged = Future.delegate(stage(plan, IndexStaging(db, validation, bytes), unlink)(using tx, bytes))
+    staged.failed.foreach(err => tx.abort(err))
+    staged.map(_ => Staged(tx, bytes))
 
   /** Counts the deletion of one object, or a change of its refcount */
   private def deleted(n: Int = 1)(using bytes: StagedBytes): Unit =
     bytes.add(n.toLong * StagedBytes.DeletionAllowance)
 
-  private def stage(plan: AttemptPlan, indexes: IndexStaging)(using Transaction, StagedBytes): Future[Unit] =
+  private def stage(plan: AttemptPlan, indexes: IndexStaging, unlink: Boolean)(using Transaction, StagedBytes): Future[Unit] =
     val created = plan.vertices.filter(_.change.created.isDefined).map(_.change.id)
     val newEdges = plan.edges.flatMap(_.change.created)
     val removedVertices = plan.vertices.flatMap(_.removal)
@@ -172,7 +198,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       // What removed vertices and edges own goes with them; an edge's, shared by its copies, once
       _ = removedVertices.foreach(deleteVertex)
       _ = removedEdges.foreach(r => deleteOwned(r.props))
-      _ <- sequentially(plan.vertices)(v => stageVertex(v, pointers, copyProps))
+      _ <- sequentially(plan.vertices)(v => stageVertex(v, pointers, copyProps, unlink))
       // A created id's entry holds its pointer; a removed id's that is not created again, a tombstone
       _ <- indexes.stageIdIndex(IndexKind.Vertex, plan.vertices.filter(_.writesIndex).map: v =>
         indexWrite(v.change.id, v.index,
@@ -217,7 +243,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     * @param copyProps the property set of each edge whose copies are written
     */
   private def stageVertex(v: VertexPlan, pointers: Map[GraphId, DataObjectPointer],
-                          copyProps: Map[GraphId, PropertySet])
+                          copyProps: Map[GraphId, PropertySet], unlink: Boolean)
                          (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
     def newCopy(e: EdgeEnd) = EdgeCopy(e.edgeId, e.label, pointers(e.otherId), e.otherId, copyProps(e.edgeId), token)
     def rewritten(c: EdgeCopy) = copyProps.get(c.edgeId).map(p => c.copy(properties = p))
@@ -242,8 +268,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           case (CopiesRead.Listed(outHead, outNodes), CopiesRead.Listed(inHead, inNodes)) =>
             val rv = v.existing.get
             for
-              newOut <- stageList(outHead, outNodes, addOut, rewritten, v.change.removeOut)
-              newIn <- stageList(inHead, inNodes, addIn, rewritten, v.change.removeIn)
+              newOut <- stageList(outHead, outNodes, addOut, rewritten, v.change.removeOut, unlink)
+              newIn <- stageList(inHead, inNodes, addIn, rewritten, v.change.removeIn, unlink)
             yield
               if propsInVertex || newOut.isDefined || newIn.isDefined then
                 val (out, in) = (newOut.getOrElse(outHead), newIn.getOrElse(inHead))
@@ -278,19 +304,19 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   /** Stages one overflow list's change: the copies in `remove` removed, others rewritten, and `adds` inserted at the
     * head (`EdgeListPlanner.planListChange`). Each node read is written or deleted at most once, at the revision read,
-    * and new nodes are linked in the same transaction. A node emptied by the removals is deleted and its predecessor
-    * links past it. Returns the head the vertex must now hold, when it changes: the first of the new heads pushed in
+    * and new nodes are linked in the same transaction. A node left empty is deleted and its predecessor links past
+    * it, unless `unlink` is false: it is then rewritten empty and stays. Returns the head the vertex must now hold, when it changes: the first of the new heads pushed in
     * front of `head`, or None when the list is left with no edge and every node of it is deleted
     *
     * @param nodes the list's nodes as read, head first
     */
   private def stageList(head: Option[DataObjectPointer], nodes: Vector[ReadNode], adds: Vector[EdgeCopy],
-                        rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId])
+                        rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId], unlink: Boolean)
                        (using tx: Transaction, bytes: StagedBytes): Future[Option[Option[DataObjectPointer]]] =
     def delete(rn: ReadNode) =
       deleted()
       Allocation.deleteAt(rn.pointer, rn.state.revision, rn.state.refcount)
-    val change = EdgeListPlanner.planListChange(nodes.map(_.node), rewrite, remove, adds, db.limits.objectLimit)
+    val change = EdgeListPlanner.planListChange(nodes.map(_.node), rewrite, remove, adds, db.limits.objectLimit, unlink)
     if change.emptied then
       nodes.foreach(delete)
       Future.successful(Some(None))
@@ -308,6 +334,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
             bytes.add(content.length)
             tx.overwrite(rn.pointer, rn.state.revision, DataBuffer(content))
         _ = change.unlinked.foreach(i => delete(nodes(i)))
+        _ = if change.unlinked.nonEmpty then bytes.noteUnlinked()
         newHead <- newNodes(change.newHeads, head)
       yield
         if change.newHeads.isEmpty then None else Some(newHead)

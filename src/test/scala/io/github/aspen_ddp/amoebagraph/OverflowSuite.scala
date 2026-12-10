@@ -344,6 +344,66 @@ class OverflowSuite extends GraphTestSuite:
       all <- round(0)
     yield all
 
+  /** h with edges h→o, ten a transaction, until its outgoing list has three nodes and its head holds over 5000 bytes.
+    * Returns the edges added
+    */
+  private def threeNodeList(db: GraphDatabase)(using ExecutionContext): Future[Vector[GraphId]] =
+    def round(n: Int, added: Vector[GraphId]): Future[Vector[GraphId]] =
+      val batch = (0 until 10).map(i => id(f"g${n * 10 + i}%04d")).toVector
+      for
+        _ <- commit(db)(tx => batch.foreach(e => tx.addEdge(e, "knows", id("h"), id("o"))))
+        isOverflowed <- overflowed(db, id("h"))
+        list <- if isOverflowed then heads(db, id("h")).flatMap((out, _) => nodes(out)) else Future.successful(Vector())
+        all <-
+          if list.size >= 3 && list.head._2 > 5000 then Future.successful(added ++ batch)
+          else round(n + 1, added ++ batch)
+      yield all
+    for
+      _ <- commit(db): tx =>
+        tx.addVertex(id("h"), "hub")
+        tx.addVertex(id("o"), "other")
+      all <- round(0, Vector())
+    yield all
+
+  atest("a removal over the budget with unlinking leaves the emptied node, and a later change unlinks it"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- threeNodeList(db)
+      (out, _) <- heads(db, id("h"))
+      list <- nodes(out)
+      // The second node is left holding the one edge, e
+      e = list(1)._1.edges.head.edgeId
+      _ <- commit(db)(tx => list(1)._1.edges.tail.foreach(c => tx.removeEdge(c.edgeId)))
+      (_, oIn) <- heads(db, id("o"))
+      oInNodes <- nodes(oIn)
+      // Rewriting the node of o's list holding e, and the small emptied node, fits the budget with room for the rest of
+      // the removal. Rewriting the head too, to link it past the emptied node, does not
+      farEnd = oInNodes.find(_._1.edges.exists(_.edgeId == e)).get._2
+      budget = list(1)._2 + farEnd + 2 * 1024
+      _ = list.head._2 should be > 2 * 1024
+      outcome <- new CommitAttempt(db, Vector(Operation.RemoveEdge(e)), UUID.randomUUID(), false,
+        maxTransactionBytes = budget).run()
+      _ <- waitForTransactionsToComplete()
+      (out2, _) <- heads(db, id("h"))
+      after <- nodes(out2)
+      hOut <- edges(db, id("h"), Direction.Out)
+      expected = list.flatMap(_._1.edges).map(_.edgeId).toSet -- list(1)._1.edges.map(_.edgeId)
+      // A removal within the default budget unlinks the emptied node
+      other = list(2)._1.edges.head.edgeId
+      _ <- commit(db)(_.removeEdge(other))
+      (out3, _) <- heads(db, id("h"))
+      cleaned <- nodes(out3)
+      hOut2 <- edges(db, id("h"), Direction.Out)
+    yield
+      outcome shouldBe AttemptOutcome.Committed
+      after.size shouldBe 3
+      after(1)._1.edges shouldBe empty
+      edgeIds(hOut) shouldBe expected
+      cleaned.size shouldBe 2
+      all(cleaned.map(_._1.edges.nonEmpty)) shouldBe true
+      edgeIds(hOut2) shouldBe (edgeIds(hOut) - other)
+
   /** Reads that, once, when they have read the list's head, commit the removal of every edge of its second node: an
     * unrelated removal that empties that node and unlinks it while the read is between the two
     */

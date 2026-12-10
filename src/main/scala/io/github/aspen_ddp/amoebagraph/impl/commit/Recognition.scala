@@ -53,7 +53,7 @@ private[commit] object Recognition:
       // Read whether or not an end of it is being removed: that removal may have started after the earlier attempt
       ownEdge <- Future.sequence(addedEdges.map: id =>
         ObjectReads.rereadOnRemoval(reads.edgeOutPointer(id).flatMap(_.fold(Future.successful(None)): ptr =>
-          reads.edgeAtUnfiltered(ptr, id))).map(_.exists(_.copy.token == token)))
+          reads.edgeAtUnfiltered(ptr, id, token))).map(_.isDefined))
       vertexEntries <- entries(IndexKind.Vertex, removedVertices)
       edgeEntries <- entries(IndexKind.Edge, removedEdges)
     yield

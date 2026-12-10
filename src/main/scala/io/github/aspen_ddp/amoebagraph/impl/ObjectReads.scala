@@ -8,6 +8,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectNodeEncoding, DataObject
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision, Value}
 
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
 /** A vertex as read: its pointer, its object's state and its decoded record */
@@ -186,11 +187,12 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
     yield
       (kvos.contents(Indexes.RootKey).revision, leaves)
 
-  /** The edge, found in the outgoing vertex at `outPointer`, whether or not an end of it is being removed: what
-    * recognising a transaction's own edge reads. Otherwise as `edgeAt`
+  /** The edge's copy holding `token`, found in the outgoing vertex at `outPointer`, unfiltered: whether or not an end
+    * of it is being removed, and passing over another copy of the id (a dangling edge's, whose id the token's
+    * transaction used again). What recognising a transaction's own edge reads. Otherwise as `edgeAt`
     */
-  def edgeAtUnfiltered(outPointer: DataObjectPointer, id: GraphId): Future[Option[ReadEdge]] =
-    findEdge(outPointer, id, _ => false)
+  def edgeAtUnfiltered(outPointer: DataObjectPointer, id: GraphId, token: UUID): Future[Option[ReadEdge]] =
+    findEdge(outPointer, id, _.token != token)
 
   /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge, or if `register`
     * names either end of it: the outgoing vertex, or the copy's other end. A dangling copy is passed over for another
@@ -201,9 +203,10 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
     if register.names(outPointer) then Future.successful(None)
     else findEdge(outPointer, id, register.dangling)
 
+  /** The first copy of the id in the outgoing vertex but those `passOver` holds for */
   private def findEdge(outPointer: DataObjectPointer, id: GraphId,
-                       dangling: EdgeCopy => Boolean): Future[Option[ReadEdge]] =
-    def holds(c: EdgeCopy) = c.edgeId == id && !dangling(c)
+                       passOver: EdgeCopy => Boolean): Future[Option[ReadEdge]] =
+    def holds(c: EdgeCopy) = c.edgeId == id && !passOver(c)
     readVertex(outPointer).flatMap: vertex =>
       fromVertex(vertex): rv =>
         val out = rv.record.edges match

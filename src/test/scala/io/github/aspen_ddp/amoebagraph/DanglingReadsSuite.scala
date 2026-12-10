@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, ReadConflict}
-import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 
 import java.util.UUID
@@ -159,11 +159,15 @@ class DanglingReadsSuite extends GraphTestSuite:
       _ <- commit(db)(_.removeVertex(id("a")))
       a <- db.getVertex(id("a"))
       e1 <- db.reads.indexEntry(IndexKind.Edge, id("e1"))
+      knowsHost <- db.reads.labelHost(IndexKind.EdgeLabel, "knows")
+      knowsTree <- db.indexes.labelTree(knowsHost.get)
+      e1Label <- knowsTree.get(ObjectReads.idKey(id("e1")))
       control <- db.reads.indexEntry(IndexKind.Edge, id("e3"))
       bIn <- edges(db, id("b"), Direction.In)
     yield
       a shouldBe None
       e1.flatMap(_.entry.live) shouldBe defined
+      e1Label shouldBe defined
       // The control edge is removed with a, as any edge of a removed vertex
       control.map(_.entry.live) shouldBe Some(None)
       bIn shouldBe empty
@@ -184,3 +188,22 @@ class DanglingReadsSuite extends GraphTestSuite:
       first shouldBe AttemptOutcome.Committed
       again shouldBe AttemptOutcome.Committed
       aOut shouldBe Vector(e3)
+
+  atest("a retry recognises its own edge that used a dangling edge's id again"):
+    given ExecutionContext = executionContext
+    val token = UUID.randomUUID()
+    val e1 = Edge(id("e1"), "likes", id("a"), id("b"))
+    val ops = Vector(Operation.AddEdge(id("e1"), "likes", id("a"), id("b"), Map()))
+    for
+      db <- graph()
+      _ <- beginRemoval(db, id("v"))
+      first <- new CommitAttempt(db, ops, token, false).run()
+      _ <- waitForTransactionsToComplete()
+      again <- new CommitAttempt(db, ops, token, true).run()
+      _ <- waitForTransactionsToComplete()
+      aOut <- edges(db, id("a"), Direction.Out)
+    yield
+      first shouldBe AttemptOutcome.Committed
+      again shouldBe AttemptOutcome.Committed
+      aOut.toSet shouldBe Set(e1, e3)
+      aOut.size shouldBe 2

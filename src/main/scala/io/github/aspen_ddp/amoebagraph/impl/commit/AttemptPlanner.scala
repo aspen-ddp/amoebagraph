@@ -80,11 +80,11 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
         planVertex(id, vertexOps.getOrElse(id, Vector()), preloaded.get(id), removed.get(id),
           rewritten.filter(_.outId == id).map(_.id).toSet, rewritten.filter(_.inId == id).map(_.id).toSet, removals))
       byId = vertices.map(v => v.change.id -> v).toMap
-      _ <- confirmEndpoints(rewritten, byId)
+      _ <- confirmEndpoints(rewritten, byId, removals)
       removedCopies = removed.values.flatMap(r => r.outCopies ++ r.inCopies).map(c => c.edgeId -> c).toMap
       edgePlans <- Future.sequence(changes.map(c => planEdge(c, named.get(c.id), removedCopies.get(c.id),
         existingEdges.get(c.id))))
-      _ <- confirmRemovedCopies(edgePlans, byId)
+      _ <- confirmRemovedCopies(edgePlans, byId, removals)
       _ = checkRemovalSizes(vertices, edgePlans)
       vertexHosts <- labelHosts(IndexKind.VertexLabel,
         vertices.flatMap(v => v.change.created.toVector ++ v.removal.map(_.read.record.label)))
@@ -295,21 +295,25 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
   /** Both endpoints of each edge whose copies are rewritten were read and hold their copy. Otherwise the edge was
     * changed under the read (only a removal can do that): a collision
     */
-  private def confirmEndpoints(edges: Vector[Edge], vertices: Map[GraphId, VertexPlan]): Future[Unit] =
+  private def confirmEndpoints(edges: Vector[Edge], vertices: Map[GraphId, VertexPlan],
+                               removals: Removals): Future[Unit] =
     val missing = edges.find: e =>
       val in = vertices(e.inId)
-      vertices(e.outId).existing.isEmpty || in.existing.isEmpty || !in.in.copies.exists(_.edgeId == e.id)
+      vertices(e.outId).existing.isEmpty || in.existing.isEmpty ||
+        !in.in.copies.exists(c => c.edgeId == e.id && !removals.dangling(c))
     missing.fold(Future.unit)(_ => Future.failed(Collided("an endpoint of an edge was not found, or lacks its copy")))
 
   /** Both endpoints of each removed edge were read, and hold their copy: as a vertex removed with it, or as one
     * losing the copy. Otherwise the edge was changed under the read: a collision
     */
-  private def confirmRemovedCopies(edges: Vector[EdgePlan], vertices: Map[GraphId, VertexPlan]): Future[Unit] =
+  private def confirmRemovedCopies(edges: Vector[EdgePlan], vertices: Map[GraphId, VertexPlan],
+                                   removals: Removals): Future[Unit] =
     def holds(vertex: GraphId, edge: GraphId, out: Boolean) =
       vertices.get(vertex).exists: v =>
         v.removal match
           case Some(r) => (if out then r.out else r.in).exists(_.edgeId == edge)
-          case None => v.existing.isDefined && (if out then v.out else v.in).copies.exists(_.edgeId == edge)
+          case None => v.existing.isDefined &&
+            (if out then v.out else v.in).copies.exists(c => c.edgeId == edge && !removals.dangling(c))
     val missing = edges.flatMap(_.removal).find(r => !holds(r.edge.outId, r.edge.id, true) ||
       !holds(r.edge.inId, r.edge.id, false))
     missing.fold(Future.unit)(_ => Future.failed(Collided("an endpoint of a removed edge lacks its copy")))

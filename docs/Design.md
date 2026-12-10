@@ -117,10 +117,10 @@ the progress. An entry is removed only while it holds the creating token of the 
 new edge meanwhile keeps that edge's entries. A neighbour is read only as far as the node holding its copy, and a
 neighbour itself being removed durably is not read at all: its own task deletes its copy. The last batch deletes the
 vertex's objects and its register entry. Every batch writes the vertex, and each neighbour object it changes, at their
-revisions as read, so two runners cannot double-apply. What it only reads of a neighbour is not locked, so edge changes
-elsewhere in a busy neighbour do not abort it. A batch that races halves its budget, down to one edge, and grows back
-after a success. Failures are retried forever:
-races logged at debug, anything else at warn (rate-limited).
+revisions as read, so two runners cannot double-apply. What it only reads of a neighbour is not locked, so changes to a
+busy neighbour abort it only when they touch an object it writes: the node holding the copy, or a node it unlinks and
+that node's predecessor. A batch that races halves its budget, down to one edge, and grows back after a success.
+Failures are retried forever: races logged at debug, anything else at warn (rate-limited).
 
 ### Deleting tombstones
 

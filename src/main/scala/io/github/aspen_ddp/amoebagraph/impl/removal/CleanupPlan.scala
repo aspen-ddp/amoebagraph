@@ -91,7 +91,8 @@ private[removal] object CleanupPlan:
       * size when it is written: it holds embedded copies and loses one, or a list is emptied, which happens when it
       * was read to its end and every node read is left without a copy (`EdgeListPlanner.planListRemoval`). Each node
       * of an emptied list is deleted. Otherwise, of each list read, a node losing a copy counts its size, and,
-      * unlinking, a node other than the head that is left empty is deleted and its predecessor rewritten
+      * unlinking, a node other than the head that is left empty is deleted and its predecessor rewritten, its `next`
+      * then another pointer (`Limits.PointerAllowance` for one that encodes longer)
       */
     def neighbourBytes(n: NeighbourRead, removes: Map[Direction, Set[GraphId]], vertex: DataObjectPointer): Bytes =
       n match
@@ -119,7 +120,7 @@ private[removal] object CleanupPlan:
                 val rewritten = if touched then size else 0L
                 val unlinked =
                   if i > 0 && ids.nonEmpty && edges.forall(removed(ids)) then
-                    StagedBytes.DeletionAllowance + ns(i - 1).state.data.size.toLong
+                    StagedBytes.DeletionAllowance + ns(i - 1).state.data.size.toLong + Limits.PointerAllowance
                   else 0L
                 sum + Bytes(rewritten + unlinked, rewritten)
 

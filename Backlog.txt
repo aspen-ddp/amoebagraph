@@ -8,7 +8,8 @@ Cleanup batches on a busy neighbour node
   The durable removal's cleanup (impl/removal/CleanupBatch: stageNeighbour, stageList), the task's loop
   (VertexCleanupTask.nextBudget)
   A batch writes, at its revision as read, the neighbour's node holding its copy of the edge (often a hub's head
-  node). Any concurrent change to that node, an edge added to a hub included, aborts the batch. The task halves its
+  node), and the predecessor of a node it unlinks. Any concurrent change to those, an edge added to a hub included,
+  aborts the batch. The task halves its
   budget after each raced step, down to a batch of one edge, but a node changed faster than a single-edge batch
   commits keeps V's cleanup, and V's register entry, from finishing: a liveness risk, not a safety one (reads hide the
   dangling edges). What the batch only reads of a neighbour is not locked.

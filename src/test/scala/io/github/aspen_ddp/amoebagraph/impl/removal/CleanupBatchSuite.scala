@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph.impl.removal
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{DatabaseConfig, Direction, GraphDatabase, GraphId, GraphTestSuite, GraphTransaction, RemovalTestSupport}
-import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{Collided, StagedBytes}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeSet, IndexEntry, OverflowNode, RecordCodec}
 import io.github.aspen_ddp.aspen.client.TransactionAborted
@@ -70,6 +70,18 @@ class CleanupBatchSuite extends GraphTestSuite:
       nodes.head.edges.map(_.edgeId) should not contain id("e")
       db
 
+  private def outList(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[Vector[OverflowNode]] =
+    pointer(db, v).flatMap(db.reads.readVertex).flatMap: rv =>
+      rv.record.edges match
+        case EdgeSet.Overflow(out, _) => listNodes(out)
+        case EdgeSet.Embedded(_, _) => Future.successful(Vector())
+
+  /** Edges `from` -> `to`, twenty a transaction, until `from`'s out list has at least two nodes */
+  private def outRounds(db: GraphDatabase, from: String, to: String, n: Int)(using ExecutionContext): Future[Unit] =
+    commit(db)(tx => (0 until 20).foreach(i => tx.addEdge(id(s"$from-$n-$i"), "knows", id(from), id(to))))
+      .flatMap(_ => outList(db, id(from)))
+      .flatMap(nodes => if nodes.size >= 2 then Future.unit else outRounds(db, from, to, n + 1))
+
   /** A batch of v's cleanup, with the database's full budget */
   private def batch(db: GraphDatabase, v: DataObjectPointer, token: UUID)
                    (using ExecutionContext): Future[CleanupBatch] =
@@ -121,6 +133,39 @@ class CleanupBatchSuite extends GraphTestSuite:
       after.flatMap(_.edges).map(_.edgeId) should not contain id("e")
       register.entries shouldBe empty
 
+  atest("a batch that unlinks the emptied node holding its copies aborts when that node's predecessor changes"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db)(tx => Seq("v", "h", "o").foreach(x => tx.addVertex(id(x), "person")))
+      // Edges v -> h until v's out list has two nodes: h's in list, built by the same adds, has the same nodes
+      _ <- outRounds(db, "v", "h", 0)
+      vNodes <- outList(db, id("v"))
+      // Then o -> h, all in one transaction too large for h's head: new heads are pushed in front of it
+      _ <- commit(db)(tx => (0 until 60).foreach(i => tx.addEdge(id(s"p-$i"), "knows", id("o"), id("h"))))
+      before <- inList(db, id("h"))
+      vHead = vNodes.head.edges.map(_.edgeId)
+      at = before.indexWhere(_.edges.map(_.edgeId) == vHead)
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      b <- batch(db, v, token)
+      p <- b.prepare()
+      f = before(at - 1).edges.head.edgeId
+      _ <- commit(db)(_.setEdgeProperty(f, "k", ByteString.copyFromUtf8("x")))
+      failure <- recoverToExceptionIf[Throwable](b.commit(p))
+      _ <- waitForTransactionsToComplete()
+      _ <- cleanUp(db, v, token)
+      after <- inList(db, id("h"))
+      register <- db.reads.removals()
+    yield
+      // The batch takes v's whole out head, empties h's node holding the same copies, and unlinks it
+      at should be > 0
+      p.unlink shouldBe true
+      p.plan.works.map(_.copy.edgeId) shouldBe vHead
+      failure should (be(a[TransactionAborted]) or be(a[Collided]))
+      after.flatMap(_.edges).map(_.edgeId).toSet shouldBe (0 until 60).map(i => id(s"p-$i")).toSet
+      register.entries shouldBe empty
+
   atest("a neighbour's estimate counts what the batch writes, nothing for what it only reads"):
     given ExecutionContext = executionContext
     import CleanupPlan.{Bytes, NeighbourRead, Plan}
@@ -138,6 +183,26 @@ class CleanupBatchSuite extends GraphTestSuite:
       Plan.neighbourBytes(read, Map(), vp) shouldBe Bytes.zero
       // h keeps edges, so only the node holding the copy is written
       Plan.neighbourBytes(read, Map(Direction.In -> Set(id("e"))), vp).keeping shouldBe nodes.last.state.data.size
+
+  atest("a neighbour's estimate, unlinking a node it empties, counts its deletion and its predecessor's rewrite"):
+    given ExecutionContext = executionContext
+    import CleanupPlan.{Bytes, NeighbourRead, Plan}
+    for
+      db <- hub()
+      op <- pointer(db, id("o"))
+      rh <- pointer(db, id("h")).flatMap(db.reads.readVertex)
+      head = rh.record.edges match
+        case EdgeSet.Overflow(_, in) => in
+        case EdgeSet.Embedded(_, _) => fail("h's edges did not overflow")
+      nodes <- db.reads.listNodes(head)
+    yield
+      // A node other than the head holding only o's copies, removed as if o were the vertex cleaned up
+      val i = nodes.indices.find(j => j > 0 && nodes(j).node.edges.forall(_.other.id == op.id)).get
+      val ids = nodes(i).node.edges.map(_.edgeId).toSet
+      val read = NeighbourRead.Read(rh, Map(Direction.In -> nodes))
+      val size = nodes(i).state.data.size.toLong
+      val relink = StagedBytes.DeletionAllowance + nodes(i - 1).state.data.size.toLong + Limits.PointerAllowance
+      Plan.neighbourBytes(read, Map(Direction.In -> ids), op) shouldBe Bytes(size + relink, size)
 
   atest("a neighbour's estimate, for a list the batch empties, counts the vertex and a deletion for each node"):
     given ExecutionContext = executionContext

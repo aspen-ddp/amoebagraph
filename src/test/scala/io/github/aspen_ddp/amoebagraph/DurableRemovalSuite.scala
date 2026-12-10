@@ -2,9 +2,9 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.TooManyRemovalsInProgress
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, ObjectReads, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, IndexEntry}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry}
 import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.common.metadata.HostId
@@ -13,6 +13,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValu
 import io.github.aspen_ddp.aspen.compute.ServiceEntry
 import io.github.aspen_ddp.aspen.compute.impl.SimpleDurableServiceExecutor
 import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskRunner, SystemTaskServiceState}
+import org.scalatest.Assertion
 
 import java.util.UUID
 import scala.concurrent.duration.{Duration, MILLISECONDS}
@@ -282,6 +283,7 @@ class DurableRemovalSuite extends GraphTestSuite:
     val ops = Vector(Operation.RemoveVertex(id("v")))
     for
       db <- graph()
+      v <- pointer(db, id("v"))
       registerBefore <- db.reads.removals()
       _ = net.reportCommitAsUnknown(_.allReferencedObjectsSet.exists(_.id == registerBefore.pointer.id))
       unknown <- new CommitAttempt(db, ops, token, false, maxObjectsPerRemoval = 1).run()
@@ -297,4 +299,132 @@ class DurableRemovalSuite extends GraphTestSuite:
       retried shouldBe AttemptOutcome.Committed
       register.entries.size shouldBe 1
       register.entries.values.head.token shouldBe token
-      tasks.map(_._1) shouldBe List(VertexCleanupTask.taskId(token, id("v")))
+      tasks.map(_._1) shouldBe List(VertexCleanupTask.taskId(token, Vector(v)))
+
+  // ---- A vertex removed durably with a neighbour, the two sharing an edge ----
+
+  /** Commits `named` and the removal of v and of its neighbour `n`, which share the edge `e`, in one transaction: v is
+    * removed durably (over `maxObjects`), `n` inline unless `nDurable`. Then runs the task to its end, and checks that
+    * nothing of `e` is left: its index entry a tombstone, its label entry gone, both vertices' objects deleted. Unless
+    * `named` removes `e`, v keeps its copy until the task removes it
+    */
+  private def removeWithNeighbour(db: GraphDatabase, n: GraphId, e: GraphId, label: String, named: Vector[Operation],
+                                  maxObjects: Int, nDurable: Boolean = false)
+                                 (using ExecutionContext): Future[Assertion] =
+    val token = UUID.randomUUID()
+    for
+      v <- pointer(db, id("v"))
+      nPtr <- pointer(db, n)
+      outcome <- new CommitAttempt(db, named ++ Vector(Operation.RemoveVertex(id("v")), Operation.RemoveVertex(n)),
+        token, false, maxObjectsPerRemoval = maxObjects).run()
+      _ <- waitForTransactionsToComplete()
+      register <- db.reads.removals()
+      nStays <- exists(nPtr)
+      vCopies <- storedCopies(db, v)
+      exec = newExecutor()
+      statePtr <- serviceStatePtr(exec).andThen(_ => exec.shutdown())
+      tasks <- SystemTaskServiceState.scan(client, statePtr)
+      _ <- withTaskRunner(runner => driveUntilNoRemovals(db, runner, Duration(20000, MILLISECONDS)))
+      _ <- waitForTransactionsToComplete()
+      vLeft <- exists(v)
+      nLeft <- exists(nPtr)
+      entry <- indexEntry(db, e)
+      host <- db.reads.labelHost(IndexKind.EdgeLabel, label)
+      labelEntry <- db.indexes.labelTree(host.get).flatMap(_.get(ObjectReads.idKey(e)))
+    yield
+      outcome shouldBe AttemptOutcome.Committed
+      register.entries.keySet shouldBe (if nDurable then Set(v.id, nPtr.id) else Set(v.id))
+      tasks.map(_._1) shouldBe List(VertexCleanupTask.taskId(token, if nDurable then Vector(v, nPtr) else Vector(v)))
+      nStays shouldBe nDurable
+      vCopies.exists(_.edgeId == e) shouldBe named.isEmpty
+      vLeft shouldBe false
+      nLeft shouldBe false
+      entry shouldBe Some(IndexEntry.Removed(token))
+      labelEntry shouldBe None
+
+  // v's inline removal touches 15 objects, n1's or n3's 6
+
+  atest("a durable vertex and an out-neighbour removed inline together"):
+    given ExecutionContext = executionContext
+    graph().flatMap(db => removeWithNeighbour(db, id("n1"), id("e1"), "knows", Vector(), 10))
+
+  atest("a durable vertex and an in-neighbour removed inline together"):
+    given ExecutionContext = executionContext
+    graph().flatMap(db => removeWithNeighbour(db, id("n3"), id("e3"), "knows", Vector(), 10))
+
+  atest("a durable vertex and a neighbour removed inline together, their edge named"):
+    given ExecutionContext = executionContext
+    graph().flatMap(db =>
+      removeWithNeighbour(db, id("n1"), id("e1"), "knows", Vector(Operation.RemoveEdge(id("e1"))), 10))
+
+  atest("a durable vertex and an in-neighbour removed inline together, their edge named"):
+    given ExecutionContext = executionContext
+    graph().flatMap(db =>
+      removeWithNeighbour(db, id("n3"), id("e3"), "knows", Vector(Operation.RemoveEdge(id("e3"))), 10))
+
+  atest("two neighbours removed durably together"):
+    given ExecutionContext = executionContext
+    graph().flatMap(db => removeWithNeighbour(db, id("n1"), id("e1"), "knows", Vector(), 5, nDurable = true))
+
+  atest("two neighbours removed durably together, their edge named"):
+    given ExecutionContext = executionContext
+    graph().flatMap(db =>
+      removeWithNeighbour(db, id("n3"), id("e3"), "knows", Vector(Operation.RemoveEdge(id("e3"))), 5, nDurable = true))
+
+  private val longLabel = "knows-" + "x" * 100
+
+  /** v with an edge out to each of 60 neighbours, of a label long enough that its copies go to an overflow list */
+  private def overflowedGraph()(using ExecutionContext): Future[(GraphDatabase, Vector[GraphId])] =
+    val ns = (1 to 60).toVector.map(i => id(s"n$i"))
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        tx.addVertex(id("v"), "person")
+        ns.foreach(n => tx.addVertex(n, "person"))
+      _ <- commit(db)(tx => ns.foreach(n => tx.addEdge(id(s"e-${n.bytes.toStringUtf8}"), longLabel, id("v"), n)))
+      vr <- pointer(db, id("v")).flatMap(db.reads.readVertex)
+    yield
+      vr.record.edges shouldBe a[EdgeSet.Overflow]
+      (db, ns)
+
+  atest("an overflowed durable vertex and a neighbour removed inline together"):
+    given ExecutionContext = executionContext
+    overflowedGraph().flatMap: (db, ns) =>
+      removeWithNeighbour(db, ns.last, id("e-n60"), longLabel, Vector(), 50)
+
+  atest("an overflowed durable vertex and a neighbour removed inline together, their edge named"):
+    given ExecutionContext = executionContext
+    overflowedGraph().flatMap: (db, ns) =>
+      removeWithNeighbour(db, ns.last, id("e-n60"), longLabel, Vector(Operation.RemoveEdge(id("e-n60"))), 50)
+
+  atest("a vertex created again after an unknown durable removal gets a task of its own on the retry"):
+    given ExecutionContext = executionContext
+    val token = UUID.randomUUID()
+    val ops = Vector(Operation.RemoveVertex(id("v")))
+    for
+      db <- graph()
+      first <- pointer(db, id("v"))
+      registerBefore <- db.reads.removals()
+      _ = net.reportCommitAsUnknown(_.allReferencedObjectsSet.exists(_.id == registerBefore.pointer.id))
+      unknown <- new CommitAttempt(db, ops, token, false, maxObjectsPerRemoval = 1).run()
+      _ <- waitForTransactionsToComplete()
+      // The id is used again before the retry, which removes the new vertex
+      _ <- commit(db)(tx => tx.addVertex(id("v"), "person"))
+      second <- pointer(db, id("v"))
+      retried <- new CommitAttempt(db, ops, token, true, maxObjectsPerRemoval = 1).run()
+      _ <- waitForTransactionsToComplete()
+      register <- db.reads.removals()
+      exec = newExecutor()
+      statePtr <- serviceStatePtr(exec).andThen(_ => exec.shutdown())
+      tasks <- SystemTaskServiceState.scan(client, statePtr)
+      _ <- withTaskRunner(runner => driveUntilNoRemovals(db, runner, Duration(20000, MILLISECONDS)))
+      firstLeft <- exists(first)
+      secondLeft <- exists(second)
+    yield
+      unknown shouldBe AttemptOutcome.Unknown
+      retried shouldBe AttemptOutcome.Committed
+      register.entries.keySet shouldBe Set(first.id, second.id)
+      tasks.map(_._1).toSet shouldBe Set(VertexCleanupTask.taskId(token, Vector(first)),
+        VertexCleanupTask.taskId(token, Vector(second)))
+      firstLeft shouldBe false
+      secondLeft shouldBe false

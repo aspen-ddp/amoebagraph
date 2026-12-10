@@ -25,7 +25,10 @@ import scala.util.Try
   * A removed vertex is removed inline, with its objects and every edge, or durably (`DurableRemoval`): only its index
   * and label entries change, and a task removes the rest. It is removed durably when it is in `durable`, or when its
   * removal would touch more than `maxObjectsPerRemoval` objects (`removalSize`). Then its lists are not read further
-  * than the edges the operations name, which are removed inline, its copies of them included
+  * than the edges the operations name, which are removed inline, its copies of them included. Its other edges are
+  * left to its task, those to a vertex removed inline in the same transaction too: that vertex's copies of them go
+  * with its objects, as when it is removed during the task. The register names the vertex removed durably from the
+  * same commit on, so no read sees them
   *
   * @param maxObjectsPerRemoval the most objects the inline removal of one vertex may touch (`removalSize`)
   * @param durable the vertices to remove durably whatever their size
@@ -77,8 +80,11 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
       removed <- Future.sequence(removedIds.map(id =>
         readRemoved(id, preloaded.get(id), removals, durable.contains(id)).map(_.map(id -> _))))
         .map(_.flatten.toMap)
+      // An edge between a vertex removed durably and one removed inline is left to the durable removal, unless an
+      // operation names it: the inline vertex's copy goes with its objects
+      durableIds = removed.filter(_._2.durable).keySet
       existingEdges = named.collect { case (id, NamedEdge(_, Some(re))) => id -> (re.edge.outId, re.edge.inId) } ++
-        removed.values.flatMap(_.ends)
+        removed.values.flatMap(_.ends).filterNot((_, ends) => durableIds(ends._1) || durableIds(ends._2))
       expanded <- Future.fromTry(Operation.expand(ops, existingEdges).toTry)
       edgeOps = expanded.flatMap(op => op.edgeId.map(_ -> op)).groupMap(_._1)(_._2)
       vertexOps = expanded.flatMap(op => op.vertexIds.map(_ -> op)).groupMap(_._1)(_._2)
@@ -151,9 +157,9 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
         throw Collided("two vertices with one id were read")
       (named.toMap, byId.map((id, read) => id -> read.head))
 
-  /** Reads one direction of a vertex's copies. Of an overflow list, as far as the last copy in `wanted` (a dangling copy
-    * of a wanted id is not it), and at least the head when `adding`, going on from `from`, the copies already read of
-    * that direction, if any
+  /** Reads one direction of a vertex's copies. Of an overflow list, as far as the last copy in `wanted` (a dangling
+    * copy of a wanted id is not it), and at least the head when `adding`, going on from `from`, the copies already read
+    * of that direction, if any
     */
   private def readCopies(record: VertexRecord, direction: Direction, wanted: Set[GraphId], adding: Boolean,
                          removals: Removals, from: Option[CopiesRead] = None): Future[CopiesRead] =

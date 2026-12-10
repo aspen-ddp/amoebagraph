@@ -19,10 +19,10 @@ import scala.concurrent.{ExecutionContext, Future}
   * `AttemptPlanner` reads every object the operations touch afresh, applies the operations per object
   * (`VertexChange`, `EdgeChange`) and plans each object's new state with the pure planners. Only then is the Aspen
   * transaction staged: new objects allocated pointer first, one update per object, one `prepareUpdates` batch per tree.
-  * A vertex removed durably (`DurableRemoval`) is added to the removal register, and its cleanup task enrolled, in the
-  * same transaction. Last, the transaction's read set is validated (`ReadValidation`): a change to what the caller
-  * read fails `ReadConflict`, while a change to what the attempt only writes is a collision, replayed by the next
-  * attempt.
+  * The vertices removed durably (`DurableRemoval`) are added to the removal register, and one cleanup task enrolled
+  * for them, in the same transaction. Last, the transaction's read set is validated (`ReadValidation`): a change to
+  * what the caller read fails `ReadConflict`, while a change to what the attempt only writes is a collision, replayed
+  * by the next attempt.
   *
   * @param token the graph transaction's token, stored in the vertices and edge copies it creates
   * @param mayHaveCommitted whether an earlier attempt of the same transaction may have committed. Its work is then
@@ -211,7 +211,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   private def deleted(n: Int = 1)(using bytes: StagedBytes): Unit =
     bytes.add(n.toLong * StagedBytes.DeletionAllowance)
 
-  private def stage(plan: AttemptPlan, indexes: IndexStaging, unlink: Boolean)(using Transaction, StagedBytes): Future[Unit] =
+  private def stage(plan: AttemptPlan, indexes: IndexStaging, unlink: Boolean)
+                   (using Transaction, StagedBytes): Future[Unit] =
     val created = plan.vertices.filter(_.change.created.isDefined).map(_.change.id)
     val newEdges = plan.edges.flatMap(_.change.created)
     val removedVertices = plan.vertices.flatMap(_.removal)
@@ -250,9 +251,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       _ <- confirmTreeReads(plan.treeWrites)
     yield ()
 
-  /** Adds the vertices removed durably to the removal register, in one update, and enrols the cleanup task of each
-    * (`VertexCleanupTask`) under its fixed task id. Fails `TooManyRemovalsInProgress` when the register's entries
-    * would take more than its capacity
+  /** Adds the vertices removed durably to the removal register, in one update, and enrols one cleanup task for all of
+    * them (`VertexCleanupTask`) under its fixed task id: Aspen updates the system task tree once per enrolment, and a
+    * transaction updates an object once. Fails `TooManyRemovalsInProgress` when the register's entries would take
+    * more than its capacity
     */
   private def stageDurableRemovals(register: Option[RemovalRegister], durables: Vector[DurableRemoval])
                                   (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
@@ -267,15 +269,14 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       else
         RemovalRegister.stageAdd(r, entries*)
         bytes.add(adding + StagedBytes.DeletionAllowance)
-        sequentially(durables): d =>
-          val state = VertexCleanupTask.initialState(db.uuid, d.read.pointer, token)
-          // The task's state object, allocated, and its entry in the system task tree
-          bytes.add(state.values.map(_.length.toLong + Limits.PairOverhead).sum + 2 * StagedBytes.DeletionAllowance)
-          // Aspen wraps its refusal (a client without the task's type, say) for its own retry loops: the commit
-          // reports the reason
-          enrol(tx, VertexCleanupTask.typeUUID, state, VertexCleanupTask.taskId(token, d.id)).recoverWith:
-            case StopRetrying(reason) => Future.failed(reason)
-        .map(_ => ())
+        val vertices = durables.map(_.read.pointer)
+        val state = VertexCleanupTask.initialState(db.uuid, vertices, token)
+        // The task's state object, allocated, and its entry in the system task tree
+        bytes.add(state.values.map(_.length.toLong + Limits.PairOverhead).sum + 2 * StagedBytes.DeletionAllowance)
+        // Aspen wraps its refusal (a client without the task's type, say) for its own retry loops: the commit reports
+        // the reason
+        enrol(tx, VertexCleanupTask.typeUUID, state, VertexCleanupTask.taskId(token, vertices)).recoverWith:
+          case StopRetrying(reason) => Future.failed(reason)
 
   /** Removes a vertex removed durably's copies of the edges removed inline (`removed`): from the vertex, or from the
     * nodes of its lists holding them, as `stageVertex` removes copies
@@ -398,8 +399,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   /** Stages one overflow list's change: the copies in `remove` removed, others rewritten, and `adds` inserted at the
     * head (`EdgeListPlanner.planListChange`). Each node read is written or deleted at most once, at the revision read,
     * and new nodes are linked in the same transaction. A node left empty is deleted and its predecessor links past
-    * it, unless `unlink` is false: it is then rewritten empty and stays. Returns the head the vertex must now hold, when it changes: the first of the new heads pushed in
-    * front of `head`, or None when the list is left with no edge and every node of it is deleted
+    * it, unless `unlink` is false: it is then rewritten empty and stays. Returns the head the vertex must now hold,
+    * when it changes: the first of the new heads pushed in front of `head`, or None when the list is left with no edge
+    * and every node of it is deleted
     *
     * @param nodes the list's nodes as read, head first
     */

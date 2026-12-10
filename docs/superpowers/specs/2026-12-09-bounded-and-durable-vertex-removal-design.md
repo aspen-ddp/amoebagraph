@@ -119,8 +119,11 @@ In the graph transaction's own Aspen transaction:
   `Recognition` works unchanged after an unknown outcome)
 - V's entry in its vertex-label tree is removed
 - V's pointer is added to the register
-- a system durable task is enrolled with a task id chosen outside the commit's retries (one per removed vertex per
-  graph transaction), so a retry after an unknown outcome does not enroll it twice
+- a system durable task is enrolled with a task id chosen outside the commit's retries, so a retry after an unknown
+  outcome does not enroll it twice. One task per commit, for every vertex it removes durably: Aspen updates the system
+  task tree's node once per enrollment, and a transaction may update an object only once. The id comes from the
+  token and the vertices' object pointers, not their ids: an id removed by an attempt of unknown outcome and created
+  again before the retry is another object, which the retry removes with a task of its own
 
 V's objects (vertex, overflow nodes, property tree, large values) are left in place: the task needs V's lists to find
 the neighbours.
@@ -132,6 +135,9 @@ Other operations on V's edges in the same graph transaction (my calls):
   If that pushes the plan over the budget, the commit fails `TransactionTooLarge`
 - An edge added to V after V's removal in the same transaction fails as it does today (`VertexNotFound`), and an edge
   between two vertices both durably removed likewise
+- An edge between V and a neighbour N removed inline in the same transaction, and not named by an operation, is left
+  to V's task, as when N is removed during the task: N's copy goes with N's objects, and the edge's index entry, label
+  entry and property tree stay for the task. The register names V from the same commit on, so no read sees the edge
 - The task tolerates a copy in V whose edge index entry is already a tombstone, or whose neighbour already lacks it:
   that part is done
 
@@ -146,8 +152,9 @@ README and the `GraphDatabase` docs state the requirement for removal too.
 
 ### The task
 
-A new `DurableTaskFactory` type in `AmoebaGraphTypes`, with a fixed type UUID. Its state: the database UUID and V's
-pointer. It loads the database through the registry, not by name.
+A new `DurableTaskFactory` type in `AmoebaGraphTypes`, with a fixed type UUID. Its state: the database UUID, the
+removing transaction's token and the pointers of the vertices that transaction removes durably, cleaned one after the
+other. It loads the database through the registry, not by name.
 
 It works through V's outgoing then incoming lists (or the embedded copies), one batch per transaction:
 

@@ -8,6 +8,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, Value}
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NoStackTrace
 
 /** Walks of the committed vertices and edges: of the vertex and edge indexes, and of label trees. Each walks its tree
   * entry by entry in id order (`TieredKeyValueList.foreach`), one node at a time, never the whole tree, and reads the
@@ -65,10 +66,19 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
     read.recover:
       case e: InvalidObject if e.provesDeletion => None
 
+  /** Walks the label's tree. A host deleted after the label index named it, by the deletion of the label's empty tree
+    * (`LabelDeletion`), is an empty label: opening or walking the tree proving it deleted ends the walk there, without failing it.
+    * A failing `visit` fails the walk as it is
+    */
   private def walkLabel(kind: IndexKind, label: String)(visit: (Key, Value) => Future[Unit]): Future[Unit] =
     reads.labelHost(kind, label).flatMap:
       case None => Future.unit
-      case Some(host) => walk(indexes.labelTree(host))(visit)
+      case Some(host) =>
+        walk(indexes.labelTree(host)): (key, value) =>
+          Future.delegate(visit(key, value)).recoverWith { case e => Future.failed(IndexWalks.VisitFailed(e)) }
+        .recoverWith:
+          case e: InvalidObject if e.provesDeletion => Future.unit
+          case e: IndexWalks.VisitFailed => Future.failed(e.cause)
 
   /** Runs `visit` on each entry of the tree in turn. `TieredKeyValueList.foreach` logs a failing callback and goes on,
     * so the first failure is kept here instead, ends the walk, and fails it
@@ -79,3 +89,8 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
       t.foreach((_, key, vs) => Future.delegate(visit(key, vs.value)).recover { case e => failure.set(Some(e)) },
         stopWhen = () => failure.get.isDefined)
     .flatMap(_ => failure.get.fold(Future.unit)(Future.failed))
+
+object IndexWalks:
+
+  /** A failure of a walk's callback, apart from the walk's own reads */
+  private final class VisitFailed(val cause: Throwable) extends Exception(cause) with NoStackTrace

@@ -24,11 +24,12 @@ class GraphDatabase(val client: AspenClient,
                     private[amoebagraph] val limits: Limits,
                     private[amoebagraph] val indexes: Indexes,
                     private[amoebagraph] val nodeAllocator: ObjectAllocator,
-                    private[amoebagraph] val indexAllocator: ObjectAllocator) extends GraphReads:
+                    private[amoebagraph] val indexAllocator: ObjectAllocator,
+                    private[amoebagraph] val removalRegister: KeyValueObjectPointer) extends GraphReads:
 
   private given ExecutionContext = client.clientContext
 
-  private[amoebagraph] val reads: ObjectReads = new ObjectReads(client, indexes)
+  private[amoebagraph] val reads: ObjectReads = new ObjectReads(client, indexes, removalRegister)
 
   private[amoebagraph] val walks: IndexWalks = new IndexWalks(client, indexes, reads)
 
@@ -126,7 +127,7 @@ object GraphDatabase:
     // A single attempt, as AmoebaFS creates a filesystem: a retry would strand the previous attempt's allocations, and
     // the failure most likely here, a name already taken, is not one a retry could fix. The name, the objects and the
     // root's registration commit together, so no name resolves to nothing.
-    def createAll(indexAllocator: ObjectAllocator, limits: Limits): Future[Map[IndexKind, KeyValueObjectPointer]] =
+    def createAll(indexAllocator: ObjectAllocator, limits: Limits): Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer)] =
       client.transact: t =>
         given Transaction = t
         def newHost(): Future[KeyValueObjectPointer] =
@@ -137,19 +138,23 @@ object GraphDatabase:
           // One after another: the transaction is built by one caller at a time
           hosts <- IndexKind.values.foldLeft(Future.successful(Map.empty[IndexKind, KeyValueObjectPointer])):
             (fm, kind) => fm.flatMap(m => newHost().map(host => m + (kind -> host)))
-          rootPointer <- indexAllocator.allocateKeyValueObject(DatabaseRoot(uuid, limits.config, hosts).content)
+          // Before the root, which holds its pointer
+          register <- indexAllocator.allocateKeyValueObject(Map())
+          rootPointer <- indexAllocator.allocateKeyValueObject(
+            DatabaseRoot(uuid, limits.config, hosts, register).content)
           _ <- client.prepareRegisterObject(uuid, rootPointer)
         yield
-          hosts
+          (hosts, register)
       .recoverWith:
         case _: KeyAlreadyExists => Future.failed(new DatabaseNameInUse(name))
 
     for
       (limits, indexAllocator, nodeAllocator) <- open(client, config)
-      hosts <- createAll(indexAllocator, limits)
+      (hosts, register) <- createAll(indexAllocator, limits)
     yield
       new GraphDatabase(client, uuid, limits.config, limits,
-        new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator)
+        new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator,
+        register)
 
   /** Loads the database named `name`. Fails `NoSuchDatabase` if there is none */
   def load(client: AspenClient, name: String): Future[GraphDatabase] =
@@ -157,13 +162,22 @@ object GraphDatabase:
     for
       uuid <- client.getRegisteredId(RegistryNamespace, name).recoverWith:
         case _: NoSuchElementException => Future.failed(new NoSuchDatabase(name))
+      db <- loadByUuid(client, uuid)
+    yield
+      db
+
+  /** Loads the database registered under `uuid` */
+  private[amoebagraph] def loadByUuid(client: AspenClient, uuid: UUID): Future[GraphDatabase] =
+    given ExecutionContext = client.clientContext
+    for
       rootPointer <- client.getRegisteredKeyValueObject(uuid)
       kvos <- client.read(rootPointer)
       root = DatabaseRoot.decode(kvos)
       (limits, indexAllocator, nodeAllocator) <- open(client, root.config)
     yield
       new GraphDatabase(client, root.uuid, limits.config, limits,
-        new Indexes(client, root.indexHosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator)
+        new Indexes(client, root.indexHosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator,
+        root.removalRegister)
 
   /** The names of every database */
   def list(client: AspenClient): Future[List[String]] =

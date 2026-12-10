@@ -411,7 +411,7 @@ class OverflowSuite extends GraphTestSuite:
                              (using ExecutionContext): ObjectReads =
     val done = java.util.concurrent.atomic.AtomicBoolean(false)
     val (head, second) = (list(0)._1, list(1)._2)
-    new ObjectReads(db.client, db.indexes, rn =>
+    new ObjectReads(db.client, db.indexes, db.removalRegister, rn =>
       if rn.pointer.id == head.id && done.compareAndSet(false, true) then
         commit(db)(tx => second.edges.foreach(c => tx.removeEdge(c.edgeId)))
       else

@@ -37,10 +37,13 @@ final case class ReadEdge(outVertex: ReadVertex, copy: EdgeCopy):
   *
   * @param afterNodeRead run after each overflow list node is read, before the next; tests use it to change the list
   */
-class ObjectReads(client: AspenClient, indexes: Indexes,
+class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyValueObjectPointer,
                   afterNodeRead: ReadNode => Future[Unit] = _ => Future.unit):
 
   private given ExecutionContext = client.clientContext
+
+  /** The removal register, as it is now */
+  def removals(): Future[RemovalRegister] = RemovalRegister.read(client, removalRegister)
 
   /** The entry the vertex index (`IndexKind.Vertex`) or the edge index (`IndexKind.Edge`) holds for `id`, a tombstone
     * included

@@ -7,18 +7,21 @@ import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import java.util.UUID
 
-/** The content of a database's root KeyValue object: its uuid, its configuration and the hosts of its four indexes */
-final case class DatabaseRoot(uuid: UUID, config: DatabaseConfig, indexHosts: Map[IndexKind, KeyValueObjectPointer]):
+/** The content of a database's root KeyValue object: its uuid, its configuration and the hosts of its four indexes, and its removal register */
+final case class DatabaseRoot(uuid: UUID, config: DatabaseConfig, indexHosts: Map[IndexKind, KeyValueObjectPointer],
+                        removalRegister: KeyValueObjectPointer):
 
   def content: Map[Key, Value] =
     Map(
       DatabaseRoot.UuidKey -> Value(uuid2byte(uuid)),
-      DatabaseRoot.ConfigKey -> Value(config.encode())
+      DatabaseRoot.ConfigKey -> Value(config.encode()),
+      DatabaseRoot.RemovalRegisterKey -> Value(removalRegister.toArray)
     ) ++ indexHosts.map((kind, host) => DatabaseRoot.indexKey(kind) -> Value(host.toArray))
 
 object DatabaseRoot:
   val UuidKey: Key = Key("uuid")
   val ConfigKey: Key = Key("config")
+  val RemovalRegisterKey: Key = Key("removal-register")
 
   def indexKey(kind: IndexKind): Key = kind match
     case IndexKind.Vertex => Key("vertex-index")
@@ -28,8 +31,11 @@ object DatabaseRoot:
 
   def decode(kvos: KeyValueObjectState): DatabaseRoot =
     def bytes(key: Key): Array[Byte] = kvos.contents(key).value.bytes
+    if !kvos.contents.contains(RemovalRegisterKey) then
+      throw IllegalStateException("the database predates the removal register; create it again")
     DatabaseRoot(
       byte2uuid(bytes(UuidKey)),
       DatabaseConfig.decode(bytes(ConfigKey)),
-      IndexKind.values.map(kind => kind -> KeyValueObjectPointer(bytes(indexKey(kind)))).toMap
+      IndexKind.values.map(kind => kind -> KeyValueObjectPointer(bytes(indexKey(kind)))).toMap,
+      KeyValueObjectPointer(bytes(RemovalRegisterKey))
     )

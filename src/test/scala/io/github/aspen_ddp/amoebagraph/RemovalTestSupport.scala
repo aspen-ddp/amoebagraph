@@ -1,9 +1,10 @@
 package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, RemovalEntry, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.commit.Collided
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, RecordCodec}
 import io.github.aspen_ddp.amoebagraph.impl.removal.{CleanupProgress, VertexCleanup}
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Value}
 
@@ -49,8 +50,9 @@ object RemovalTestSupport:
   val MaxFailedSteps = 50
 
   /** Runs the cleanup of the vertex at `v`, whose removal `token` began, to its end: `VertexCleanup.step` again and
-    * again, a step that failed (its batch raced) run again, until one is `Done`. Waits for the transactions to settle
-    * after each step. Returns the number of steps that did not fail
+    * again, a step that failed as a race does (TransactionAborted, TransactionOutcomeUnknown, Collided) run again,
+    * until one is `Done`; any other failure fails it. Waits for the transactions to settle after each step. Returns
+    * the number of steps that did not fail
     *
     * @param budget the byte budget of each batch, None for the database's
     */
@@ -64,7 +66,9 @@ object RemovalTestSupport:
           result match
             case Success(CleanupProgress.Done) => Future.successful(steps + 1)
             case Success(CleanupProgress.Continuing) => loop(steps + 1, 0)
-            case Failure(_) if failed < MaxFailedSteps => loop(steps, failed + 1)
+            case Failure(_: TransactionAborted | _: TransactionOutcomeUnknown | _: Collided)
+                if failed < MaxFailedSteps =>
+              loop(steps, failed + 1)
             case Failure(e) => Future.failed(e)
     loop(0, 0)
 

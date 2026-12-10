@@ -15,8 +15,10 @@ import scala.concurrent.{ExecutionContext, Future}
   *
   * Its `client` must have `GraphDatabase.typeFactories` among its registered types (the `userTypeFactories` of the
   * AspenClient it is made with): Aspen's finalization actions on property trees carry AmoebaGraph's root manager,
-  * and a client that cannot decode it cannot finish them. Aspen hosts run those actions too, and load the same types
-  * from AmoebaGraph's jar (`aspen host <dir> --load-jars=<version>`, which finds `impl.AmoebaGraphTypes`).
+  * and a client that cannot decode it cannot finish them, and a commit that removes a vertex durably enrols a task of
+  * AmoebaGraph's type (`GraphTransaction.removeVertex`), which fails without it. Aspen hosts run those actions and
+  * tasks, and load the same types from AmoebaGraph's jar (`aspen host <dir> --load-jars=<version>`, which finds
+  * `impl.AmoebaGraphTypes`).
   */
 class GraphDatabase(val client: AspenClient,
                     val uuid: UUID,

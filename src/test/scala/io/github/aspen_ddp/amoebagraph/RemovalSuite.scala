@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, VertexNotFound, VertexTooLargeToDelete}
+import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Indexes, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue}
@@ -322,7 +322,7 @@ class RemovalSuite extends GraphTestSuite:
       personEntry should be(None)
       robotEntry.map(_.id) should be(newPointer.map(_.id))
 
-  atest("a vertex whose removal would touch more objects than the limit fails VertexTooLargeToDelete"):
+  atest("a vertex whose removal would touch more objects than the limit is removed durably"):
     given ExecutionContext = executionContext
     val v = id("v")
     val ops = Vector(Operation.RemoveVertex(v))
@@ -332,18 +332,16 @@ class RemovalSuite extends GraphTestSuite:
         tx.addVertex(v, "person")
         Seq("n1", "n2", "n3").foreach(n => tx.addVertex(id(n), "person"))
       _ <- commit(db)(tx => Seq("n1", "n2", "n3").foreach(n => tx.addEdge(id(s"e-$n"), "knows", v, id(n))))
-      tooLarge <- new CommitAttempt(db, ops, UUID.randomUUID(), false, maxObjectsPerRemoval = 5).run().failed
+      committed <- new CommitAttempt(db, ops, UUID.randomUUID(), false, maxObjectsPerRemoval = 5).run()
       _ <- waitForTransactionsToComplete()
       vAfter <- db.getVertex(v)
-      vEdges <- edges(db, v, Direction.Out)
       n1Edges <- edges(db, id("n1"), Direction.In)
-      committed <- new CommitAttempt(db, ops, UUID.randomUUID(), false, maxObjectsPerRemoval = 100).run()
+      register <- db.reads.removals()
     yield
-      tooLarge shouldBe a[VertexTooLargeToDelete]
-      vAfter should be(Some(Vertex(v, "person")))
-      vEdges.size should be(3)
-      n1Edges.size should be(1)
       committed should be(AttemptOutcome.Committed)
+      vAfter should be(None)
+      n1Edges should be(empty)
+      register.entries.size should be(1)
 
   atest("removing a missing edge or vertex fails EdgeNotFound or VertexNotFound"):
     given ExecutionContext = executionContext

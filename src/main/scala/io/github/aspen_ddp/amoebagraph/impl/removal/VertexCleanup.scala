@@ -24,14 +24,15 @@ object VertexCleanup:
 
   /** One batch of the cleanup of the vertex at `vertex`, removed by the graph transaction `token`, committed as one
     * Aspen transaction of at most `maxTransactionBytes`. Done once the vertex object is deleted and the register no
-    * longer names it. Fails (TransactionAborted, TransactionOutcomeUnknown, Collided) when a batch raced; the caller
-    * runs it again
+    * longer names it, and Done at once, writing nothing, when the register's entry for it holds another token: that
+    * entry is another removal's. Fails (TransactionAborted, TransactionOutcomeUnknown, Collided) when a batch raced;
+    * the caller runs it again
     */
   def step(db: GraphDatabase, vertex: DataObjectPointer, token: UUID,
            maxTransactionBytes: Long): Future[CleanupProgress] =
     given ExecutionContext = db.client.clientContext
     db.reads.removals().flatMap: register =>
-      if !register.names(vertex) then
+      if !register.entries.get(vertex.id).exists(_.token == token) then
         Future.successful(CleanupProgress.Done)
       else
         CleanupBatch.optional(db.reads.readVertex(vertex)).flatMap:

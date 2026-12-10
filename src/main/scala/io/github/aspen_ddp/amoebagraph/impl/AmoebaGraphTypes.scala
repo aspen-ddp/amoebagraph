@@ -1,13 +1,16 @@
 package io.github.aspen_ddp.amoebagraph.impl
 
+import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.{AspenTypeProvider, RegisteredTypeFactory}
 
-/** AmoebaGraph's types that Aspen decodes by type UUID, such as the root manager that property tree finalization
-  * actions carry. Aspen hosts run those actions, so a host started with `aspen host <dir> --load-jars=<version>` finds
-  * this provider through Java's ServiceLoader (`META-INF/services/io.github.aspen_ddp.aspen.client.AspenTypeProvider`);
-  * clients register the same list (`GraphDatabase.typeFactories`). A type's UUID never changes once used
+/** AmoebaGraph's types that Aspen decodes by type UUID: the root manager that property tree finalization actions
+  * carry, and the durable task that cleans up after a vertex removed durably (`VertexCleanupTask`). Aspen hosts run
+  * those actions and tasks, so a host started with `aspen host <dir> --load-jars=<version>` finds this provider
+  * through Java's ServiceLoader (`META-INF/services/io.github.aspen_ddp.aspen.client.AspenTypeProvider`); clients
+  * register the same list (`GraphDatabase.typeFactories`). A type's UUID never changes once used
   */
 class AmoebaGraphTypes extends AspenTypeProvider:
   def factories: List[RegisteredTypeFactory] = List(
-    PropertyTreeRootManager
+    PropertyTreeRootManager,
+    VertexCleanupTask
   )

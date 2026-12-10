@@ -1,14 +1,15 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict, TransactionTooLarge, VertexNotFound, VertexTooLargeToDelete}
-import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, PropertyTree, ReadIndexEntry, ReadNode}
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict, TooManyRemovalsInProgress, TransactionTooLarge, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, PropertyTree, ReadIndexEntry, ReadNode, RemovalEntry, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction, TransactionAborted, TransactionOutcomeUnknown}
+import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
+import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -18,21 +19,28 @@ import scala.concurrent.{ExecutionContext, Future}
   * `AttemptPlanner` reads every object the operations touch afresh, applies the operations per object
   * (`VertexChange`, `EdgeChange`) and plans each object's new state with the pure planners. Only then is the Aspen
   * transaction staged: new objects allocated pointer first, one update per object, one `prepareUpdates` batch per tree.
-  * Last, the transaction's read set is validated (`ReadValidation`): a change to what the caller read fails
-  * `ReadConflict`, while a change to what the attempt only writes is a collision, replayed by the next attempt.
+  * A vertex removed durably (`DurableRemoval`) is added to the removal register, and its cleanup task enrolled, in the
+  * same transaction. Last, the transaction's read set is validated (`ReadValidation`): a change to what the caller
+  * read fails `ReadConflict`, while a change to what the attempt only writes is a collision, replayed by the next
+  * attempt.
   *
   * @param token the graph transaction's token, stored in the vertices and edge copies it creates
   * @param mayHaveCommitted whether an earlier attempt of the same transaction may have committed. Its work is then
   *                         recognised first (`Recognition`), and only what is left is applied
   * @param afterPlan run between planning and staging; tests use it to commit a racing transaction there
   * @param afterEdgeReads run inside planning, once the edges are read (`AttemptPlanner`); for tests too
-  * @param maxObjectsPerRemoval the most objects the removal of one vertex may touch; above it the removal fails
-  *                             `VertexTooLargeToDelete` (`AttemptPlanner.removalSize`). Tests lower it
+  * @param maxObjectsPerRemoval the most objects the inline removal of one vertex may touch; above it the vertex is
+  *                             removed durably (`AttemptPlanner.removalSize`). Tests lower it
   * @param readSet what the graph transaction's own reads saw
   * @param beforeCommit run once the attempt is staged and validated, just before it commits; for tests
   * @param maxTransactionBytes the byte budget of the Aspen transaction: an attempt whose staged bytes (`StagedBytes`)
   *                            exceed it fails `TransactionTooLarge`. By default the database's setting
   *                            (`DatabaseConfig.maxTransactionBytes`); tests lower it below what the setting allows
+  * @param removalCapacity the bytes the removal register's entries may take: a durable removal that would take more
+  *                        fails `TooManyRemovalsInProgress`. By default the database's index node size, which the
+  *                        register's object fits; tests lower it
+  * @param enrolTask stages the enrolment of a durable removal's task (its type, initial state and task id) in the
+  *                  transaction. By default the client's `prepareSystemDurableTask`; tests make it fail
   */
 class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
                     afterPlan: () => Future[Unit] = () => Future.unit,
@@ -40,13 +48,19 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
                     maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval,
                     readSet: ReadSet = ReadSet(),
                     beforeCommit: () => Future[Unit] = () => Future.unit,
-                    maxTransactionBytes: Long = CommitAttempt.DatabaseBudget):
+                    maxTransactionBytes: Long = CommitAttempt.DatabaseBudget,
+                    removalCapacity: Int = CommitAttempt.RegisterCapacity,
+                    enrolTask: Option[CommitAttempt.EnrolTask] = None):
 
   private val client = db.client
   private val reads = db.reads
   private val budget =
     if maxTransactionBytes == CommitAttempt.DatabaseBudget then db.limits.config.maxTransactionBytes.toLong
     else maxTransactionBytes
+  private val capacity =
+    if removalCapacity == CommitAttempt.RegisterCapacity then db.limits.indexNodeSize else removalCapacity
+  private val enrol: CommitAttempt.EnrolTask = enrolTask.getOrElse: (tx, taskType, state, taskId) =>
+    client.prepareSystemDurableTask(taskType, state, pinned = false, taskId = Some(taskId))(using tx)
   private given ExecutionContext = client.clientContext
 
   import CommitAttempt.sequentially
@@ -57,9 +71,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   private val mayHaveWritten = mayHaveCommitted && ops.nonEmpty
 
   /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse`, and with
-    * `ReadConflict`; with `CommitOutcomeUnknown` instead of those (`VertexTooLargeToDelete` aside) when
-    * `mayHaveCommitted` and there are operations. An attempt with none, a transaction that only read, checks its reads
-    * whatever came before, and reports an unknown outcome as a collision: it wrote nothing
+    * `ReadConflict`; with `CommitOutcomeUnknown` instead of those when `mayHaveCommitted` and there are operations.
+    * Fails `TooManyRemovalsInProgress` and `TransactionTooLarge` in either case. An attempt with none, a transaction
+    * that only read, checks its reads whatever came before, and reports an unknown outcome as a collision: it wrote
+    * nothing
     */
   def run(): Future[AttemptOutcome] =
     val recognised =
@@ -74,9 +89,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       case Recognition.Result.Remaining(left, applied) =>
         val validation = new ReadValidation(db, readSet, mayHaveWritten, applied)
         for
-          planned <- plan(left)
+          planned <- plan(left, Set(), afterEdgeReads)
           _ <- afterPlan()
-          _ <- commit(planned, validation)
+          _ <- commit(left, planned, validation)
         yield ()
     // After an attempt of unknown outcome, a change to what the caller read may be that attempt's own commit, which
     // no token proves (`Recognition`): the transaction may have committed, and rerunning its logic could apply it
@@ -100,23 +115,23 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   /** Plans the operations. A failure that depends on what is stored (an id in use, a missing vertex or edge) is a
     * `ReadConflict` instead when the caller's reads are no longer current: the caller decided on a state that is gone
     */
-  private def plan(left: Vector[Operation]): Future[AttemptPlan] =
-    new AttemptPlanner(db, left, maxObjectsPerRemoval, afterEdgeReads).plan().recoverWith:
-      case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound | _: VertexTooLargeToDelete)
-          if !mayHaveWritten =>
+  private def plan(left: Vector[Operation], durable: Set[GraphId],
+                   afterEdgeReads: () => Future[Unit]): Future[AttemptPlan] =
+    new AttemptPlanner(db, left, maxObjectsPerRemoval, durable, afterEdgeReads).plan().recoverWith:
+      case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound) if !mayHaveWritten =>
         ReadValidation.changed(db, readSet).recover(_ => false).flatMap: changed =>
           Future.failed(if changed then ReadConflict() else e)
 
-  private def commit(plan: AttemptPlan, validation: ReadValidation): Future[Unit] =
-    val staged = stageWithinBudget(plan, validation).flatMap: tx =>
+  private def commit(left: Vector[Operation], planned: AttemptPlan, validation: ReadValidation): Future[Unit] =
+    val staged = stageWithinBudget(left, planned, validation).flatMap: (tx, plan) =>
       val writtenTrees = plan.treeWrites.flatMap(_.existing).collect { case PropertySet.Tree(h) => h.id }.toSet
       // Operations that change nothing (removing an absent key), or none at all, still check what was read: the
       // transaction then holds the checks alone. With nothing read either, there is nothing to commit
-      validation.validateObjects(writtenTrees)(using tx).map(_ => (tx, !tx.isEmpty)).recoverWith: err =>
+      validation.validateObjects(writtenTrees)(using tx).map(_ => (tx, plan, !tx.isEmpty)).recoverWith: err =>
         // As AspenClient.transact: only a failure while staging aborts
         tx.abort(err)
         Future.failed(err)
-    staged.flatMap: (tx, nonEmpty) =>
+    staged.flatMap: (tx, plan, nonEmpty) =>
       if !nonEmpty then
         Future.unit
       else
@@ -142,20 +157,35 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
 
-  /** Stages the plan in a new Aspen transaction and returns it, or fails `TransactionTooLarge` if it staged more than
-    * the byte budget. This is the one place the budget is enforced. Over budget, each fallback restages the plan in a
-    * new transaction, the one before aborted: first without unlinking the nodes the removals empty, when staging
-    * unlinked any
+  /** Stages the plan in a new Aspen transaction and returns it with the plan staged, or fails `TransactionTooLarge` if
+    * it staged more than the byte budget. This is the one place the budget is enforced. Over budget, each fallback
+    * restages in a new transaction, the one before aborted: first the plan without unlinking the nodes the removals
+    * empty, when staging unlinked any; then, when a vertex was removed inline, the operations planned again with every
+    * removed vertex removed durably, without unlinking
     */
-  private def stageWithinBudget(plan: AttemptPlan, validation: ReadValidation): Future[Transaction] =
-    stagePass(plan, validation, unlink = true).flatMap: first =>
+  private def stageWithinBudget(left: Vector[Operation], planned: AttemptPlan,
+                                validation: ReadValidation): Future[(Transaction, AttemptPlan)] =
+    def durably(over: Staged): Future[(Transaction, AttemptPlan)] =
+      if !planned.vertices.exists(_.removal.isDefined) then
+        withinBudget(over).map(_ -> planned)
+      else
+        over.tx.abort(TransactionTooLarge(over.bytes.total, budget))
+        val removed = planned.vertices.flatMap(v => v.removal.map(_.id) ++ v.durable.map(_.id)).toSet
+        for
+          replanned <- plan(left, removed, () => Future.unit)
+          pass <- stagePass(replanned, validation, unlink = false)
+          tx <- withinBudget(pass)
+        yield
+          (tx, replanned)
+    stagePass(planned, validation, unlink = true).flatMap: first =>
       if first.bytes.total <= budget then
-        Future.successful(first.tx)
+        Future.successful((first.tx, planned))
       else if first.bytes.unlinkedAny then
         first.tx.abort(TransactionTooLarge(first.bytes.total, budget))
-        stagePass(plan, validation, unlink = false).flatMap(withinBudget)
+        stagePass(planned, validation, unlink = false).flatMap: second =>
+          if second.bytes.total <= budget then Future.successful((second.tx, planned)) else durably(second)
       else
-        withinBudget(first)
+        durably(first)
 
   /** The transaction of a staging pass and what it counted */
   private case class Staged(tx: Transaction, bytes: StagedBytes)
@@ -185,6 +215,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     val created = plan.vertices.filter(_.change.created.isDefined).map(_.change.id)
     val newEdges = plan.edges.flatMap(_.change.created)
     val removedVertices = plan.vertices.flatMap(_.removal)
+    val durableVertices = plan.vertices.flatMap(_.durable)
     val removedEdges = plan.edges.flatMap(_.removal)
     def indexWrite(id: GraphId, index: Option[ReadIndexEntry], entry: IndexEntry) =
       IndexStaging.IndexWrite(id, entry, index.map(_.revision))
@@ -199,6 +230,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       _ = removedVertices.foreach(deleteVertex)
       _ = removedEdges.foreach(r => deleteOwned(r.props))
       _ <- sequentially(plan.vertices)(v => stageVertex(v, pointers, copyProps, unlink))
+      // A vertex removed durably keeps its objects, but loses its copies of the edges removed inline
+      _ <- sequentially(durableVertices)(d => stageDurableCopies(d, removedEdges, unlink))
       // A created id's entry holds its pointer; a removed id's that is not created again, a tombstone
       _ <- indexes.stageIdIndex(IndexKind.Vertex, plan.vertices.filter(_.writesIndex).map: v =>
         indexWrite(v.change.id, v.index,
@@ -208,13 +241,73 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId)))))
       _ <- indexes.stageLabels(IndexKind.VertexLabel, plan.vertexLabelHosts,
         plan.vertices.flatMap(v => v.change.created.map(l => (l, v.change.id, pointers(v.change.id)))),
-        removedVertices.map(r => (r.read.record.label, r.id)))
+        removedVertices.map(r => (r.read.record.label, r.id)) ++ durableVertices.map(d => (d.read.record.label, d.id)))
       // An edge's label tree entry holds its outgoing vertex's pointer
       _ <- indexes.stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts,
         newEdges.map(e => (e.label, e.id, pointers(e.outId))), removedEdges.map(r => (r.edge.label, r.edge.id)))
+      _ <- stageDurableRemovals(plan.register, durableVertices)
       _ <- indexes.stageReadsElsewhere()
       _ <- confirmTreeReads(plan.treeWrites)
     yield ()
+
+  /** Adds the vertices removed durably to the removal register, in one update, and enrols the cleanup task of each
+    * (`VertexCleanupTask`) under its fixed task id. Fails `TooManyRemovalsInProgress` when the register's entries
+    * would take more than its capacity
+    */
+  private def stageDurableRemovals(register: Option[RemovalRegister], durables: Vector[DurableRemoval])
+                                  (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
+    if durables.isEmpty then
+      Future.unit
+    else
+      val r = register.getOrElse(throw IllegalStateException("a durable removal was planned without the register"))
+      val entries = durables.map(d => RemovalEntry(d.read.pointer, token))
+      val adding = entries.map(e => RemovalRegister.entrySize(e.vertex)).sum
+      if r.contentSize + adding > capacity then
+        Future.failed(TooManyRemovalsInProgress(capacity))
+      else
+        RemovalRegister.stageAdd(r, entries*)
+        bytes.add(adding + StagedBytes.DeletionAllowance)
+        sequentially(durables): d =>
+          val state = VertexCleanupTask.initialState(db.uuid, d.read.pointer, token)
+          // The task's state object, allocated, and its entry in the system task tree
+          bytes.add(state.values.map(_.length.toLong + Limits.PairOverhead).sum + 2 * StagedBytes.DeletionAllowance)
+          // Aspen wraps its refusal (a client without the task's type, say) for its own retry loops: the commit
+          // reports the reason
+          enrol(tx, VertexCleanupTask.typeUUID, state, VertexCleanupTask.taskId(token, d.id)).recoverWith:
+            case StopRetrying(reason) => Future.failed(reason)
+        .map(_ => ())
+
+  /** Removes a vertex removed durably's copies of the edges removed inline (`removed`): from the vertex, or from the
+    * nodes of its lists holding them, as `stageVertex` removes copies
+    */
+  private def stageDurableCopies(d: DurableRemoval, removed: Vector[EdgeRemoval], unlink: Boolean)
+                                (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
+    val removeOut = removed.filter(_.edge.outId == d.id).map(_.edge.id).toSet
+    val removeIn = removed.filter(_.edge.inId == d.id).map(_.edge.id).toSet
+    def write(edges: EdgeSet): Unit =
+      val content = RecordCodec.encode(d.read.record.copy(edges = edges))
+      bytes.add(content.length)
+      tx.overwrite(d.read.pointer, d.read.state.revision, DataBuffer(content))
+    def listChange(head: Option[DataObjectPointer], nodes: Vector[ReadNode], remove: Set[GraphId]) =
+      if remove.isEmpty then Future.successful(None)
+      else stageList(head, nodes, Vector(), _ => None, remove, unlink)
+    if removeOut.isEmpty && removeIn.isEmpty then
+      Future.unit
+    else
+      (d.out, d.in) match
+        case (CopiesRead.Listed(outHead, outNodes), CopiesRead.Listed(inHead, inNodes)) =>
+          for
+            newOut <- listChange(outHead, outNodes, removeOut)
+            newIn <- listChange(inHead, inNodes, removeIn)
+          yield
+            if newOut.isDefined || newIn.isDefined then
+              val (out, in) = (newOut.getOrElse(outHead), newIn.getOrElse(inHead))
+              write(if out.isEmpty && in.isEmpty then EdgeSet.Embedded(Vector(), Vector())
+                    else EdgeSet.Overflow(out, in))
+        case (out, in) =>
+          write(EdgeSet.Embedded(out.copies.filterNot(c => removeOut.contains(c.edgeId)),
+            in.copies.filterNot(c => removeIn.contains(c.edgeId))))
+          Future.unit
 
   /** Deletes a removed vertex, its overflow nodes and what its properties hold, each at its revision as read */
   private def deleteVertex(r: VertexRemoval)(using Transaction, StagedBytes): Unit =
@@ -417,10 +510,15 @@ object CommitAttempt:
   /** `maxTransactionBytes` meaning the database's setting */
   val DatabaseBudget: Long = -1L
 
-  /** The most objects the removal of one vertex may touch (`AttemptPlanner.removalSize`): the vertex's objects, its
-    * edges' objects and index entries, and each neighbour's object holding a copy. Removing a vertex with more fails
-    * `VertexTooLargeToDelete` rather than building a transaction too large to commit (durable removal of such
-    * vertices is in Backlog.txt)
+  /** `removalCapacity` meaning the database's index node size */
+  val RegisterCapacity: Int = -1
+
+  /** Stages a task's enrolment in the transaction: its type, initial state and task id */
+  type EnrolTask = (Transaction, UUID, Map[Key, Array[Byte]], UUID) => Future[Unit]
+
+  /** The most objects the inline removal of one vertex may touch (`AttemptPlanner.removalSize`): the vertex's objects,
+    * its edges' objects and index entries, and each neighbour's object holding a copy. A vertex with more is removed
+    * durably rather than in a transaction too large to commit
     */
   val MaxObjectsPerRemoval: Int = 1000
 

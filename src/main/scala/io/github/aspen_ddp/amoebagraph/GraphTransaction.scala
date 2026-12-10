@@ -64,8 +64,13 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
 
   /** Removes the vertex and every edge it has at this point of the transaction: their copies in its neighbours, their
     * index entries, property trees and large values, and the vertex's own. The id may be used again, in this
-    * transaction too. `commit` fails `VertexTooLargeToDelete` if that would touch more objects than one transaction
-    * may (`CommitAttempt.MaxObjectsPerRemoval`)
+    * transaction too.
+    *
+    * A vertex whose removal would touch more objects than one transaction may (`CommitAttempt.MaxObjectsPerRemoval`),
+    * or write more than the byte budget (`DatabaseConfig.maxTransactionBytes`), is removed durably: the commit
+    * removes it from the indexes, and the edges this transaction names (they are removed with it), and an Aspen system
+    * task, run by the hosts, removes its other edges and its objects afterwards. Every read and commit treats those
+    * edges as absent from the commit on. Hosts need AmoebaGraph's jar to run the task
     */
   def removeVertex(id: GraphId): Unit =
     checkId(id)
@@ -109,9 +114,11 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     *  - `TooManyCollisions` when every attempt collided with other transactions: nothing was committed;
     *  - `CommitOutcomeUnknown` when an attempt's outcome was unknown and no later attempt settled it: the transaction
     *    may have committed;
-    *  - the domain errors of its writes: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`,
-    *    `VertexTooLargeToDelete` and `TransactionTooLarge` (it would stage more than
-    *    `DatabaseConfig.maxTransactionBytes`); nothing was committed.
+    *  - the domain errors of its writes: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` and `TransactionTooLarge`
+    *    (it would stage more than `DatabaseConfig.maxTransactionBytes`, even with every vertex it removes removed
+    *    durably); nothing was committed;
+    *  - `TooManyRemovalsInProgress` when it removes a vertex durably but too many durable removals are running: nothing
+    *    was committed, and the transaction may succeed once some have finished.
     */
   def commit(maxAttempts: Int = 10): Future[Unit] =
     val first = synchronized:

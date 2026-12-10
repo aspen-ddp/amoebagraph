@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.impl.{AmoebaGraphTypes, PropertyTreeRootManager}
+import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.AspenTypeProvider
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
@@ -19,3 +20,6 @@ class TypeProviderSuite extends AnyFunSuite with Matchers:
 
   test("clients register the same factories as the provider gives hosts"):
     GraphDatabase.typeFactories shouldBe new AmoebaGraphTypes().factories
+
+  test("the types include the durable task that cleans up a removed vertex"):
+    GraphDatabase.typeFactories should contain(VertexCleanupTask)

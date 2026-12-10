@@ -45,10 +45,10 @@ object RemovalRegister:
       val revisions = kvos.contents.map((k, vs) => DataObjectPointer(k.bytes).id -> vs.revision)
       RemovalRegister(pointer, kvos.revision, entries, revisions)
 
-  /** Adds an entry, requiring the object at `r.revision` (a pin) */
-  def stageAdd(r: RemovalRegister, entry: RemovalEntry)(using tx: Transaction): Unit =
+  /** Adds entries in one update, requiring the object at `r.revision` (a pin) */
+  def stageAdd(r: RemovalRegister, entries: RemovalEntry*)(using tx: Transaction): Unit =
     tx.update(r.pointer, Some(r.revision), None, Nil,
-      Insert(key(entry.vertex), uuid2byte(entry.token)) :: Nil)
+      entries.toList.map(e => Insert(key(e.vertex), uuid2byte(e.token))))
 
   /** Removes an entry, requiring the object at `r.revision` */
   def stageRemove(r: RemovalRegister, vertex: DataObjectPointer)(using tx: Transaction): Unit =

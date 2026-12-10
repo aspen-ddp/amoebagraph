@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue}
+import io.github.aspen_ddp.amoebagraph.impl.removal.{CleanupProgress, VertexCleanup}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer}
 
 import java.util.UUID
@@ -258,6 +259,24 @@ class VertexCleanupSuite extends GraphTestSuite:
       _ <- checkCleanedUp(db, v, token, owned)
     yield
       succeed
+
+  atest("a step for another removal's token is done at once and writes nothing"):
+    given ExecutionContext = executionContext
+    for
+      db <- graph()
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      before <- storedCopies(db, id("n1"))
+      progress <- VertexCleanup.step(db, v, UUID.randomUUID())
+      _ <- waitForTransactionsToComplete()
+      vLeft <- exists(v)
+      register <- db.reads.removals()
+      after <- storedCopies(db, id("n1"))
+    yield
+      progress shouldBe CleanupProgress.Done
+      vLeft shouldBe true
+      register.entries.values.map(_.token) shouldBe Iterable(token)
+      after shouldBe before
 
   atest("reused edge id"):
     given ExecutionContext = executionContext

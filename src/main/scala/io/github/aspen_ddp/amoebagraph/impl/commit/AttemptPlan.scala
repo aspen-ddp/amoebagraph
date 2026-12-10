@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Edge, GraphId}
-import io.github.aspen_ddp.amoebagraph.impl.{ReadEdge, ReadIndexEntry, ReadNode, ReadTree, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.impl.{ReadEdge, ReadIndexEntry, ReadNode, ReadTree, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{PropertyPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, StoredValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRefcount}
@@ -57,6 +57,16 @@ final case class VertexRemoval(read: ReadVertex, index: ReadIndexEntry, nodes: V
                                in: Vector[EdgeCopy], props: OwnedObjects):
   def id: GraphId = read.record.id
 
+/** A vertex's durable removal as planned: the vertex as read and its key's entry in the vertex index. The commit
+  * tombstones the entry, removes the vertex's label entry, adds the vertex to the removal register and enrols the task
+  * that removes its edges and then its objects (`VertexCleanupTask`). Its objects stay, but for its copies of the edges
+  * the transaction names, which it removes inline: `out` and `in` hold its copies as far as read for those
+  */
+final case class DurableRemoval(read: ReadVertex, index: ReadIndexEntry,
+                                out: CopiesRead = CopiesRead.Embedded(Vector()),
+                                in: CopiesRead = CopiesRead.Embedded(Vector())):
+  def id: GraphId = read.record.id
+
 /** An edge's removal as planned: the edge, its key's entry in the edge index, and what its properties hold, which
   * both copies share and which are deleted once
   */
@@ -68,10 +78,12 @@ final case class EdgeRemoval(edge: Edge, index: ReadIndexEntry, props: OwnedObje
   * @param index the vertex's entry in the vertex index as read, a tombstone included, when the change writes it (it
   *              creates or removes the vertex)
   * @param out its outgoing copies as read; the same form as `in`. None for a vertex the change creates or removes
-  * @param removal the vertex as read, when the change removes it
+  * @param removal the vertex as read, when the change removes it inline: with its objects and edges
+  * @param durable the vertex as read, when the change removes it durably
   */
 final case class VertexPlan(change: VertexChange, read: Option[ReadVertex], index: Option[ReadIndexEntry],
-                            props: PropertiesPlan, out: CopiesRead, in: CopiesRead, removal: Option[VertexRemoval]):
+                            props: PropertiesPlan, out: CopiesRead, in: CopiesRead, removal: Option[VertexRemoval],
+                            durable: Option[DurableRemoval] = None):
   /** The vertex as read, unless the transaction creates or removes it */
   def existing: Option[ReadVertex] =
     if change.created.isDefined || change.removesExisting then None else read
@@ -117,10 +129,12 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
   *
   * @param vertexLabelHosts the host of each label of a new or removed vertex, None for a label not used yet
   * @param edgeLabelHosts the same for each label of a new or removed edge
+  * @param register the removal register as read, when a vertex is removed durably
   */
 final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePlan],
                              vertexLabelHosts: Map[String, Option[KeyValueObjectPointer]],
-                             edgeLabelHosts: Map[String, Option[KeyValueObjectPointer]]):
+                             edgeLabelHosts: Map[String, Option[KeyValueObjectPointer]],
+                             register: Option[RemovalRegister] = None):
   /** Whether any object that exists is written. Exact: the commit's pin depends on it */
   def writesExisting: Boolean = vertices.exists(_.writesExisting) || edges.exists(_.writesExisting)
 
@@ -128,4 +142,4 @@ final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePla
   def treeWrites: Vector[PropertiesPlan] = (vertices.map(_.props) ++ edges.map(_.props)).filter(_.writesTree)
 
 /** The attempt found it raced another transaction: a fresh attempt may commit */
-private[impl] final class Collided(reason: String) extends Exception(reason) with NoStackTrace
+private[amoebagraph] final class Collided(reason: String) extends Exception(reason) with NoStackTrace

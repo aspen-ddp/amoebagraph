@@ -35,6 +35,9 @@ final class ReadSet:
   /** The property trees read empty: each one's host, and the revision of the host's root key as read */
   def emptyTrees: Map[ObjectId, (KeyValueObjectPointer, ObjectRevision)] = synchronized(emptyTreeRevisions)
 
+  /** Whether nothing was read */
+  def isEmpty: Boolean = synchronized(objectRevisions.isEmpty && keyRevisions.isEmpty && emptyTreeRevisions.isEmpty)
+
   def recordObject(pointer: ObjectPointer, revision: ObjectRevision): Unit = synchronized:
     if !objectRevisions.contains(pointer.id) then
       objectRevisions += pointer.id -> (pointer, revision)

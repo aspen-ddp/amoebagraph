@@ -54,7 +54,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       else Future.successful(Recognition.Result.Remaining(ops, Set()))
     val attempt = recognised.flatMap:
       case Recognition.Result.Committed => Future.unit
-      case Recognition.Result.Remaining(left, _) if left.isEmpty => Future.unit
+      // Every removal taken as applied: the earlier attempt's own commit may have changed what was read
+      case Recognition.Result.Remaining(left, _) if left.isEmpty && mayHaveCommitted => Future.unit
+      // Nothing to write, nothing read: nothing to check either
+      case Recognition.Result.Remaining(left, _) if left.isEmpty && readSet.isEmpty => Future.unit
       case Recognition.Result.Remaining(left, applied) =>
         val validation = new ReadValidation(db, readSet, mayHaveCommitted, applied)
         for
@@ -93,11 +96,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   private def commit(plan: AttemptPlan, validation: ReadValidation): Future[Unit] =
     val tx = client.newTransaction()
     val staged = Future.delegate(stage(plan, IndexStaging(db, validation))(using tx)).flatMap: _ =>
-      // Operations that change nothing (removing an absent key) stage nothing, and there is nothing to commit
-      if tx.isEmpty then Future.successful(false)
-      else
-        val writtenTrees = plan.treeWrites.flatMap(_.existing).collect { case PropertySet.Tree(h) => h.id }.toSet
-        validation.validateObjects(writtenTrees)(using tx).map(_ => true)
+      val writtenTrees = plan.treeWrites.flatMap(_.existing).collect { case PropertySet.Tree(h) => h.id }.toSet
+      // Operations that change nothing (removing an absent key), or none at all, still check what was read: the
+      // transaction then holds the checks alone. With nothing read either, there is nothing to commit
+      validation.validateObjects(writtenTrees)(using tx).map(_ => !tx.isEmpty)
     // As AspenClient.transact: only a failure while staging aborts
     staged.failed.foreach(err => tx.abort(err))
     staged.flatMap: nonEmpty =>
@@ -114,7 +116,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // overwrites the tombstone at the key's revision as read, which pins it. (The allocation of each new vertex is
         // no argument once objects are deleted.) Tombstones may go only past Aspen's transaction horizon: see
         // Backlog.txt, "Sweeping index tombstones". The checks of the read set (shared locks, key requirements) are
-        // no pin, and write nothing: one whose operations write nothing replays harmlessly
+        // no pin, and write nothing: one whose operations write nothing, a transaction that only read included,
+        // replays harmlessly
         if !plan.writesExisting then
           tx.replaySafe("only creates vertices and edges between them, each id inserted into the vertex or edge " +
             "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again. Read " +

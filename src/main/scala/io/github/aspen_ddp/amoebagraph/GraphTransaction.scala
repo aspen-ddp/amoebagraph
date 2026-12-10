@@ -98,8 +98,19 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     checkId(id)
     buffer(Operation.RemoveEdge(id))
 
-  /** Commits every buffered write, retrying collisions with other transactions up to `maxAttempts` attempts in all.
-    * A transaction commits once: a second call fails `IllegalStateException`, whatever the first's outcome
+  /** Commits every buffered write, and checks that what the transaction read is still current, as one Aspen
+    * transaction, retrying collisions with other transactions up to `maxAttempts` attempts in all. A transaction that
+    * only read commits an Aspen transaction of those checks alone; one that neither read nor wrote commits nothing.
+    * A transaction commits once: a second call fails `IllegalStateException`, whatever the first's outcome.
+    *
+    * Fails with:
+    *  - `ReadConflict` when something the transaction read changed: nothing was committed, and the transaction's logic
+    *    can run again in a new transaction (`GraphDatabase.withRetries` does);
+    *  - `TooManyCollisions` when every attempt collided with other transactions: nothing was committed;
+    *  - `CommitOutcomeUnknown` when an attempt's outcome was unknown and no later attempt settled it: the transaction
+    *    may have committed;
+    *  - the domain errors of its writes: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` and
+    *    `VertexTooLargeToDelete`; nothing was committed.
     */
   def commit(maxAttempts: Int = 10): Future[Unit] =
     val first = synchronized:
@@ -109,7 +120,7 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     val toCommit = buffered
     if !first then
       Future.failed(IllegalStateException("commit was already called on this transaction"))
-    else if toCommit.isEmpty then
+    else if toCommit.isEmpty && readSet.isEmpty then
       Future.unit
     else
       CommitLoop.run(maxAttempts, CommitLoop.defaultBackoff,

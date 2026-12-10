@@ -389,6 +389,41 @@ class ConcurrencySuite extends GraphTestSuite:
       inUse shouldBe a[CommitOutcomeUnknown]
       fresh shouldBe a[EdgeNotFound]
 
+  atest("a transaction that only reads fails ReadConflict at commit when what it read changed"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person", Map("p" -> str("1"))))
+      unchanged = db.newTransaction()
+      _ <- unchanged.vertexProperty(id("a"), "p")
+      _ <- unchanged.commit()
+      changed = db.newTransaction()
+      _ <- changed.vertexProperty(id("a"), "p")
+      absent = db.newTransaction()
+      _ <- absent.getVertex(id("b"))
+      _ <- commit(db): tx =>
+        tx.setVertexProperty(id("a"), "p", str("2"))
+        tx.addVertex(id("b"), "person")
+      err <- changed.commit().failed
+      absentErr <- absent.commit().failed
+    yield
+      err shouldBe a[ReadConflict]
+      absentErr shouldBe a[ReadConflict]
+
+  atest("a transaction whose writes change nothing still fails ReadConflict when what it read changed"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person", Map("p" -> str("1"))))
+      tx = db.newTransaction()
+      _ <- tx.vertexProperty(id("a"), "p")
+      // Removing a key the vertex does not hold stages nothing
+      _ = tx.removeVertexProperty(id("a"), "absent")
+      _ <- commit(db)(_.setVertexProperty(id("a"), "p", str("2")))
+      err <- tx.commit().failed
+    yield
+      err shouldBe a[ReadConflict]
+
   atest("removing a vertex whose property tree is empty, racing the tree's first insert, orphans nothing"):
     given ExecutionContext = executionContext
     val attempts = AtomicInteger()

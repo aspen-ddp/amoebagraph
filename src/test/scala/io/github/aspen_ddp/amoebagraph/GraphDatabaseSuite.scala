@@ -42,6 +42,30 @@ class GraphDatabaseSuite extends GraphTestSuite:
       err shouldBe a[DatabaseNameInUse]
       loaded.uuid should be(first.uuid)
 
+  atest("two creates of one name at once: one wins, the other fails DatabaseNameInUse"):
+    given ExecutionContext = executionContext
+    // Started together, both pass the name check before either commits: the loser fails at commit
+    val creates = List.fill(2)(GraphDatabase.create(client, "g", defaultConfig).transform(scala.util.Success(_)))
+    for
+      results <- Future.sequence(creates)
+      _ <- waitForTransactionsToComplete()
+      loaded <- GraphDatabase.load(client, "g")
+    yield
+      val winners = results.collect { case scala.util.Success(db) => db }
+      val errors = results.collect { case scala.util.Failure(e) => e }
+      winners.map(_.uuid) should be(List(loaded.uuid))
+      errors.size should be(1)
+      errors.head shouldBe a[DatabaseNameInUse]
+
+  atest("two creates of different names at once both succeed"):
+    given ExecutionContext = executionContext
+    // Both names go into the same registry node: the create that loses it aborts and tries again
+    for
+      created <- Future.sequence(List("g1", "g2").map(GraphDatabase.create(client, _, defaultConfig)))
+      loaded <- Future.sequence(List("g1", "g2").map(GraphDatabase.load(client, _)))
+    yield
+      loaded.map(_.uuid) should be(created.map(_.uuid))
+
   atest("loading an unknown name fails NoSuchDatabase"):
     given ExecutionContext = executionContext
     for

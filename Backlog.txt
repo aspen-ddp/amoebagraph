@@ -4,15 +4,6 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Concurrent creation of one database name
-  GraphDatabase.create
-  Two processes creating a database under the same name at once both pass the name check; the registry insert of the
-  loser fails at commit, and create reports Aspen's raw error rather than DatabaseNameInUse.
-  Notes:
-  - Map the losing commit's failure (an abort on the registry key) to DatabaseNameInUse after re-reading the registry:
-    the name now held by another UUID.
-  - Check what becomes of the losing transaction's allocations (the index hosts and the root object) once it aborts.
-
 Cleanup against a node rewritten faster than a read and a commit
   The durable removal's cleanup (impl/removal/CleanupBatch.commitApart, VertexCleanupTask.apartAfter)
   After a race a cleanup step removes each neighbour's copies in a small transaction of its own, re-reading the

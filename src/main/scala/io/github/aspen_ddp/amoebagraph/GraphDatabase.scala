@@ -5,7 +5,7 @@ import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, N
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
 import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, LabelSweep, TombstoneSweep}
-import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
@@ -14,6 +14,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
+import scala.util.{Failure, Success}
 
 /** A graph database, registered by name in Aspen.
   *
@@ -163,6 +164,9 @@ object GraphDatabase:
   /** The Aspen registry namespace database names are registered in */
   val RegistryNamespace = "amoebagraph"
 
+  /** The most attempts `create` makes when its transaction aborts */
+  private val CreateAttempts = 5
+
   /** AmoebaGraph's types, which every AspenClient used with a database must register (its `userTypeFactories`). Hosts
     * load the same list from AmoebaGraph's jar (`impl.AmoebaGraphTypes`)
     */
@@ -171,7 +175,8 @@ object GraphDatabase:
   private[amoebagraph] def vertex(rv: ReadVertex): Vertex = Vertex(rv.record.id, rv.record.label)
 
   /** Creates a database named `name`. Fails `InvalidConfig`, before anything is allocated, if the allocators cannot
-    * hold what `config` asks for, and `DatabaseNameInUse` if the name is taken.
+    * hold what `config` asks for, and `DatabaseNameInUse` if the name is taken, by another create racing this one
+    * included.
     *
     * The database keeps the configuration with the allocators' limits applied, as `Limits` computes it.
     */
@@ -180,9 +185,7 @@ object GraphDatabase:
 
     val uuid = UUID.randomUUID()
 
-    // A single attempt, as AmoebaFS creates a filesystem: a retry would strand the previous attempt's allocations, and
-    // the failure most likely here, a name already taken, is not one a retry could fix. The name, the objects and the
-    // root's registration commit together, so no name resolves to nothing.
+    // The name, the objects and the root's registration commit together, so no name resolves to nothing
     def createAll(indexAllocator: ObjectAllocator, limits: Limits)
         : Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer)] =
       client.transact: t =>
@@ -202,16 +205,29 @@ object GraphDatabase:
           _ <- client.prepareRegisterObject(uuid, rootPointer)
         yield
           (hosts, register)
+
+    // An aborted attempt left nothing behind (its allocations are never applied), so it is tried again: most often it
+    // lost the registry node to another registration, of this name (the next attempt's name check then fails
+    // DatabaseNameInUse) or of another. An attempt of unknown outcome is not tried again, as it may still commit and
+    // a second would strand its allocations: the registry says whether it committed, or another create took the name.
+    def attempt(n: Int, limits: Limits, indexAllocator: ObjectAllocator, nodeAllocator: ObjectAllocator)
+        : Future[GraphDatabase] =
+      createAll(indexAllocator, limits).map: (hosts, register) =>
+        new GraphDatabase(client, uuid, limits.config, limits,
+          new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator, register)
       .recoverWith:
         case _: KeyAlreadyExists => Future.failed(new DatabaseNameInUse(name))
+        case _: TransactionAborted if n < CreateAttempts =>
+          CommitLoop.delay(CommitLoop.defaultBackoff(n)).flatMap: _ =>
+            attempt(n + 1, limits, indexAllocator, nodeAllocator)
+        case err: TransactionOutcomeUnknown =>
+          client.getRegisteredId(RegistryNamespace, name).transformWith:
+            case Success(registered) if registered == uuid => loadByUuid(client, uuid)
+            case Success(_) => Future.failed(new DatabaseNameInUse(name))
+            case Failure(_) => Future.failed(err)
 
-    for
-      (limits, indexAllocator, nodeAllocator) <- open(client, config)
-      (hosts, register) <- createAll(indexAllocator, limits)
-    yield
-      new GraphDatabase(client, uuid, limits.config, limits,
-        new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator,
-        register)
+    open(client, config).flatMap: (limits, indexAllocator, nodeAllocator) =>
+      attempt(1, limits, indexAllocator, nodeAllocator)
 
   /** Loads the database named `name`. Fails `NoSuchDatabase` if there is none */
   def load(client: AspenClient, name: String): Future[GraphDatabase] =

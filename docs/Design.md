@@ -25,6 +25,13 @@ its UUID, its configuration (`DatabaseConfig`, fixed at creation), pointers to t
 register. Two allocators are configured: an index allocator (root, index trees, label hosts, register) and a node
 allocator (vertices, overflow nodes, property trees, large values).
 
+A create is one Aspen transaction: the name's registry entry, the index hosts, the register and the root, so no name
+resolves to nothing. The registry insert requires the revision of the registry node it goes into, so of two creates
+racing for one node only one commits. The other aborts, its allocations never applied, and is tried again (up to 5
+attempts): its name check then fails `DatabaseNameInUse` when the winner took the same name. An attempt of unknown
+outcome is not retried, as it may still commit; the registry then says whether it did, or whether another create holds
+the name (`DatabaseNameInUse`).
+
 ### Vertices
 
 A vertex is one DataObject holding a protobuf record: id, label, the creating transaction's token, its properties and

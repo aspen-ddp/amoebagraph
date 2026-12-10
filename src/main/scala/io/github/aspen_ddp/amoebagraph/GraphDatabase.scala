@@ -105,10 +105,11 @@ class GraphDatabase(val client: AspenClient,
   /** Sweeps the vertex and edge indexes once, deleting every tombstone at least `minAge` old, by `now` (millis), that
     * no removal in progress holds, `batchSize` at a time with `batchPause` between batches; then the vertex and edge
     * label indexes, deleting each label whose tree is empty with its host and index entry, one label per transaction
-    * with `batchPause` after each. Meant for the command line; a tombstone or an empty label a commit or a create
-    * races is left to a later sweep. Fails `IllegalArgumentException`, reading
-    * nothing, when `minAge` is below the floor of the default transaction horizon
-    * (`TombstoneCleanupSettings.floor`), when `batchSize` is below 1 or `batchPause` negative
+    * with `batchPause` after each deletion that committed or raced. Meant for the command line; a tombstone or an
+    * empty label a commit or a create races is left to a later sweep. The tombstone pass's counts are logged, at info,
+    * before the label pass, which may fail. Fails `IllegalArgumentException`, reading nothing, when `minAge` is below
+    * the floor of the default transaction horizon (`TombstoneCleanupSettings.floor`), when `batchSize` is below 1 or
+    * `batchPause` negative
     */
   def sweepTombstones(minAge: FiniteDuration = 1.hour,
                       batchSize: Int = 100,
@@ -122,11 +123,8 @@ class GraphDatabase(val client: AspenClient,
     else if batchPause < Duration.Zero then
       Future.failed(IllegalArgumentException(s"batchPause $batchPause is negative"))
     else
-      for
-        tombstones <- TombstoneSweep.run(this, minAge, batchSize, batchPause, now)
-        labels <- LabelSweep.run(this, batchPause)
-      yield
-        tombstones + labels
+      TombstoneSweep.run(this, minAge, batchSize, batchPause, now)
+        .flatMap(LabelSweep.runAfterTombstones(this, _, batchPause))
 
   /** Starts deleting the index tombstones once they are safe to delete (`TombstoneCleanupSettings`): those this
     * instance's commits write, `queueDelay` after each commit, and the rest by a sweep about every `sweepInterval`.

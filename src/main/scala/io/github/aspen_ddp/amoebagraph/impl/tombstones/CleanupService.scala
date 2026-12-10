@@ -76,11 +76,8 @@ private[amoebagraph] class CleanupService(db: GraphDatabase, settings: Tombstone
     if first then onStop()
 
   def sweepNow(): Future[SweepReport] =
-    for
-      tombstones <- TombstoneSweep.run(db, settings.sweepMinAge, settings.batchSize, settings.batchPause, now)
-      labels <- LabelSweep.run(db, settings.batchPause)
-    yield
-      tombstones + labels
+    TombstoneSweep.run(db, settings.sweepMinAge, settings.batchSize, settings.batchPause, now)
+      .flatMap(LabelSweep.runAfterTombstones(db, _, settings.batchPause))
 
   def queued: Int = queue.size
 

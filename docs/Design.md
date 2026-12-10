@@ -181,21 +181,32 @@ the keys examined, the tombstones among them, the deleted and the skipped, and t
 #### Deleting empty label trees
 
 After the tombstones, each sweep walks the vertex label index, then the edge label index, and deletes each label whose
-tree is empty (`impl/tombstones/LabelSweep`, `LabelDeletion`), one label at a time. For each label key it reads (host
-H at revision R) it walks the tree's entries up to the first; a label holding one is kept, at the cost of a node read
-or so. A tree that looks empty has its nodes read (at most 1000 objects with the host; a larger one is skipped), then
-one Aspen transaction:
+tree is empty (`impl/tombstones/LabelSweep`, `LabelDeletion`), one label at a time. For each label key it reads (its
+value names the tree's host H; R is the key's revision) it walks the tree's entries up to the first; a label holding one
+is kept, at the cost of a node read or so. A tree that looks empty has its nodes read (at most 1000 objects with the
+host; a larger one is skipped, logged at info, on every sweep until it is smaller), then one Aspen transaction:
 
-- deletes the label key at revision R, so no commit that read the label before it, and requires the key, commits after
-  it;
+- deletes the label key at its revision R, so no commit that read the label before it, and requires the key, commits
+  after it;
 - requires the tree empty (`prepareRequireEmpty`: an empty `FullContentLock` on every tier-0 node, read afresh), which
   an insert committed or in flight fails. An entry that arrived since the read keeps the label: nothing is deleted;
-- deletes every node of the tree, the tier-0 nodes alongside their lock, and H at its revision.
+- deletes every node of the tree, the tier-0 nodes alongside their lock, and H at H's own revision and its root key's
+  revision, both as read.
 
 The key's deletion is the pin; nothing is allocated. A deletion that races (the key, the host or a node changed, an
-unknown outcome) is dropped and counted skipped; a later sweep tries again. Each deletion attempted is followed by the
-batch pause. A sweep reports the label keys read and the label trees deleted and skipped; a failure to walk a label
-index ends it.
+unknown outcome) is dropped and counted skipped; a later sweep tries again. A deletion that committed or raced
+(`Deleted` or `Raced`) is followed by the batch pause; a label found holding an entry, or too large, is not. A sweep
+reports the label keys read and the label trees deleted and skipped; a failure to walk a label index ends it. The
+tombstone pass's counts are logged, at info, before the label pass starts, so a label pass that fails does not lose
+them.
+
+A tree may be deleted while finalization actions of earlier writes to it (splits, joins, tail removals) are still
+pending, as when its label was emptied just before the sweep. Those actions carry the tree's root manager, and label
+trees use AmoebaGraph's `LabelTreeRootManager` (as property trees use `PropertyTreeRootManager`, both following Aspen's
+`KVObjectRootManager`): on their read paths a host proven deleted reads as an empty tree, so the pending actions
+complete without doing anything instead of retrying forever; writes and `readStoredRoot` still fail on it. Actions
+persisted before label trees used it carry `KVObjectRootManager` and are not covered: one of them pending on a tree
+the sweep deletes retries forever, and its hosts never forget the transaction.
 
 ## Key trade-offs
 
@@ -208,6 +219,7 @@ index ends it.
 | Optimistic validation with replay of blind writes | No locks; writes to unread objects retry automatically | Hot objects collide; bounded attempts end in `TooManyCollisions` |
 | Tombstones in the id indexes | Create-only commits stay replay-safe without pins | A tombstone lives until the queue or a sweep deletes it, and a process that does not run the cleanup leaves its own to the sweeps of others |
 | Durable removal of large vertices through a host task | Any vertex can be removed; the commit stays small | Cleanup is asynchronous; hosts need the jar; any transaction that read edges conflicts while a removal starts or ends |
+| Commits into an existing label tree require its label key | A label's empty tree can be deleted (by the sweep) without losing a racing insert | Every commit adding or removing a labelled vertex or edge in an existing label tree also stages a requirement on the label index node holding the label key; requirements are per key, so writers of one label do not collide |
 | One register object for removals in progress | One small extra read per edge scan | Bounded capacity; register changes conflict with every edge-reading transaction |
 | Configuration fixed at creation | Stored objects always match the limits | Limits can't be tuned later |
 
@@ -247,7 +259,7 @@ index ends it.
 ## Operational requirements
 
 - Every client registers `GraphDatabase.typeFactories`; every Aspen host loads AmoebaGraph's jar, or durable removals
-  and property-tree finalization actions never run.
+  and property-tree and label-tree finalization actions never run.
 - `maxTransactionBytes` must stay below what the cluster's smallest CRL accepts (half a CRL stream), and at least two
   object limits plus four index nodes.
 - At least one frontend per database starts `startTombstoneCleanup`, or tombstones stay until someone runs the

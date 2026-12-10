@@ -136,6 +136,26 @@ class LabelDeletionSuite extends GraphTestSuite:
       second should be (LabelDeletion.Outcome.Raced)
       found should be (Set(id("d")))
 
+  atest("a stale label state, only the key deleted since and the tree kept, is a race that deletes nothing"):
+    given ExecutionContext = executionContext
+    for
+      db <- emptiedTemp()
+      state <- stateOf(db, "temp")
+      treeNodes <- nodes(db, host(state))
+      // Only the label key goes: the host and nodes stay, so only the key's deletion at its revision fails
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        db.indexes.tree(IndexKind.VertexLabel)
+          .flatMap(_.prepareUpdates(Nil, Nil, deletesAtRevision = List(Key("temp") -> state.revision)))
+      _ <- waitForTransactionsToComplete()
+      outcome <- deleteIfEmpty(db, "temp", state)
+      hostDeleted <- deleted(host(state))
+      nodesDeleted <- Future.sequence(treeNodes.map(deleted))
+    yield
+      outcome should be (LabelDeletion.Outcome.Raced)
+      hostDeleted should be (false)
+      nodesDeleted.exists(identity) should be (false)
+
   atest("a label walk that finds its host deleted yields nothing"):
     given ExecutionContext = executionContext
     for

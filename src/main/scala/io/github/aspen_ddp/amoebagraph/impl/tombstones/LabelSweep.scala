@@ -8,6 +8,7 @@ import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.util.LogRateLimit
 import scribe.Logging
 
+import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
@@ -18,11 +19,22 @@ import scala.util.{Failure, Success}
   * Each index is walked key by key (`ResumableWalk`), one label at a time, never concurrently. A deletion that
   * attempted a transaction (`Deleted` or `Raced`) is followed by a pause of `batchPause`, so the pass stays out of the
   * way of commits; a label found holding an entry costs a read or so and no pause. A label raced or too large is left
-  * to a later sweep. Only a failure to walk an index ends the pass.
+  * to a later sweep; one too large is logged, rate-limited, at info. Only a failure to walk an index ends the pass.
   */
 object LabelSweep extends Logging:
 
   private val failureLog = LogRateLimit(TombstoneSweep.FailureLogPeriod.toMillis)
+
+  private val tooLargeLog = LogRateLimit(TombstoneSweep.FailureLogPeriod.toMillis)
+
+  /** The label pass of a sweep whose tombstone pass reported `tombstones`, which is logged first, at info, so that an
+    * operator keeps it should this pass fail. The two reports summed
+    */
+  def runAfterTombstones(db: GraphDatabase, tombstones: SweepReport, batchPause: FiniteDuration)
+                        (using ExecutionContext): Future[SweepReport] =
+    logger.info(s"The tombstone sweep of database ${db.uuid} examined ${tombstones.examined} index keys, " +
+      s"${tombstones.tombstones} tombstones among them: ${tombstones.deleted} deleted, ${tombstones.skipped} skipped")
+    run(db, batchPause).map(tombstones + _)
 
   /** Sweeps the vertex label index, then the edge label index. Fails, logged at warn, when an index cannot be walked */
   def run(db: GraphDatabase, batchPause: FiniteDuration): Future[SweepReport] =
@@ -51,6 +63,10 @@ object LabelSweep extends Logging:
           report = report.copy(labelsSkipped = report.labelsSkipped + 1)
           CommitLoop.delay(batchPause)
         case Success(LabelDeletion.Outcome.TooLarge) =>
+          tooLargeLog.admit().foreach: held =>
+            logger.info(s"The empty $kind tree of label ${String(key.bytes, UTF_8)} has more than " +
+              s"${LabelDeletion.MaxObjects} objects: it is skipped on every sweep until it is smaller" +
+              LogRateLimit.heldText(held))
           report = report.copy(labelsSkipped = report.labelsSkipped + 1)
           Future.unit
         case Success(LabelDeletion.Outcome.NotEmpty) =>

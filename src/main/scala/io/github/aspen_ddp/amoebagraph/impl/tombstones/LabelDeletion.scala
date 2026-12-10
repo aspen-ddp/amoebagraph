@@ -119,6 +119,7 @@ object LabelDeletion:
         index <- db.indexes.tree(kind)
         _ <- index.prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> keyRevision))
         tree <- db.indexes.labelTree(host)
+        // A label tree always has a root node (its host is created holding entries): the lock path always applies
         empty <- tree.prepareRequireEmpty()
       yield
         if !empty then

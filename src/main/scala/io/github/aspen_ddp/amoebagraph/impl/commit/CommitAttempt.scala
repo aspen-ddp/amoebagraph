@@ -8,7 +8,7 @@ import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEnt
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -29,12 +29,14 @@ import scala.concurrent.{ExecutionContext, Future}
   * @param maxObjectsPerRemoval the most objects the removal of one vertex may touch; above it the removal fails
   *                             `VertexTooLargeToDelete` (`AttemptPlanner.removalSize`). Tests lower it
   * @param readSet what the graph transaction's own reads saw
+  * @param beforeCommit run once the attempt is staged and validated, just before it commits; for tests
   */
 class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
                     afterPlan: () => Future[Unit] = () => Future.unit,
                     afterEdgeReads: () => Future[Unit] = () => Future.unit,
                     maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval,
-                    readSet: ReadSet = ReadSet()):
+                    readSet: ReadSet = ReadSet(),
+                    beforeCommit: () => Future[Unit] = () => Future.unit):
 
   private val client = db.client
   private val reads = db.reads
@@ -87,7 +89,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     val staged = Future.delegate(stage(plan, IndexStaging(db, validation))(using tx)).flatMap: _ =>
       // Operations that change nothing (removing an absent key) stage nothing, and there is nothing to commit
       if tx.isEmpty then Future.successful(false)
-      else validation.validateObjects()(using tx).map(_ => true)
+      else
+        val writtenTrees = plan.treeWrites.flatMap(_.existing).collect { case PropertySet.Tree(h) => h.id }.toSet
+        validation.validateObjects(writtenTrees)(using tx).map(_ => true)
     // As AspenClient.transact: only a failure while staging aborts
     staged.failed.foreach(err => tx.abort(err))
     staged.flatMap: nonEmpty =>
@@ -109,7 +113,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           tx.replaySafe("only creates vertices and edges between them, each id inserted into the vertex or edge " +
             "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again. Read " +
             "checks write nothing")
-        tx.commit().map(_ => ())
+        beforeCommit().flatMap(_ => tx.commit()).map(_ => ())
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
 
@@ -156,7 +160,12 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   /** Deletes a property tree's host and nodes at their revisions as read, and the large values */
   private def deleteOwned(owned: OwnedObjects)(using Transaction): Unit =
-    owned.tree.foreach(t => (t.host +: t.nodes).foreach(o => Allocation.deleteAt(o.pointer, o.revision, o.refcount)))
+    owned.tree.foreach: t =>
+      t.host.pointer match
+        case host: KeyValueObjectPointer =>
+          Allocation.deleteTreeHost(host, t.host.revision, t.rootRevision, t.host.refcount)
+        case other => throw IllegalStateException(s"a property tree's host is not a KeyValue object: $other")
+      t.nodes.foreach(o => Allocation.deleteAt(o.pointer, o.revision, o.refcount))
     owned.large.foreach((ptr, refcount) => Allocation.delete(ptr, refcount))
 
   /** Writes the vertex once with every change of the transaction to it: its properties, the copies of edges added to

@@ -121,26 +121,32 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
 
   /** Checks each object read, after everything else is staged: an object at a revision other than the one read fails
     * `ReadConflict`, as does one deleted since; one the transaction does not update gets a shared lock at its revision.
-    * The root key of each property tree read empty is checked alike, with a requirement-only update of its host
+    * The root key of each property tree read empty is checked alike, with a requirement-only update of its host. A
+    * host the transaction updates needs none: every update of a host requires its root key at the revision the
+    * attempt read (a root manager's root change, `Allocation.deleteTreeHost`), which equals the caller's.
+    *
+    * @param writtenTrees the hosts of the property trees the attempt writes into. After an unknown outcome, a tree
+    *                     read empty that one of them has since filled may be the earlier attempt's own write
     */
-  def validateObjects()(using tx: Transaction): Future[Unit] =
+  def validateObjects(writtenTrees: Set[ObjectId] = Set())(using tx: Transaction): Future[Unit] =
     val objects = readSet.objects.values.toVector
     val trees = readSet.emptyTrees.values.toVector
     for
       objectsNow <- Future.sequence(objects.map((ptr, rev) => ReadValidation.currentRevision(db, ptr)))
       treesNow <- Future.sequence(trees.map((host, _) => ReadValidation.rootRevision(db, host)))
     yield
-      def check(ptr: ObjectPointer, rev: ObjectRevision, now: Option[ObjectRevision])(lock: => Unit): Unit =
+      def check(ptr: ObjectPointer, rev: ObjectRevision, now: Option[ObjectRevision], written: Boolean)
+               (lock: => Unit): Unit =
         if now.contains(rev) then
           if !tx.updates(ptr) then lock
-        else if !(tolerateWritten && tx.updates(ptr)) then
+        else if !(tolerateWritten && written) then
           throw ReadConflict()
       objects.zip(objectsNow).foreach:
-        case ((ptr, rev), now) => check(ptr, rev, now)(tx.sharedLockRevision(ptr, rev))
+        case ((ptr, rev), now) => check(ptr, rev, now, tx.updates(ptr))(tx.sharedLockRevision(ptr, rev))
       trees.zip(treesNow).foreach:
         case ((host, rev), now) =>
-          check(host, rev, now)(tx.update(host, None, None, KeyValueUpdate.KeyRevision(Indexes.RootKey, rev) :: Nil,
-            Nil))
+          check(host, rev, now, tx.updates(host) || writtenTrees.contains(host.id)):
+            tx.update(host, None, None, KeyValueUpdate.KeyRevision(Indexes.RootKey, rev) :: Nil, Nil)
 
 private[commit] object ReadValidation:
 

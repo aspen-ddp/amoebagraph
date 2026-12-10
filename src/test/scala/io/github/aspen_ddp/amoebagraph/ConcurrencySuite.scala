@@ -7,7 +7,7 @@ import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttemp
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, PropertySet, RecordCodec}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision}
 
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -369,3 +369,66 @@ class ConcurrencySuite extends GraphTestSuite:
       q should be(None)
       retried shouldBe a[CommitOutcomeUnknown]
       runs.get should be(1)
+
+  atest("removing a vertex whose property tree is empty, racing the tree's first insert, orphans nothing"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    @volatile var leaf: Option[ObjectPointer] = None
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person"))
+      host <- withEmptyTree(db, id("a"))
+      // The tree's first insert lands between the removal's plan, which read the tree empty, and its staging
+      race = once:
+        commit(db)(_.setVertexProperty(id("a"), "k", str("v")))
+          .flatMap(_ => db.reads.treeLeaves(host)).map(found => leaf = found._2.headOption.map(_.pointer))
+      _ <- CommitLoop.run(10, _ => Duration.Zero, may =>
+        attempts.incrementAndGet()
+        new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), UUID.randomUUID(), may, race).run())
+      _ <- waitForTransactionsToComplete()
+      vertex <- db.getVertex(id("a"))
+      hostNow <- db.client.readMetadataOptional(host)
+      leafNow <- db.client.readMetadataOptional(leaf.get)
+    yield
+      attempts.get should be(2)
+      vertex should be(None)
+      hostNow should be(None)
+      leafNow should be(None)
+
+  atest("a key read absent from an empty tree whose vertex is removed fails ReadConflict when a first insert races"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person"))
+      _ <- withEmptyTree(db, id("a"))
+      tx = db.newTransaction()
+      absent <- tx.vertexProperty(id("a"), "k")
+      // The first insert lands after the attempt's validation, just before it commits
+      race = once(commit(db)(_.setVertexProperty(id("a"), "k", str("v"))))
+      err <- CommitLoop.run(10, _ => Duration.Zero, may =>
+        new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), tx.token, may, readSet = tx.readSet,
+          beforeCommit = race).run()).failed
+      _ <- waitForTransactionsToComplete()
+      k <- db.vertexProperty(id("a"), "k")
+    yield
+      absent should be(None)
+      err shouldBe a[ReadConflict]
+      k should be(Some(str("v")))
+
+  atest("after an unknown outcome, a tree read empty and since filled is tolerated when the replay writes that tree"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person"))
+      _ <- withEmptyTree(db, id("a"))
+      tx = db.newTransaction()
+      _ <- tx.vertexProperty(id("a"), "k")
+      ops = Vector(Operation.SetVertexProperty(id("a"), "k", str("v")))
+      // As the earlier attempt, whose outcome was unknown, did
+      _ <- commit(db)(_.setVertexProperty(id("a"), "k", str("v")))
+      outcome <- new CommitAttempt(db, ops, tx.token, true, readSet = tx.readSet).run()
+      _ <- waitForTransactionsToComplete()
+      k <- db.vertexProperty(id("a"), "k")
+    yield
+      outcome should be(AttemptOutcome.Committed)
+      k should be(Some(str("v")))

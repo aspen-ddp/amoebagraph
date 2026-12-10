@@ -22,8 +22,11 @@ final case class ReadIndexEntry(entry: IndexEntry, revision: ObjectRevision)
 /** An object as read for its deletion */
 final case class ReadObject(pointer: ObjectPointer, revision: ObjectRevision, refcount: ObjectRefcount)
 
-/** A property tree as read for its deletion: its host, every node of every tier, and the stored values it holds */
-final case class ReadTree(host: ReadObject, nodes: Vector[ReadObject], values: Map[String, StoredValue])
+/** A property tree as read for its deletion: its host, the revision of the host's root key (`Indexes.RootKey`), every
+  * node of every tier, and the stored values it holds. All from one read of the host
+  */
+final case class ReadTree(host: ReadObject, rootRevision: ObjectRevision, nodes: Vector[ReadObject],
+                          values: Map[String, StoredValue])
 
 /** An edge as read: its outgoing vertex, as read, and that vertex's copy of the edge */
 final case class ReadEdge(outVertex: ReadVertex, copy: EdgeCopy):
@@ -136,7 +139,8 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
     yield
       val values = nodes.collect { case (0, n) => n }.flatMap(_.entries)
         .map((k, v) => PropertyTree.property(k) -> PropertyTree.storedValue(v))
-      ReadTree(ReadObject(host, kvos.revision, kvos.refcount), nodes.map(n => readObject(n._2)), values.toMap)
+      ReadTree(ReadObject(host, kvos.revision, kvos.refcount), kvos.contents(Indexes.RootKey).revision,
+        nodes.map(n => readObject(n._2)), values.toMap)
 
   private def readTreeNode(p: ObjectPointer, root: Root): Future[ListNode] =
     DataObjectNodeEncoding.read(client, p, Key.AbsoluteMinimum, root.ordering, "AmoebaGraph property tree removal")

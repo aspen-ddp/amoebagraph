@@ -34,8 +34,11 @@ final case class ReadEdge(outVertex: ReadVertex, copy: EdgeCopy):
 
 /** Every read of a database's objects, outside a transaction and inside one, commits included. Each read goes to Aspen
   * afresh.
+  *
+  * @param afterNodeRead run after each overflow list node is read, before the next; tests use it to change the list
   */
-class ObjectReads(client: AspenClient, indexes: Indexes):
+class ObjectReads(client: AspenClient, indexes: Indexes,
+                  afterNodeRead: ReadNode => Future[Unit] = _ => Future.unit):
 
   private given ExecutionContext = client.clientContext
 
@@ -180,18 +183,34 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
       (kvos.contents(Indexes.RootKey).revision, leaves)
 
   /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge. An overflow list
-    * is read only as far as the node holding the edge
+    * is read only as far as the node holding the edge, and again from the vertex when a node of it was deleted
+    * (`fromVertex`). Fails `InvalidObject` if the vertex is deleted
     */
   def edgeAt(outPointer: DataObjectPointer, id: GraphId): Future[Option[ReadEdge]] =
     def holds(c: EdgeCopy) = c.edgeId == id
-    for
-      rv <- readVertex(outPointer)
-      out <- rv.record.edges match
-        case EdgeSet.Embedded(out, _) => Future.successful(out)
-        case EdgeSet.Overflow(outHead, _) =>
-          listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
-    yield
-      out.find(holds).map(ReadEdge(rv, _))
+    readVertex(outPointer).flatMap: vertex =>
+      fromVertex(vertex): rv =>
+        val out = rv.record.edges match
+          case EdgeSet.Embedded(out, _) => Future.successful(out)
+          case EdgeSet.Overflow(outHead, _) =>
+            listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
+        out.map(_.find(holds).map(ReadEdge(rv, _)))
+
+  /** Runs `read` on the vertex as read and, when an overflow node it reads was deleted, again on the vertex read
+    * afresh, at most `ObjectReads.MaxRereads` times in all. A node is deleted when a removal empties it, its
+    * predecessor (or the vertex) then linking past it: the vertex read afresh leads to the list as it is now. Fails
+    * `InvalidObject` if the vertex itself is deleted, and `IllegalStateException` if its lists changed under every read
+    */
+  private def fromVertex[A](vertex: ReadVertex)(read: ReadVertex => Future[A]): Future[A] =
+    def attempt(rv: ReadVertex, n: Int): Future[A] =
+      Future.delegate(read(rv)).recoverWith:
+        case e: InvalidObject if e.provesDeletion =>
+          if n < ObjectReads.MaxRereads then
+            readVertex(rv.pointer).flatMap(attempt(_, n + 1))
+          else
+            Future.failed(IllegalStateException(
+              s"the edge lists of a vertex changed under each of ${ObjectReads.MaxRereads} reads", e))
+    attempt(vertex, 1)
 
   def readNode(ptr: DataObjectPointer): Future[ReadNode] =
     client.read(ptr).map(state => ReadNode(ptr, state, RecordCodec.decodeOverflowNode(state.data.getByteArray)))
@@ -204,7 +223,7 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
     def from(next: Option[DataObjectPointer], read: Vector[ReadNode]): Future[Vector[ReadNode]] = next match
       case None => Future.successful(read)
       case Some(ptr) =>
-        readNode(ptr).flatMap: rn =>
+        readNode(ptr).flatMap(rn => afterNodeRead(rn).map(_ => rn)).flatMap: rn =>
           val now = read :+ rn
           if enough(now) then Future.successful(now) else from(rn.node.next, now)
     from(head, Vector())
@@ -220,10 +239,14 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
         if wanted then listNodes(head).map(_.flatMap(_.node.edges)) else Future.successful(Vector())
       list(outHead, direction != Direction.In).zip(list(inHead, direction != Direction.Out))
 
-  /** The vertex's edges, filtered by direction and labels (empty `labels` keeps every label) */
-  def edges(record: VertexRecord, direction: Direction, labels: Set[String]): Future[Vector[Edge]] =
-    edgeCopies(record, direction).map: (out, in) =>
-      Edge.adjacent(record.id, out.map(ObjectReads.end), in.map(ObjectReads.end), direction, labels)
+  /** The vertex's edges, filtered by direction and labels (empty `labels` keeps every label). Its lists are read
+    * again from the vertex when a node of them was deleted (`fromVertex`). Fails `InvalidObject` if the vertex is
+    * deleted
+    */
+  def edges(vertex: ReadVertex, direction: Direction, labels: Set[String]): Future[Vector[Edge]] =
+    fromVertex(vertex): rv =>
+      edgeCopies(rv.record, direction).map: (out, in) =>
+        Edge.adjacent(rv.record.id, out.map(ObjectReads.end), in.map(ObjectReads.end), direction, labels)
 
 object ObjectReads:
   /** How many times a read that ran into a deleted object starts over from the index */

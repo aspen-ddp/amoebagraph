@@ -15,7 +15,9 @@ import scala.concurrent.{ExecutionContext, Future}
   * after the previous one's future completes.
   *
   * An entry naming no element is skipped: a tombstone, and an entry whose element was removed after the walk read the
-  * entry (its read proves the vertex deleted, or the outgoing vertex no longer holds the edge). Any other failure, a
+  * entry (its read proves the vertex deleted, or the outgoing vertex no longer holds the edge). An overflow node
+  * deleted under an edge's read, by any removal, is not proof: the list is read again from its vertex
+  * (`ObjectReads.edgeAt`). Any other failure, a
   * failing `fn` included, ends the walk and fails it. Walks are not isolated: a change committed during a walk may or
   * may not be seen.
   */

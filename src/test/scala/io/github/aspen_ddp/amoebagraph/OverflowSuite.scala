@@ -1,8 +1,10 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.impl.{IndexWalks, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 
 import java.util.UUID
@@ -315,3 +317,71 @@ class OverflowSuite extends GraphTestSuite:
     yield
       edgeIds(out) should be(edgeIds(added.filter(_.outId == id("h"))) + id("new"))
       edgeIds(outside) should not contain id("new")
+
+  /** h with an edge h→o labelled "target", then edges h→o, ten a transaction, until h's outgoing list holds the
+    * target two nodes or more behind its head. Returns the list's nodes, head first, with their pointers
+    */
+  private def targetBehindNodes(db: GraphDatabase)(using ExecutionContext)
+      : Future[Vector[(DataObjectPointer, OverflowNode)]] =
+    def listed(head: Option[DataObjectPointer]): Future[Vector[(DataObjectPointer, OverflowNode)]] = head match
+      case None => Future.successful(Vector())
+      case Some(p) => db.reads.readNode(p).flatMap(rn => listed(rn.node.next).map((p, rn.node) +: _))
+    def round(n: Int): Future[Vector[(DataObjectPointer, OverflowNode)]] =
+      for
+        _ <- commit(db)(tx => (0 until 10).foreach(i => tx.addEdge(id(f"f${n * 10 + i}%04d"), "knows", id("h"), id("o"))))
+        r <- record(db, id("h"))
+        found <- r.edges match
+          case EdgeSet.Overflow(out, _) => listed(out)
+          case _ => Future.successful(Vector())
+        behind = found.indexWhere(_._2.edges.exists(_.edgeId == id("target"))) >= 2
+        all <- if behind then Future.successful(found) else round(n + 1)
+      yield all
+    for
+      _ <- commit(db): tx =>
+        tx.addVertex(id("h"), "hub")
+        tx.addVertex(id("o"), "other")
+      _ <- commit(db)(_.addEdge(id("target"), "target", id("h"), id("o")))
+      all <- round(0)
+    yield all
+
+  /** Reads that, once, when they have read the list's head, commit the removal of every edge of its second node: an
+    * unrelated removal that empties that node and unlinks it while the read is between the two
+    */
+  private def unlinkingSecond(db: GraphDatabase, list: Vector[(DataObjectPointer, OverflowNode)])
+                             (using ExecutionContext): ObjectReads =
+    val done = java.util.concurrent.atomic.AtomicBoolean(false)
+    val (head, second) = (list(0)._1, list(1)._2)
+    new ObjectReads(db.client, db.indexes, rn =>
+      if rn.pointer.id == head.id && done.compareAndSet(false, true) then
+        commit(db)(tx => second.edges.foreach(c => tx.removeEdge(c.edgeId)))
+      else
+        Future.unit)
+
+  atest("a walk whose overflow node is unlinked by an unrelated removal still yields a live edge in a later node"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      reads = unlinkingSecond(db, list)
+      found = java.util.concurrent.ConcurrentLinkedQueue[Edge]()
+      _ <- new IndexWalks(db.client, db.indexes, reads).edgesWithLabel("target"): re =>
+        Future.successful(found.add(re.edge)).map(_ => ())
+      second <- db.reads.readNode(list(1)._1).failed
+    yield
+      found.toArray.toList should be(List(Edge(id("target"), "target", id("h"), id("o"))))
+      second shouldBe a[InvalidObject]
+
+  atest("a vertex's edges read while an unrelated removal unlinks an overflow node include the live edges after it"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      removed = list(1)._2.edges.map(_.edgeId).toSet
+      reads = unlinkingSecond(db, list)
+      rv <- db.reads.vertex(id("h")).map(_.get)
+      read <- reads.edges(rv, Direction.Out, Set())
+      now <- edges(db, id("h"), Direction.Out)
+    yield
+      read.map(_.id).toSet should be(now.map(_.id).toSet)
+      read.map(_.id) should contain(id("target"))
+      read.map(_.id).toSet.intersect(removed) shouldBe empty

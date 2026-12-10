@@ -75,8 +75,8 @@ class GraphDatabase(val client: AspenClient,
   def foreachEdge(vertexId: GraphId, direction: Direction, labels: Set[String] = Set())
                  (fn: Edge => Future[Unit]): Future[Unit] =
     for
-      rv <- existingVertex(vertexId)
-      edges <- reads.edges(rv.record, direction, labels)
+      // A vertex removed while its edges are read is read as the index then has it: missing
+      edges <- ObjectReads.rereadOnRemoval(existingVertex(vertexId).flatMap(reads.edges(_, direction, labels)))
       _ <- Edge.foreachInTurn(edges)(fn)
     yield ()
 

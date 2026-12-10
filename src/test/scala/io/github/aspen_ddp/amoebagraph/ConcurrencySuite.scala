@@ -410,6 +410,24 @@ class ConcurrencySuite extends GraphTestSuite:
       err shouldBe a[ReadConflict]
       absentErr shouldBe a[ReadConflict]
 
+  atest("a transaction that only reads, retried after an unknown outcome, fails ReadConflict when its read changed"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "person", Map("p" -> str("1"))))
+      tx = db.newTransaction()
+      _ <- tx.vertexProperty(id("a"), "p")
+      _ <- commit(db)(_.setVertexProperty(id("a"), "p", str("2")))
+      // As the commit loop runs the attempt after one whose outcome was unknown: an attempt of checks alone writes
+      // nothing, so the change is not its own
+      err <- new CommitAttempt(db, Vector(), tx.token, true, readSet = tx.readSet).run().failed
+      unchanged = db.newTransaction()
+      _ <- unchanged.vertexProperty(id("a"), "p")
+      outcome <- new CommitAttempt(db, Vector(), unchanged.token, true, readSet = unchanged.readSet).run()
+    yield
+      err shouldBe a[ReadConflict]
+      outcome should be(AttemptOutcome.Committed)
+
   atest("a transaction whose writes change nothing still fails ReadConflict when what it read changed"):
     given ExecutionContext = executionContext
     for

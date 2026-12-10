@@ -44,22 +44,28 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   import CommitAttempt.sequentially
 
+  /** Whether an earlier attempt may have written anything. One with no operations is the read set's checks alone and
+    * writes nothing: its reads changing is a conflict, never its own commit, and its unknown outcome is no outcome
+    */
+  private val mayHaveWritten = mayHaveCommitted && ops.nonEmpty
+
   /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse`, and with
     * `ReadConflict`; with `CommitOutcomeUnknown` instead of those (`VertexTooLargeToDelete` aside) when
-    * `mayHaveCommitted`
+    * `mayHaveCommitted` and there are operations. An attempt with none, a transaction that only read, checks its reads
+    * whatever came before, and reports an unknown outcome as a collision: it wrote nothing
     */
   def run(): Future[AttemptOutcome] =
     val recognised =
-      if mayHaveCommitted then Recognition.recognise(db, ops, token)
+      if mayHaveWritten then Recognition.recognise(db, ops, token)
       else Future.successful(Recognition.Result.Remaining(ops, Set()))
     val attempt = recognised.flatMap:
       case Recognition.Result.Committed => Future.unit
       // Every removal taken as applied: the earlier attempt's own commit may have changed what was read
-      case Recognition.Result.Remaining(left, _) if left.isEmpty && mayHaveCommitted => Future.unit
+      case Recognition.Result.Remaining(left, _) if left.isEmpty && mayHaveWritten => Future.unit
       // Nothing to write, nothing read: nothing to check either
       case Recognition.Result.Remaining(left, _) if left.isEmpty && readSet.isEmpty => Future.unit
       case Recognition.Result.Remaining(left, applied) =>
-        val validation = new ReadValidation(db, readSet, mayHaveCommitted, applied)
+        val validation = new ReadValidation(db, readSet, mayHaveWritten, applied)
         for
           planned <- plan(left)
           _ <- afterPlan()
@@ -70,13 +76,14 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     // twice. So may a stored state at odds with the operations: that attempt may have removed the vertex or edge, or
     // created the id
     val checked =
-      if !mayHaveCommitted then Future.delegate(attempt)
+      if !mayHaveWritten then Future.delegate(attempt)
       else Future.delegate(attempt).recoverWith:
         case _: ReadConflict => Future.failed(CommitOutcomeUnknown())
         case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound) =>
           Future.failed(CommitOutcomeUnknown(s"an attempt's outcome was unknown, then: ${e.getMessage}"))
     checked.map(_ => AttemptOutcome.Committed).recover:
       case _: TransactionAborted => AttemptOutcome.Collision
+      case _: TransactionOutcomeUnknown if ops.isEmpty => AttemptOutcome.Collision
       case _: TransactionOutcomeUnknown => AttemptOutcome.Unknown
       case _: Collided => AttemptOutcome.Collision
       // An object read through an index or a list was deleted since: a removal raced the reads. Any other failure to
@@ -89,7 +96,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   private def plan(left: Vector[Operation]): Future[AttemptPlan] =
     new AttemptPlanner(db, left, maxObjectsPerRemoval, afterEdgeReads).plan().recoverWith:
       case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound | _: VertexTooLargeToDelete)
-          if !mayHaveCommitted =>
+          if !mayHaveWritten =>
         ReadValidation.changed(db, readSet).recover(_ => false).flatMap: changed =>
           Future.failed(if changed then ReadConflict() else e)
 
@@ -118,7 +125,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // Backlog.txt, "Sweeping index tombstones". The checks of the read set (shared locks, key requirements) are
         // no pin, and write nothing: one whose operations write nothing, a transaction that only read included,
         // replays harmlessly
-        if !plan.writesExisting then
+        if ops.isEmpty then
+          tx.replaySafe("a transaction that only read: the checks of its reads alone, which write nothing")
+        else if !plan.writesExisting then
           tx.replaySafe("only creates vertices and edges between them, each id inserted into the vertex or edge " +
             "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again. Read " +
             "checks write nothing")

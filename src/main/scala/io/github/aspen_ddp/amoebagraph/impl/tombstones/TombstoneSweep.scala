@@ -8,11 +8,13 @@ import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyValueListNode
 import io.github.aspen_ddp.aspen.common.objects.{Key, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.util.LogRateLimit
+import scribe.Logging
 
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.*
 import scala.util.{Failure, Success}
 
 /** One sweep of the vertex and edge indexes, deleting the tombstones past their age that no removal in progress holds.
@@ -21,31 +23,43 @@ import scala.util.{Failure, Success}
   * tombstones are younger than any age a sweep accepts. Each index is walked entry by entry, one node at a time
   * (`TieredKeyValueList.foreach`), never the whole tree in memory. The deletable keys gather, with the revisions they
   * were read at, into batches of `batchSize`, each deleted in one transaction (`TombstoneDeletion.deleteBatch`),
-  * with a pause of `batchPause` after it so the sweep stays out of the way of commits. A batch that fails is dropped
-  * and counted as skipped: another sweep or a create got there first, and a later sweep gets whatever is left.
+  * with a pause of `batchPause` after it so the sweep stays out of the way of commits. A batch that fails is dropped,
+  * never split or retried, its keys counted as skipped, and the sweep goes on: another sweep or a create most likely
+  * got there first, and a later sweep gets whatever is left. Only a failure to read an index ends the sweep.
   */
-object TombstoneSweep:
+object TombstoneSweep extends Logging:
 
-  /** Sweeps the vertex index, then the edge index. `now` is the clock tombstone ages are measured by, in millis. Fails
-    * when an index cannot be read, and when a batch fails other than as a race
+  /** One batch's deletion: true if it committed, false if it raced (`TombstoneDeletion.deleteBatch`) */
+  type DeleteBatch = (GraphDatabase, IndexKind, Vector[(Key, ObjectRevision)]) => Future[Boolean]
+
+  /** The least time between two warnings of failed batches; the ones in between are counted, not logged */
+  val FailureLogPeriod: FiniteDuration = 1.minute
+
+  private val failureLog = LogRateLimit(FailureLogPeriod.toMillis)
+
+  /** Sweeps the vertex index, then the edge index. `now` is the clock tombstone ages are measured by, in millis.
+    * `deleteBatch` deletes each batch; tests replace it to make batches fail. Fails, logged at warn, when the removal
+    * register or an index cannot be read
     */
   def run(db: GraphDatabase, minAge: FiniteDuration, batchSize: Int, batchPause: FiniteDuration,
-          now: () => Long): Future[SweepReport] =
+          now: () => Long, deleteBatch: DeleteBatch = TombstoneDeletion.deleteBatch): Future[SweepReport] =
     given ExecutionContext = db.client.clientContext
     TombstoneDeletion.registeredTokens(db).flatMap: registered =>
       def sweep(kind: IndexKind): Future[SweepReport] =
-        new TreeSweep(db, kind, registered, minAge, batchSize, batchPause, now).run()
+        new TreeSweep(db, kind, registered, minAge, batchSize, batchPause, now, deleteBatch).run()
       for
         vertices <- sweep(IndexKind.Vertex)
         edges <- sweep(IndexKind.Edge)
       yield
         vertices + edges
+    .andThen:
+      case Failure(e) => logger.warn(s"The tombstone sweep of database ${db.uuid} failed", e)
 
   /** The sweep of one index tree. Its state is changed only by the walk's callback and by what it waits on, one key
     * after another, never concurrently
     */
   private class TreeSweep(db: GraphDatabase, kind: IndexKind, registered: Set[UUID], minAge: FiniteDuration,
-                          batchSize: Int, batchPause: FiniteDuration, now: () => Long):
+                          batchSize: Int, batchPause: FiniteDuration, now: () => Long, deleteBatch: DeleteBatch):
 
     private given ExecutionContext = db.client.clientContext
 
@@ -102,15 +116,26 @@ object TombstoneSweep:
                 Future.unit
         case _ => Future.unit
 
-    /** Deletes the gathered keys, if any, in one transaction */
+    /** Deletes the gathered keys, if any, in one transaction. A batch that raced or failed is dropped: its keys are
+      * counted as skipped, a race logged at debug and any other failure at warn, rate-limited
+      */
     private def flush(): Future[Unit] =
       if batch.isEmpty then
         Future.unit
       else
         val keys = batch
         batch = Vector.empty
-        TombstoneDeletion.deleteBatch(db, kind, keys).map: deleted =>
-          if deleted then
-            report = report.copy(deleted = report.deleted + keys.size)
-          else
-            report = report.copy(skipped = report.skipped + keys.size)
+        def dropped(): Unit = report = report.copy(skipped = report.skipped + keys.size)
+        Future.delegate(deleteBatch(db, kind, keys)).transform: result =>
+          result match
+            case Success(true) =>
+              report = report.copy(deleted = report.deleted + keys.size)
+            case Success(false) =>
+              logger.debug(s"A batch of ${keys.size} $kind index tombstones raced; dropped")
+              dropped()
+            case Failure(e) =>
+              failureLog.admit().foreach: held =>
+                logger.warn(s"A batch of ${keys.size} $kind index tombstones failed; dropped" +
+                  LogRateLimit.heldText(held), e)
+              dropped()
+          Success(())

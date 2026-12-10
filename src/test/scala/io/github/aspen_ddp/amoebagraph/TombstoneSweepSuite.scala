@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits}
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, RecordCodec}
 import io.github.aspen_ddp.amoebagraph.impl.removal.{CleanupProgress, VertexCleanup}
+import io.github.aspen_ddp.amoebagraph.impl.tombstones.{TombstoneDeletion, TombstoneSweep}
 import io.github.aspen_ddp.aspen.common.objects.Key
 
 import java.util.UUID
@@ -161,10 +162,14 @@ class TombstoneSweepSuite extends GraphTestSuite:
       reports <- Future.sequence(Vector.fill(2)(
         db.sweepTombstones(batchPause = Duration.Zero, batchSize = 100, now = clock(2.hours))))
       _ <- waitForTransactionsToComplete()
+      // Racing batches can both abort, each winning a different node, and a batch that committed with an unknown
+      // outcome counts as not deleted: a later sweep gets what they left
+      followUp <- sweep(db, 2.hours)
       left <- tombstones(db, IndexKind.Vertex)
       remaining <- entries(db, IndexKind.Vertex)
     yield
-      reports.map(_.deleted).sum should be (250)
+      reports.map(_.deleted).sum + followUp.deleted should be (250)
+      left shouldBe empty
       left shouldBe empty
       remaining shouldBe empty
 
@@ -212,6 +217,31 @@ class TombstoneSweepSuite extends GraphTestSuite:
       before._3 should be (Vector(Vertex(id("d"), "person"), Vertex(id("e"), "person")))
       before._4 should be (Vector(Edge(id("z"), "knows", id("d"), id("e"))))
       after should be (before)
+
+  atest("a failing batch is dropped and the sweep goes on"):
+    given ExecutionContext = executionContext
+    var calls = 0
+    val failFirst: TombstoneSweep.DeleteBatch = (db, kind, keys) =>
+      calls += 1
+      if calls == 1 then
+        Future.failed(RuntimeException("injected batch failure"))
+      else
+        TombstoneDeletion.deleteBatch(db, kind, keys)
+    for
+      db <- removedFive()
+      // Batches of the vertex index: (a, b), then (c); of the edge index: (x, y)
+      report <- TombstoneSweep.run(db, 1.hour, batchSize = 2, batchPause = Duration.Zero, now = clock(2.hours),
+        deleteBatch = failFirst)
+      _ <- waitForTransactionsToComplete()
+      vertexTombstones <- tombstones(db, IndexKind.Vertex)
+      edgeTombstones <- tombstones(db, IndexKind.Edge)
+      later <- sweep(db, 2.hours)
+    yield
+      calls should be (3)
+      report should be (SweepReport(examined = 7, tombstones = 5, deleted = 3, skipped = 2))
+      vertexTombstones.map(_._1) should be (Vector(Key("a"), Key("b")))
+      edgeTombstones shouldBe empty
+      later.deleted should be (2)
 
   atest("minAge below the floor is refused"):
     given ExecutionContext = executionContext

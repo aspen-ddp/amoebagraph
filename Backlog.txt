@@ -4,13 +4,6 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Allocator name resolution in Aspen's toolkit
-  cmdline/CreateCommand.allocatorId
-  Resolving an allocator by storage pool or allocation group name or UUID was copied from AmoebaFS's command line. It
-  belongs in Aspen's cmdline toolkit (CommandSupport or ClientSession), so every program resolves names the same way.
-  Notes:
-  - Aspen's cmdline toolkit is unstable; move it there in an Aspen change, then use it here and in AmoebaFS.
-  
 Removal bounded by bytes, not objects
   GraphTransaction.removeVertex, CommitAttempt.MaxObjectsPerRemoval, AttemptPlanner.removalSize (impl/commit)
   The removal limit counts objects touched (1000). Each neighbour holding a copy is rewritten whole, up to the 10 MiB

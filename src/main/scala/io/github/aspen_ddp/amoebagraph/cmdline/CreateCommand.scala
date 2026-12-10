@@ -2,8 +2,8 @@ package io.github.aspen_ddp.amoebagraph.cmdline
 
 import io.github.aspen_ddp.amoebagraph.{DatabaseConfig, GraphDatabase}
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, InvalidConfig}
-import io.github.aspen_ddp.aspen.client.{AspenClient, GroupObjectAllocatorId, ObjectAllocatorId, PoolObjectAllocatorId}
-import io.github.aspen_ddp.aspen.cmdline.ConfigError
+import io.github.aspen_ddp.aspen.client.AspenClient
+import io.github.aspen_ddp.aspen.cmdline.{CommandSupport, ConfigError}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -33,8 +33,8 @@ object CreateCommand:
       Future.failed(ConfigError(s"Unknown size option ${unknown.map(k => s"'$k'").mkString(", ")}"))
     else
       val fcreated = for
-        indexId <- allocatorId(client, index.getOrElse(allocator))
-        nodeId <- allocatorId(client, node.getOrElse(allocator))
+        indexId <- CommandSupport.allocatorId(client, index.getOrElse(allocator))
+        nodeId <- CommandSupport.allocatorId(client, node.getOrElse(allocator))
         config = SizeOptions.foldLeft(DatabaseConfig(indexId, nodeId)):
           case (c, (key, set)) => sizes.get(key).fold(c)(set(c, _))
         db <- GraphDatabase.create(client, name, config)
@@ -46,20 +46,3 @@ object CreateCommand:
         case err: InvalidConfig => throw ConfigError(oneLine(err.getMessage))
 
   private def oneLine(text: String): String = text.linesIterator.map(_.trim).filter(_.nonEmpty).mkString(" ")
-
-  /** The storage pool or allocation group with this name or UUID */
-  private def allocatorId(client: AspenClient, nameOrUUID: String): Future[ObjectAllocatorId] =
-    given ExecutionContext = client.clientContext
-    for
-      pools <- client.listStoragePools()
-      groups <- client.listAllocationGroups()
-    yield
-      val all = pools.map((n, id) => (n, PoolObjectAllocatorId(id): ObjectAllocatorId)) ++
-        groups.map((n, id) => (n, GroupObjectAllocatorId(id): ObjectAllocatorId))
-      val byUUID = all.filter((_, id) => id.uuid.toString.equalsIgnoreCase(nameOrUUID))
-      val found = if byUUID.nonEmpty then byUUID else all.filter((n, _) => n == nameOrUUID)
-      found match
-        case List((_, id)) => id
-        case Nil => throw ConfigError(s"No storage pool or allocation group has the name or UUID '$nameOrUUID'")
-        case _ => throw ConfigError(
-          s"Both a storage pool and an allocation group are named '$nameOrUUID'. Give the UUID of one")

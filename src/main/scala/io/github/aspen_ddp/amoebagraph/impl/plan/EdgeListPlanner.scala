@@ -90,8 +90,21 @@ object EdgeListPlanner:
     */
   def planListChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId],
                      adds: Vector[EdgeCopy], objectLimit: Int, unlink: Boolean = true): ListChange =
+    planChange(nodes, rewrite, e => remove.contains(e.edgeId), adds, objectLimit, unlink)
+
+  /** Plans removing the copies `remove` holds for from an overflow list, as `planListChange` does, but choosing them by
+    * copy rather than by id: of two copies with one id (a dangling edge's, and a new edge's that used the id again),
+    * one may go and the other stay
+    */
+  def planListRemoval(nodes: Vector[OverflowNode], remove: EdgeCopy => Boolean, objectLimit: Int,
+                      unlink: Boolean): ListChange =
+    planChange(nodes, _ => None, remove, Vector(), objectLimit, unlink)
+
+  private def planChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy],
+                         remove: EdgeCopy => Boolean, adds: Vector[EdgeCopy], objectLimit: Int,
+                         unlink: Boolean): ListChange =
     val changed = nodes.zipWithIndex.flatMap: (node, index) =>
-      val kept = node.edges.filterNot(e => remove.contains(e.edgeId))
+      val kept = node.edges.filterNot(remove)
       val rewritten = kept.map(rewrite)
       val edges = kept.zip(rewritten).map((old, now) => now.getOrElse(old))
       if kept.size == node.edges.size && rewritten.forall(_.isEmpty) then

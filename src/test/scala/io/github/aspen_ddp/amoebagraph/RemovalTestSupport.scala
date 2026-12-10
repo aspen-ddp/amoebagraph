@@ -2,12 +2,14 @@ package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, RemovalEntry, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, RecordCodec}
+import io.github.aspen_ddp.amoebagraph.impl.removal.{CleanupProgress, VertexCleanup}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
-import io.github.aspen_ddp.aspen.common.objects.Value
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Value}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success}
 
 /** Helpers shared by the suites of durable vertex removal */
 object RemovalTestSupport:
@@ -42,6 +44,29 @@ object RemovalTestSupport:
       _ <- suite.waitForTransactionsToComplete()
     yield
       token
+
+  /** How many failed steps in a row `cleanUp` runs again before it gives up */
+  val MaxFailedSteps = 50
+
+  /** Runs the cleanup of the vertex at `v`, whose removal `token` began, to its end: `VertexCleanup.step` again and
+    * again, a step that failed (its batch raced) run again, until one is `Done`. Waits for the transactions to settle
+    * after each step. Returns the number of steps that did not fail
+    *
+    * @param budget the byte budget of each batch, None for the database's
+    */
+  def cleanUp(db: GraphDatabase, v: DataObjectPointer, token: UUID, budget: Option[Long] = None)
+             (using suite: GraphTestSuite): Future[Int] =
+    given ExecutionContext = suite.executionContext
+    val bytes = budget.getOrElse(db.limits.config.maxTransactionBytes.toLong)
+    def loop(steps: Int, failed: Int): Future[Int] =
+      VertexCleanup.step(db, v, token, bytes).transformWith: result =>
+        suite.waitForTransactionsToComplete().flatMap: _ =>
+          result match
+            case Success(CleanupProgress.Done) => Future.successful(steps + 1)
+            case Success(CleanupProgress.Continuing) => loop(steps + 1, 0)
+            case Failure(_) if failed < MaxFailedSteps => loop(steps, failed + 1)
+            case Failure(e) => Future.failed(e)
+    loop(0, 0)
 
   /** What a walk hands its function, in order */
   def collect[A](walk: (A => Future[Unit]) => Future[Unit])(using ExecutionContext): Future[Vector[A]] =

@@ -1,0 +1,344 @@
+package io.github.aspen_ddp.amoebagraph.impl.removal
+
+import io.github.aspen_ddp.amoebagraph.{Direction, GraphDatabase, GraphId}
+import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, ObjectReads, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.commit.{Collided, OwnedObjects, StagedBytes}
+import io.github.aspen_ddp.amoebagraph.impl.plan.EdgeListPlanner
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert}
+import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRevision, Value}
+
+import java.util.UUID
+import scala.concurrent.{ExecutionContext, Future}
+
+/** One batch of the cleanup of V, the vertex `v`, whose removal the graph transaction `token` began.
+  *
+  * The batch takes the copies of V's first place holding any: its embedded out copies, its embedded in copies, the
+  * head node of its out list, else that of its in list. It takes them in order for as long as its estimate of the
+  * bytes written stays within `budget` (`bytes`), and always at least one. For each copy taken it removes the
+  * neighbour's copy of the edge, found by the edge's id and its other end being V (of two copies with one id, a
+  * dangling edge's and a new edge's that used the id again, only the old one goes); the edge's index entry (a
+  * tombstone) and its label tree entry, only while they still name the old edge (`namesOld`); and the edge's property
+  * tree and large values, if they still exist. A neighbour the register names (both ends being removed, a self-loop
+  * included) keeps its copy for its own cleanup, which deletes its objects; a deleted neighbour has none. Then V loses
+  * the copies taken: V is rewritten, or its head node is, or unlinked when emptied. When that leaves V without a copy
+  * the batch deletes V, its overflow node, property tree and large values, and removes V's register entry.
+  *
+  * Every object read is written, deleted or locked at its revision as read, and every index or label key changed is
+  * changed at its revision as read, so two runners of one cleanup conflict rather than both applying a batch. V is
+  * written or deleted at its revision by every batch: that is the transaction's pin.
+  */
+private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister, v: ReadVertex, token: UUID,
+                                    budget: Long):
+
+  import CleanupBatch.*
+  import CleanupPlan.*
+
+  private val reads = db.reads
+  private given ExecutionContext = db.client.clientContext
+
+  private val vertex = v.pointer
+
+  /** The copy is V's copy of an edge, in a neighbour: the edge's other end is V */
+  private def toV(c: EdgeCopy): Boolean = c.other.id == vertex.id
+
+  def run(): Future[CleanupProgress] =
+    val batch = for
+      (place, last) <- locate()
+      copies = place.fold(Vector())(copiesOf)
+      vOwned <- if last then ownedObjects(v.record.properties) else Future.successful(OwnedObjects(None, Vector()))
+      (plan, unlink) <- take(place, copies, last, vOwned)
+      done = last && plan.works.size == copies.size
+      _ <- commit(place, plan, unlink, done, vOwned)
+    yield
+      if done then CleanupProgress.Done else CleanupProgress.Continuing
+    batch.recoverWith:
+      case e: InvalidObject if e.provesDeletion => Future.failed(Collided("an object the batch read was deleted"))
+
+  // ---- Reading and choosing the batch ----
+
+  /** V's first place holding copies, and whether V holds no copy outside it. None when V holds none at all. An empty
+    * head node is a place too: the batch unlinks it
+    */
+  private def locate(): Future[(Option[Place], Boolean)] = v.record.edges match
+    case EdgeSet.Embedded(out, in) =>
+      if out.nonEmpty then Future.successful((Some(Place.Embedded(Direction.Out)), in.isEmpty))
+      else if in.nonEmpty then Future.successful((Some(Place.Embedded(Direction.In)), true))
+      else Future.successful((None, true))
+    case EdgeSet.Overflow(outHead, inHead) =>
+      (outHead, inHead) match
+        case (Some(h), _) =>
+          reads.readNode(h).map(n => (Some(Place.Head(Direction.Out, n)), n.node.next.isEmpty && inHead.isEmpty))
+        case (None, Some(h)) =>
+          reads.readNode(h).map(n => (Some(Place.Head(Direction.In, n)), n.node.next.isEmpty))
+        case (None, None) => Future.successful((None, true))
+
+  private def copiesOf(place: Place): Vector[EdgeCopy] = place match
+    case Place.Embedded(d) =>
+      v.record.edges match
+        case EdgeSet.Embedded(out, in) => if d == Direction.Out then out else in
+        case EdgeSet.Overflow(_, _) => Vector()
+    case Place.Head(_, node) => node.node.edges
+
+  /** The longest prefix of `copies` whose bytes, unlinking the neighbours' nodes it empties, are within the budget, and
+    * whether to unlink them. A first copy over the budget is taken alone, without unlinking
+    */
+  private def take(place: Option[Place], copies: Vector[EdgeCopy], last: Boolean,
+                   vOwned: OwnedObjects): Future[(Plan, Boolean)] =
+    val base = v.state.data.size.toLong + place.fold(0L):
+      case Place.Head(_, node) => node.state.data.size.toLong + StagedBytes.DeletionAllowance
+      case Place.Embedded(_) => 0L
+    def total(plan: Plan, unlink: Boolean): Long =
+      val done = last && plan.works.size == copies.size
+      val deletingV = if done then
+        (1 + vOwned.count) * StagedBytes.DeletionAllowance + RemovalRegister.entrySize(vertex)
+      else 0
+      base + plan.bytes(unlink, db.limits.indexNodeSize) + deletingV
+    def from(i: Int, plan: Plan): Future[(Plan, Boolean)] =
+      if i == copies.size then
+        Future.successful((plan, true))
+      else
+        add(plan, place.get.direction, copies(i)).flatMap: next =>
+          if total(next, true) <= budget then from(i + 1, next)
+          else if plan.works.isEmpty then Future.successful((next, false))
+          else Future.successful((plan, true))
+    from(0, Plan.empty)
+
+  /** The plan with V's copy `c`, held in V's `direction` list, added: the neighbour read as far as its copy of the
+    * edge, the edge's entries, tree and large values read
+    */
+  private def add(plan: Plan, direction: Direction, c: EdgeCopy): Future[Plan] =
+    val vOut = direction == Direction.Out
+    val n = c.other
+    // The neighbour's direction holding its copy of the edge
+    val nDirection = if vOut then Direction.In else Direction.Out
+    def old(x: EdgeCopy) = x.edgeId == c.edgeId && toV(x)
+    // A neighbour the register names keeps its copy, but when V is the edge's in end it is read all the same: the
+    // edge's entries name it, and only its copies tell whether they name this edge
+    val readsNeighbour = !toV(c) && !(vOut && register.names(n))
+    for
+      neighbour <- if readsNeighbour then readNeighbour(plan, n, nDirection, old, whole = !vOut).map(Some(_))
+                   else Future.successful(None)
+      index <- reads.indexEntry(IndexKind.Edge, c.edgeId)
+      label <- labelEntry(c)
+      owned <- ownedObjects(c.properties)
+    yield
+      // The entry, holding `p`, names the old edge: its outgoing vertex is V, or, V being its in end, the neighbour,
+      // whose outgoing copies of the id are the old one alone: a new edge with the id (of the same label, for a label
+      // tree entry) has its copy there. A deleted neighbour holds no new edge: removing it would have removed that
+      def namesOld(p: DataObjectPointer, sameLabel: Boolean): Boolean =
+        p.id == vertex.id || (!vOut && p.id == n.id && neighbour.exists:
+          case NeighbourRead.Deleted => true
+          case r: NeighbourRead.Read =>
+            val ofId = r.copies(Direction.Out).filter(_.edgeId == c.edgeId)
+            ofId.exists(old) && !ofId.exists(x => !old(x) && (!sameLabel || x.label == c.label)))
+      val work = EdgeWork(c,
+        index.filter(_.entry.live.exists(namesOld(_, sameLabel = false))),
+        label.filter(l => namesOld(l.pointer, sameLabel = true)),
+        owned)
+      val removes = neighbour.exists:
+        case r: NeighbourRead.Read => !register.names(n) && r.copies(nDirection).exists(old)
+        case NeighbourRead.Deleted => false
+      plan.add(work, neighbour.map(n.id -> _), Option.when(removes)((n.id, nDirection, c.edgeId)), vertex)
+
+  /** The neighbour at `n` as `plan` read it, read on in `direction` as far as a copy `wanted` holds for, or to its
+    * end when `whole`. Deleted when its object is
+    */
+  private def readNeighbour(plan: Plan, n: DataObjectPointer, direction: Direction, wanted: EdgeCopy => Boolean,
+                            whole: Boolean): Future[NeighbourRead] =
+    val read = plan.neighbours.get(n.id) match
+      case Some(r) => Future.successful(r)
+      case None => optional(reads.readVertex(n)).map(_.fold(NeighbourRead.Deleted)(NeighbourRead.Read(_, Map())))
+    read.flatMap:
+      case NeighbourRead.Deleted => Future.successful(NeighbourRead.Deleted)
+      case r @ NeighbourRead.Read(rv, nodes) =>
+        rv.record.edges match
+          case EdgeSet.Embedded(_, _) => Future.successful(r)
+          case EdgeSet.Overflow(outHead, inHead) =>
+            val head = if direction == Direction.Out then outHead else inHead
+            val already = nodes.getOrElse(direction, Vector())
+            def enough(ns: Vector[ReadNode]) = !whole && ns.exists(_.node.edges.exists(wanted))
+            val start = already.lastOption.fold(head)(_.node.next)
+            if enough(already) || (already.nonEmpty && start.isEmpty) then
+              Future.successful(r)
+            else
+              reads.listNodes(start, more => enough(already ++ more))
+                .map(more => r.copy(nodes = nodes + (direction -> (already ++ more))))
+
+  /** The edge's entry in its label's tree, if there is one */
+  private def labelEntry(c: EdgeCopy): Future[Option[LabelEntry]] =
+    val key = ObjectReads.idKey(c.edgeId)
+    reads.labelHost(IndexKind.EdgeLabel, c.label).flatMap:
+      case None => Future.successful(None)
+      case Some(host) =>
+        db.indexes.labelTree(host).flatMap(_.get(key)).map(_.map: vs =>
+          LabelEntry(host, key, ObjectReads.labelEntryPointer(vs.value), vs.revision))
+
+  /** What a property set holds that still exists: its tree, read whole, and its large values */
+  private def ownedObjects(props: PropertySet): Future[OwnedObjects] =
+    def large(values: Map[String, StoredValue]) =
+      Future.sequence(values.values.collect { case StoredValue.Large(p, _) => p }.toVector
+        .map(p => optional(reads.refcount(p)).map(_.map(p -> _))))
+        .map(_.flatten)
+    props match
+      case PropertySet.Embedded(entries) => large(entries).map(OwnedObjects(None, _))
+      case PropertySet.Tree(host) =>
+        optional(reads.readTree(host)).flatMap:
+          case None => Future.successful(OwnedObjects(None, Vector()))
+          case Some(tree) => large(tree.values).map(OwnedObjects(Some(tree), _))
+
+  // ---- Staging and committing ----
+
+  private def commit(place: Option[Place], plan: Plan, unlink: Boolean, done: Boolean,
+                     vOwned: OwnedObjects): Future[Unit] =
+    val tx = db.client.newTransaction()
+    given Transaction = tx
+    val staged = Future.delegate:
+      stageV(place, plan.works.size, done)
+      plan.neighbours.foreach((id, n) => stageNeighbour(n, plan.removals.getOrElse(id, Map()), unlink))
+      plan.works.foreach(w => deleteOwned(w.owned))
+      if done then
+        deleteOwned(vOwned)
+        RemovalRegister.stageRemove(register, vertex)
+      for
+        _ <- stageTombstones(plan.works.flatMap(w => w.index.map(w.copy.edgeId -> _)))
+        _ <- stageLabelDeletes(plan.works.flatMap(_.label))
+      yield ()
+    staged.transformWith:
+      case scala.util.Success(_) => tx.commit().map(_ => ())
+      case scala.util.Failure(err) =>
+        tx.abort(err)
+        err match
+          case _: KeyNotAtRevision =>
+            Future.failed(Collided("an edge's index or label entry changed after it was read"))
+          case _ => Future.failed(err)
+
+  /** Removes the first `taken` copies of the place from V: rewrites V, and its head node or unlinks it when emptied,
+    * or, when `done`, deletes V and the node
+    */
+  private def stageV(place: Option[Place], taken: Int, done: Boolean)(using tx: Transaction): Unit =
+    def rewrite(edges: EdgeSet) =
+      val content = RecordCodec.encode(v.record.copy(edges = normalised(edges)))
+      tx.overwrite(vertex, v.state.revision, DataBuffer(content))
+    place match
+      case None => ()
+      case Some(Place.Embedded(d)) =>
+        if !done then
+          v.record.edges match
+            case EdgeSet.Embedded(out, in) =>
+              rewrite(if d == Direction.Out then EdgeSet.Embedded(out.drop(taken), in)
+                      else EdgeSet.Embedded(out, in.drop(taken)))
+            case other => throw IllegalStateException(s"embedded copies in a vertex with lists: $other")
+      case Some(Place.Head(d, node)) =>
+        val left = node.node.edges.drop(taken)
+        val head =
+          if left.isEmpty then
+            Allocation.deleteAt(node.pointer, node.state.revision, node.state.refcount)
+            node.node.next
+          else
+            val content = RecordCodec.encode(node.node.copy(edges = left))
+            tx.overwrite(node.pointer, node.state.revision, DataBuffer(content))
+            Some(node.pointer)
+        if !done then
+          v.record.edges match
+            case EdgeSet.Overflow(out, in) =>
+              rewrite(if d == Direction.Out then EdgeSet.Overflow(head, in) else EdgeSet.Overflow(out, head))
+            case other => throw IllegalStateException(s"a head node in a vertex without lists: $other")
+    if done then
+      Allocation.deleteAt(vertex, v.state.revision, v.state.refcount)
+
+  /** Removes V's copies of the edges in `removes` (by direction) from the neighbour, which is written once, its nodes
+    * each once. Whatever of it was read and is not written is locked at its revision
+    */
+  private def stageNeighbour(n: NeighbourRead, removes: Map[Direction, Set[GraphId]], unlink: Boolean)
+                            (using tx: Transaction): Unit = n match
+    case NeighbourRead.Deleted => ()
+    case NeighbourRead.Read(rv, nodes) =>
+      def removed(d: Direction)(c: EdgeCopy) = removes.getOrElse(d, Set()).contains(c.edgeId) && toV(c)
+      def write(edges: EdgeSet) =
+        tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(RecordCodec.encode(rv.record.copy(edges = edges))))
+      rv.record.edges match
+        case EdgeSet.Embedded(out, in) =>
+          if removes.isEmpty then lock(rv.pointer, rv.state.revision)
+          else write(EdgeSet.Embedded(out.filterNot(removed(Direction.Out)), in.filterNot(removed(Direction.In))))
+        case EdgeSet.Overflow(outHead, inHead) =>
+          def list(d: Direction) =
+            stageList(nodes.getOrElse(d, Vector()), removes.contains(d), removed(d), unlink)
+          (list(Direction.Out), list(Direction.In)) match
+            case (None, None) => lock(rv.pointer, rv.state.revision)
+            case (out, in) => write(normalised(EdgeSet.Overflow(out.getOrElse(outHead), in.getOrElse(inHead))))
+
+  /** Removes the copies `removed` holds for from a neighbour's list, of which `nodes` were read, head first
+    * (`EdgeListPlanner.planListRemoval`); locks the nodes read and not written. Returns the list's new head when it
+    * changes: None when the list is left with no edge
+    */
+  private def stageList(nodes: Vector[ReadNode], removes: Boolean, removed: EdgeCopy => Boolean, unlink: Boolean)
+                       (using tx: Transaction): Option[Option[DataObjectPointer]] =
+    def delete(rn: ReadNode) = Allocation.deleteAt(rn.pointer, rn.state.revision, rn.state.refcount)
+    if !removes then
+      nodes.foreach(rn => lock(rn.pointer, rn.state.revision))
+      None
+    else
+      val change = EdgeListPlanner.planListRemoval(nodes.map(_.node), removed, db.limits.objectLimit, unlink)
+      if change.emptied then
+        nodes.foreach(delete)
+        Some(None)
+      else
+        // The node a rewritten node links to: the next node read that stays, or where the nodes read end
+        def successor(index: Int): Option[DataObjectPointer] =
+          nodes.indices.find(j => j > index && !change.unlinked.contains(j)).map(nodes(_).pointer)
+            .orElse(nodes.last.node.next)
+        nodes.indices.foreach: i =>
+          val rn = nodes(i)
+          change.rewrites.get(i) match
+            case Some(r) =>
+              // Removing copies only shrinks a node: it is never split
+              require(r.inserted.isEmpty, "a removal split a node")
+              tx.overwrite(rn.pointer, rn.state.revision,
+                DataBuffer(RecordCodec.encode(OverflowNode(r.edges, successor(i)))))
+            case None if change.unlinked.contains(i) => delete(rn)
+            case None => lock(rn.pointer, rn.state.revision)
+        None
+
+  private def lock(ptr: DataObjectPointer, revision: ObjectRevision)(using tx: Transaction): Unit =
+    tx.sharedLockRevision(ptr, revision)
+
+  /** Overwrites each entry with a tombstone at its key's revision as read */
+  private def stageTombstones(entries: Vector[(GraphId, ReadIndexEntry)])(using Transaction): Future[Unit] =
+    if entries.isEmpty then
+      Future.unit
+    else
+      val tombstone = Value(RecordCodec.encode(IndexEntry.Removed(token)))
+      db.indexes.tree(IndexKind.Edge).flatMap(_.prepareUpdates(entries.toList.map: (id, read) =>
+        TKVLInsert(ObjectReads.idKey(id), tombstone, requiredRevision = Some(read.revision)), Nil))
+
+  /** Deletes each entry at its key's revision as read, one batch per label tree */
+  private def stageLabelDeletes(entries: Vector[LabelEntry])(using Transaction): Future[Unit] =
+    entries.groupBy(_.host.id).values.foldLeft(Future.unit): (acc, ofTree) =>
+      acc.flatMap: _ =>
+        db.indexes.labelTree(ofTree.head.host).flatMap(_.prepareUpdates(Nil, Nil,
+          deletesAtRevision = ofTree.toList.map(l => l.key -> l.revision)))
+
+  /** Deletes a property tree's host and nodes at their revisions as read, and the large values */
+  private def deleteOwned(owned: OwnedObjects)(using Transaction): Unit =
+    owned.tree.foreach: t =>
+      t.host.pointer match
+        case host: KeyValueObjectPointer =>
+          Allocation.deleteTreeHost(host, t.host.revision, t.rootRevision, t.host.refcount)
+        case other => throw IllegalStateException(s"a property tree's host is not a KeyValue object: $other")
+      t.nodes.foreach(o => Allocation.deleteAt(o.pointer, o.revision, o.refcount))
+    owned.large.foreach((ptr, refcount) => Allocation.delete(ptr, refcount))
+
+private[removal] object CleanupBatch:
+
+  /** The read's result, None if it found its object deleted */
+  def optional[A](read: Future[A])(using ExecutionContext): Future[Option[A]] =
+    read.map(Some(_)).recover:
+      case e: InvalidObject if e.provesDeletion => None
+
+  /** A vertex left with no list goes back to (empty) embedded edges */
+  def normalised(edges: EdgeSet): EdgeSet = edges match
+    case EdgeSet.Overflow(None, None) => EdgeSet.Embedded(Vector(), Vector())
+    case other => other

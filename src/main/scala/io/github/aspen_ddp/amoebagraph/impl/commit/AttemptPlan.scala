@@ -128,4 +128,4 @@ final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePla
   def treeWrites: Vector[PropertiesPlan] = (vertices.map(_.props) ++ edges.map(_.props)).filter(_.writesTree)
 
 /** The attempt found it raced another transaction: a fresh attempt may commit */
-private[commit] final class Collided(reason: String) extends Exception(reason) with NoStackTrace
+private[impl] final class Collided(reason: String) extends Exception(reason) with NoStackTrace

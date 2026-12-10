@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, RecordCodec}
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
@@ -14,7 +14,7 @@ import scala.concurrent.{ExecutionContext, Future}
 /** Stages a commit's changes to the vertex and edge indexes and to the label trees, each tree's in one batch, which
   * also checks the keys the transaction's reads saw in that tree (`ReadValidation.stageBatch`). Used for one attempt.
   */
-private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation):
+private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation, bytes: StagedBytes):
 
   import CommitAttempt.sequentially
   import IndexStaging.IndexWrite
@@ -27,7 +27,12 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
   private def batch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key])
                    (using Transaction): Future[Unit] =
     staged += ref
-    validation.stageBatch(ref, tree, inserts, deletes)
+    inserts.foreach(i => bytes.add(pairBytes(i.key, i.value)))
+    deletes.foreach(k => bytes.add(k.bytes.length))
+    validation.stageBatch(ref, tree, inserts, deletes, bytes)
+
+  private def pairBytes(key: Key, value: Value): Long =
+    key.bytes.length.toLong + value.bytes.length + Limits.PairOverhead
 
   /** Checks the keys read in every tree no write of the attempt touched, in a batch of requirements alone */
   def stageReadsElsewhere()(using Transaction): Future[Unit] =
@@ -85,6 +90,8 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
         case None if removes.nonEmpty =>
           Future.failed(Collided("the label tree of a removed vertex or edge was not found"))
         case None =>
+          // The new host holds its entries in nodes, and the tree's first entry in the index points to it
+          puts.foreach((k, v) => bytes.add(pairBytes(k, v)))
           db.indexes.newLabelHost(puts.toMap).map: host =>
             Some(TKVLInsert(ObjectReads.labelKey(label), Value(host.toArray), requireDoesNotExist = true))
     .flatMap: newLabels =>

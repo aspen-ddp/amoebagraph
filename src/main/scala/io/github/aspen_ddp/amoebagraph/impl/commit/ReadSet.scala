@@ -82,11 +82,11 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
   /** The trees whose keys were read */
   def trees: Set[IndexRef] = keys.keySet
 
-  /** Stages a tree's batch of writes, with the keys read in the tree checked alongside them (see above). A key read
+  /** Stages a tree's batch of writes, with the keys read in the tree checked alongside them (see above), each check counted in `bytes`. A key read
     * that changed since fails `ReadConflict`; other failures of the batch are left to the caller
     */
-  def stageBatch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key])
-                (using Transaction): Future[Unit] =
+  def stageBatch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key],
+                 bytes: StagedBytes)(using Transaction): Future[Unit] =
     val read = keys.getOrElse(ref, Map())
     def mismatch = throw ReadConflict()
     val checkedInserts = inserts.map: i =>
@@ -115,6 +115,7 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
     if checkedInserts.isEmpty && deletes.isEmpty && requireAtRevision.isEmpty && requireAbsent.isEmpty then
       Future.unit
     else
+      bytes.add(requireAtRevision.map(_._1.bytes.length.toLong).sum + requireAbsent.map(_.bytes.length.toLong).sum)
       tree.prepareUpdates(checkedInserts, plainDeletes.filterNot(absentDeletes.contains), deletesAtRevision,
         requireAtRevision, requireAbsent)
       .recoverWith:

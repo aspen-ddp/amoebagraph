@@ -109,8 +109,9 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     *  - `TooManyCollisions` when every attempt collided with other transactions: nothing was committed;
     *  - `CommitOutcomeUnknown` when an attempt's outcome was unknown and no later attempt settled it: the transaction
     *    may have committed;
-    *  - the domain errors of its writes: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` and
-    *    `VertexTooLargeToDelete`; nothing was committed.
+    *  - the domain errors of its writes: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`,
+    *    `VertexTooLargeToDelete` and `TransactionTooLarge` (it would stage more than
+    *    `DatabaseConfig.maxTransactionBytes`); nothing was committed.
     */
   def commit(maxAttempts: Int = 10): Future[Unit] =
     val first = synchronized:

@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict, VertexNotFound, VertexTooLargeToDelete}
-import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, PropertyTree, ReadIndexEntry, ReadNode}
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict, TransactionTooLarge, VertexNotFound, VertexTooLargeToDelete}
+import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, PropertyTree, ReadIndexEntry, ReadNode}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction, TransactionAborted, TransactionOutcomeUnknown}
@@ -30,16 +30,23 @@ import scala.concurrent.{ExecutionContext, Future}
   *                             `VertexTooLargeToDelete` (`AttemptPlanner.removalSize`). Tests lower it
   * @param readSet what the graph transaction's own reads saw
   * @param beforeCommit run once the attempt is staged and validated, just before it commits; for tests
+  * @param maxTransactionBytes the byte budget of the Aspen transaction: an attempt whose staged bytes (`StagedBytes`)
+  *                            exceed it fails `TransactionTooLarge`. By default the database's setting
+  *                            (`DatabaseConfig.maxTransactionBytes`); tests lower it below what the setting allows
   */
 class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
                     afterPlan: () => Future[Unit] = () => Future.unit,
                     afterEdgeReads: () => Future[Unit] = () => Future.unit,
                     maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval,
                     readSet: ReadSet = ReadSet(),
-                    beforeCommit: () => Future[Unit] = () => Future.unit):
+                    beforeCommit: () => Future[Unit] = () => Future.unit,
+                    maxTransactionBytes: Long = CommitAttempt.DatabaseBudget):
 
   private val client = db.client
   private val reads = db.reads
+  private val budget =
+    if maxTransactionBytes == CommitAttempt.DatabaseBudget then db.limits.config.maxTransactionBytes.toLong
+    else maxTransactionBytes
   private given ExecutionContext = client.clientContext
 
   import CommitAttempt.sequentially
@@ -102,7 +109,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   private def commit(plan: AttemptPlan, validation: ReadValidation): Future[Unit] =
     val tx = client.newTransaction()
-    val staged = Future.delegate(stage(plan, IndexStaging(db, validation))(using tx)).flatMap: _ =>
+    val staged = Future.delegate(stageWithinBudget(plan, validation)(using tx)).flatMap: _ =>
       val writtenTrees = plan.treeWrites.flatMap(_.existing).collect { case PropertySet.Tree(h) => h.id }.toSet
       // Operations that change nothing (removing an absent key), or none at all, still check what was read: the
       // transaction then holds the checks alone. With nothing read either, there is nothing to commit
@@ -135,7 +142,20 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
 
-  private def stage(plan: AttemptPlan, indexes: IndexStaging)(using Transaction): Future[Unit] =
+  /** Stages the plan, and fails `TransactionTooLarge` if it staged more than the byte budget. This is the one place
+    * the budget is enforced
+    */
+  private def stageWithinBudget(plan: AttemptPlan, validation: ReadValidation)(using Transaction): Future[Unit] =
+    val bytes = StagedBytes()
+    stage(plan, IndexStaging(db, validation, bytes))(using summon[Transaction], bytes).map: _ =>
+      if bytes.total > budget then
+        throw TransactionTooLarge(bytes.total, budget)
+
+  /** Counts the deletion of one object, or a change of its refcount */
+  private def deleted(n: Int = 1)(using bytes: StagedBytes): Unit =
+    bytes.add(n.toLong * StagedBytes.DeletionAllowance)
+
+  private def stage(plan: AttemptPlan, indexes: IndexStaging)(using Transaction, StagedBytes): Future[Unit] =
     val created = plan.vertices.filter(_.change.created.isDefined).map(_.change.id)
     val newEdges = plan.edges.flatMap(_.change.created)
     val removedVertices = plan.vertices.flatMap(_.removal)
@@ -171,13 +191,15 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     yield ()
 
   /** Deletes a removed vertex, its overflow nodes and what its properties hold, each at its revision as read */
-  private def deleteVertex(r: VertexRemoval)(using Transaction): Unit =
+  private def deleteVertex(r: VertexRemoval)(using Transaction, StagedBytes): Unit =
+    deleted(1 + r.nodes.size)
     Allocation.deleteAt(r.read.pointer, r.read.state.revision, r.read.state.refcount)
     r.nodes.foreach(n => Allocation.deleteAt(n.pointer, n.state.revision, n.state.refcount))
     deleteOwned(r.props)
 
   /** Deletes a property tree's host and nodes at their revisions as read, and the large values */
-  private def deleteOwned(owned: OwnedObjects)(using Transaction): Unit =
+  private def deleteOwned(owned: OwnedObjects)(using Transaction, StagedBytes): Unit =
+    deleted(owned.tree.size + owned.tree.map(_.nodes.size).sum + owned.large.size)
     owned.tree.foreach: t =>
       t.host.pointer match
         case host: KeyValueObjectPointer =>
@@ -195,7 +217,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     * @param copyProps the property set of each edge whose copies are written
     */
   private def stageVertex(v: VertexPlan, pointers: Map[GraphId, DataObjectPointer],
-                          copyProps: Map[GraphId, PropertySet])(using tx: Transaction): Future[Unit] =
+                          copyProps: Map[GraphId, PropertySet])
+                         (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
     def newCopy(e: EdgeEnd) = EdgeCopy(e.edgeId, e.label, pointers(e.otherId), e.otherId, copyProps(e.edgeId), token)
     def rewritten(c: EdgeCopy) = copyProps.get(c.edgeId).map(p => c.copy(properties = p))
     def rewrite(c: EdgeCopy) = rewritten(c).getOrElse(c)
@@ -206,6 +229,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     val propsInVertex = v.props.changesProperties && !v.props.inTree
     def write(record: VertexRecord): Unit =
       val content = RecordCodec.encode(record)
+      bytes.add(content.length)
       v.existing match
         case None => Allocation.writeAllocated(pointers(v.change.id), content)
         case Some(rv) => tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(content))
@@ -262,8 +286,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     */
   private def stageList(head: Option[DataObjectPointer], nodes: Vector[ReadNode], adds: Vector[EdgeCopy],
                         rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId])
-                       (using tx: Transaction): Future[Option[Option[DataObjectPointer]]] =
-    def delete(rn: ReadNode) = Allocation.deleteAt(rn.pointer, rn.state.revision, rn.state.refcount)
+                       (using tx: Transaction, bytes: StagedBytes): Future[Option[Option[DataObjectPointer]]] =
+    def delete(rn: ReadNode) =
+      deleted()
+      Allocation.deleteAt(rn.pointer, rn.state.revision, rn.state.refcount)
     val change = EdgeListPlanner.planListChange(nodes.map(_.node), rewrite, remove, adds, db.limits.objectLimit)
     if change.emptied then
       nodes.foreach(delete)
@@ -278,7 +304,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           val rn = nodes(index)
           // A node that no longer holds its contents links to the new nodes holding the rest, which link on
           newNodes(r.inserted, successor(index)).map: next =>
-            tx.overwrite(rn.pointer, rn.state.revision, DataBuffer(RecordCodec.encode(OverflowNode(r.edges, next))))
+            val content = RecordCodec.encode(OverflowNode(r.edges, next))
+            bytes.add(content.length)
+            tx.overwrite(rn.pointer, rn.state.revision, DataBuffer(content))
         _ = change.unlinked.foreach(i => delete(nodes(i)))
         newHead <- newNodes(change.newHeads, head)
       yield
@@ -288,15 +316,19 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     * pointer, or `last` when there are none: the caller stores it in the same transaction
     */
   private def newNodes(contents: Vector[Vector[EdgeCopy]], last: Option[DataObjectPointer])
-                      (using Transaction): Future[Option[DataObjectPointer]] =
+                      (using Transaction, StagedBytes): Future[Option[DataObjectPointer]] =
     sequentially(contents)(_ => Allocation.allocateFirst(db.nodeAllocator)).map: ptrs =>
       val links = ptrs.drop(1).map(Some(_)) :+ last
       contents.indices.foreach: i =>
-        Allocation.writeAllocated(ptrs(i), RecordCodec.encode(OverflowNode(contents(i), links(i))))
+        val content = RecordCodec.encode(OverflowNode(contents(i), links(i)))
+        summon[StagedBytes].add(content.length)
+        Allocation.writeAllocated(ptrs(i), content)
       ptrs.headOption.orElse(last)
 
   /** Stages a property change, returning the new property set, and deletes the large values it frees */
-  private def stageProperties(p: PropertiesPlan)(using Transaction): Future[PropertySet] =
+  private def stageProperties(p: PropertiesPlan)(using Transaction, StagedBytes): Future[PropertySet] =
+    val bytes = summon[StagedBytes]
+    val nodeSize = db.limits.config.propertyTreeNodeSize
     val staged = (p.changesProperties, p.plan.toTree, p.existing) match
       case (false, _, existing) => Future.successful(existing.getOrElse(PropertySet.Embedded(Map())))
       case (true, true, Some(PropertySet.Tree(host))) =>
@@ -305,27 +337,35 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           values <- storeValues(changed)
           tree <- reads.propertyTree(host)
           inserts = values.toList.map((k, sv) => TKVLInsert(PropertyTree.key(k), PropertyTree.value(sv)))
+          _ = bytes.add(nodeSize.toLong * (inserts.size + p.plan.removed.size))
           _ <- tree.prepareUpdates(inserts, p.plan.removed.toList.map(PropertyTree.key))
         yield
           PropertySet.Tree(host)
       case (true, true, _) =>
         for
           values <- storeValues(p.plan.entries)
-          host <- PropertyTree.newHost(client, db.nodeAllocator, db.limits.config.propertyTreeNodeSize, values)
+          host <- PropertyTree.newHost(client, db.nodeAllocator, nodeSize, values)
         yield
+          // The entries fill the new tree's nodes, and the host holds its root
+          bytes.add(values.map((k, sv) =>
+            k.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong + PropertyTree.value(sv).bytes.length +
+              Limits.PairOverhead).sum)
           PropertySet.Tree(host)
       case (true, false, _) =>
         storeValues(p.plan.entries).map(PropertySet.Embedded(_))
     staged.map: props =>
+      deleted(p.freed.size)
       p.freed.foreach((ptr, refcount) => Allocation.delete(ptr, refcount))
       props
 
   /** The stored form of each decided value, allocating the objects of new large values */
-  private def storeValues(entries: Map[String, ValueDecision])(using Transaction): Future[Map[String, StoredValue]] =
+  private def storeValues(entries: Map[String, ValueDecision])
+                         (using Transaction, StagedBytes): Future[Map[String, StoredValue]] =
     sequentially(entries.toVector):
       case (k, ValueDecision.Keep(v)) => Future.successful(k -> v)
       case (k, ValueDecision.Inline(b)) => Future.successful(k -> StoredValue.Inline(b))
       case (k, ValueDecision.NewLarge(b)) =>
+        summon[StagedBytes].add(b.size)
         db.nodeAllocator.allocateDataObject(DataBuffer(b.toByteArray)).map(p => k -> StoredValue.Large(p, b.size))
     .map(_.toMap)
 
@@ -346,6 +386,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     .map(_ => ())
 
 object CommitAttempt:
+
+  /** `maxTransactionBytes` meaning the database's setting */
+  val DatabaseBudget: Long = -1L
 
   /** The most objects the removal of one vertex may touch (`AttemptPlanner.removalSize`): the vertex's objects, its
     * edges' objects and index entries, and each neighbour's object holding a copy. Removing a vertex with more fails

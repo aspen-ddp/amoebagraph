@@ -232,7 +232,9 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
               reads.listNodes(start, more => enough(already ++ more))
                 .map(more => r.copy(nodes = nodes + (direction -> (already ++ more))))
 
-  /** The edge's entry in its label's tree, if there is one */
+  /** The edge's entry in its label's tree, if there is one. A tree deleted since its host was read holds none: only an
+    * empty tree is deleted
+    */
   private def labelEntry(c: EdgeCopy): Future[Option[LabelRead]] =
     val key = ObjectReads.idKey(c.edgeId)
     reads.labelHost(IndexKind.EdgeLabel, c.label).flatMap:
@@ -240,6 +242,8 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
       case Some(host) =>
         db.indexes.labelTree(host).flatMap(_.get(key)).map(_.map: vs =>
           LabelRead(host, key, ObjectReads.labelEntry(vs.value), vs.revision))
+        .recover:
+          case e: InvalidObject if e.provesDeletion => None
 
   /** What a property set holds that still exists: its tree, read whole, and its large values */
   private def ownedObjects(props: PropertySet): Future[OwnedObjects] =

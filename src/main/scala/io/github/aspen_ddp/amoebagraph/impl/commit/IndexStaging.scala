@@ -3,11 +3,11 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, ObjectReads}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, Limits, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, LabelEntry, RecordCodec}
-import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, ObjectRevision, Value}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -17,19 +17,19 @@ import scala.concurrent.{ExecutionContext, Future}
 private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation, bytes: StagedBytes):
 
   import CommitAttempt.sequentially
-  import IndexStaging.IndexWrite
+  import IndexStaging.{IndexWrite, TreeDeleted}
 
   private given ExecutionContext = db.client.clientContext
 
   /** The trees batched so far: a tree gets one batch per transaction, which updates each of its nodes once */
   private var staged = Set.empty[IndexRef]
 
-  private def batch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key])
-                   (using Transaction): Future[Unit] =
+  private def batch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key],
+                    requireAtRevision: List[(Key, ObjectRevision)] = Nil)(using Transaction): Future[Unit] =
     staged += ref
     inserts.foreach(i => bytes.add(pairBytes(i.key, i.value)))
     deletes.foreach(k => bytes.add(k.bytes.length))
-    validation.stageBatch(ref, tree, inserts, deletes, bytes)
+    validation.stageBatch(ref, tree, inserts, deletes, bytes, requireAtRevision)
 
   private def pairBytes(key: Key, value: Value): Long =
     key.bytes.length.toLong + value.bytes.length + Limits.PairOverhead
@@ -66,13 +66,19 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
   /** Inserts each new id into its label's tree, creating the tree of a label used for the first time, and deletes
     * each removed id from its label's tree. An id removed and created again under one label is one insert, which
     * replaces its entry. A label another transaction used first since it was read is a collision: the next attempt
-    * finds its tree
+    * finds its tree.
+    *
+    * Every existing tree written requires its label's key in the label index at the revision read, which changes only
+    * when the empty tree is deleted (`LabelDeletion`): no write lands in a deleted tree. A tree deleted since it was
+    * read, its host or a node found deleted or its key changed, is a collision: the next attempt finds the label
+    * absent, and creates a new tree
     *
     * @param kind the vertex or edge label index
+    * @param hosts each label's host and key revision as read, None for a label not used yet
     * @param inserts the label, id and entry (pointer and creating token) of each new vertex or edge
     * @param deletes the label and id of each removed vertex or edge
     */
-  def stageLabels(kind: IndexKind, hosts: Map[String, Option[KeyValueObjectPointer]],
+  def stageLabels(kind: IndexKind, hosts: Map[String, Option[LabelHost]],
                   inserts: Vector[(String, GraphId, LabelEntry)], deletes: Vector[(String, GraphId)])
                  (using Transaction): Future[Unit] =
     val labels = (inserts.map(_._1) ++ deletes.map(_._1)).distinct
@@ -83,10 +89,12 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
       val puts = insertsByLabel.getOrElse(label, Vector())
       val removes = deletesByLabel.getOrElse(label, Vector()).filterNot(k => puts.exists(_._1 == k))
       hosts(label) match
-        case Some(host) =>
+        case Some(LabelHost(host, _)) =>
           db.indexes.labelTree(host)
             .flatMap(batch(IndexRef.LabelTree(host), _, puts.toList.map((k, v) => TKVLInsert(k, v)), removes.toList))
-            .map(_ => None)
+            .map(_ => Option.empty[TKVLInsert])
+            .recoverWith:
+              case e: InvalidObject if e.provesDeletion => Future.failed(Collided(TreeDeleted))
         case None if removes.nonEmpty =>
           Future.failed(Collided("the label tree of a removed vertex or edge was not found"))
         case None =>
@@ -96,13 +104,17 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
             Some(TKVLInsert(ObjectReads.labelKey(label), Value(host.toArray), requireDoesNotExist = true))
     .flatMap: newLabels =>
       val ref = IndexRef.Index(kind)
-      if newLabels.flatten.isEmpty && !validation.trees.contains(ref) then
+      val existing = labels.flatMap(l => hosts(l).map(h => ObjectReads.labelKey(l) -> h.revision)).toList
+      if newLabels.flatten.isEmpty && existing.isEmpty && !validation.trees.contains(ref) then
         Future.unit
       else
-        db.indexes.tree(kind).flatMap(batch(ref, _, newLabels.flatten.toList, Nil)).recoverWith:
+        db.indexes.tree(kind).flatMap(batch(ref, _, newLabels.flatten.toList, Nil, existing)).recoverWith:
           case _: KeyAlreadyExists => Future.failed(Collided("a label's first use lost to another transaction's"))
+          case _: KeyNotAtRevision => Future.failed(Collided(TreeDeleted))
 
 private[commit] object IndexStaging:
+
+  private val TreeDeleted = "a label tree was deleted after it was read"
 
   /** An entry written for `id` in the vertex or edge index.
     *

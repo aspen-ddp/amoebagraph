@@ -2,10 +2,10 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Edge, GraphId}
-import io.github.aspen_ddp.amoebagraph.impl.{ReadEdge, ReadIndexEntry, ReadNode, ReadTree, ReadVertex, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.{LabelHost, ReadEdge, ReadIndexEntry, ReadNode, ReadTree, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{PropertyPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, StoredValue}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectRefcount}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRefcount}
 
 import scala.util.control.NoStackTrace
 
@@ -127,14 +127,15 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
 
 /** An attempt's reads and plans.
   *
-  * @param vertexLabelHosts the host of each label of a new or removed vertex, None for a label not used yet
+  * @param vertexLabelHosts the host of each label of a new or removed vertex, with its label key's revision as read;
+  *                         None for a label not used yet
   * @param edgeLabelHosts the same for each label of a new or removed edge
   * @param register the removal register as the attempt read it: whenever an operation names an edge or removes a
   *                 vertex
   */
 final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePlan],
-                             vertexLabelHosts: Map[String, Option[KeyValueObjectPointer]],
-                             edgeLabelHosts: Map[String, Option[KeyValueObjectPointer]],
+                             vertexLabelHosts: Map[String, Option[LabelHost]],
+                             edgeLabelHosts: Map[String, Option[LabelHost]],
                              register: Option[RemovalRegister] = None):
   /** Whether any object that exists is written. Exact: the commit's pin depends on it */
   def writesExisting: Boolean = vertices.exists(_.writesExisting) || edges.exists(_.writesExisting)

@@ -85,9 +85,14 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
   /** Stages a tree's batch of writes, with the keys read in the tree checked alongside them (see above), each check
     * counted in `bytes`. A key read that changed since fails `ReadConflict`; other failures of the batch are left to
     * the caller
+    *
+    * @param requireAtRevision keys the caller requires at a revision, alongside those the read set adds; one the read
+    *                          set or the batch's writes already cover is left to them. A `KeyNotAtRevision` on such a
+    *                          key is left to the caller
     */
   def stageBatch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key],
-                 bytes: StagedBytes)(using Transaction): Future[Unit] =
+                 bytes: StagedBytes, requireAtRevision: List[(Key, ObjectRevision)] = Nil)
+                (using Transaction): Future[Unit] =
     val read = keys.getOrElse(ref, Map())
     def mismatch = throw ReadConflict()
     val checkedInserts = inserts.map: i =>
@@ -111,14 +116,15 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
     // Deleting a key read absent is a requirement that it stays absent: there is nothing to delete
     val absentDeletes = plainDeletes.filter(k => read.get(k).contains(None)).toSet
     val unwritten = read.filter((k, _) => !written.contains(k) && !deletes.contains(k))
-    val requireAtRevision = unwritten.collect { case (k, Some(rev)) => k -> rev }.toList
+    val required = requireAtRevision.filter((k, _) => !read.contains(k) && !written.contains(k) && !deletes.contains(k))
+    val atRevision = unwritten.collect { case (k, Some(rev)) => k -> rev }.toList ++ required
     val requireAbsent = unwritten.collect { case (k, None) => k }.toList ++ absentDeletes
-    if checkedInserts.isEmpty && deletes.isEmpty && requireAtRevision.isEmpty && requireAbsent.isEmpty then
+    if checkedInserts.isEmpty && deletes.isEmpty && atRevision.isEmpty && requireAbsent.isEmpty then
       Future.unit
     else
-      bytes.add(requireAtRevision.map(_._1.bytes.length.toLong).sum + requireAbsent.map(_.bytes.length.toLong).sum)
+      bytes.add(atRevision.map(_._1.bytes.length.toLong).sum + requireAbsent.map(_.bytes.length.toLong).sum)
       tree.prepareUpdates(checkedInserts, plainDeletes.filterNot(absentDeletes.contains), deletesAtRevision,
-        requireAtRevision, requireAbsent)
+        atRevision, requireAbsent)
       .recoverWith:
         case _: KeyNotAbsent => Future.failed(ReadConflict())
         case e: KeyNotAtRevision if read.contains(e.key) => Future.failed(ReadConflict())

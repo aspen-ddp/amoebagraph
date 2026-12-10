@@ -5,12 +5,14 @@ import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Indexes, PropertyTree, TransactionReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, CommitLoop, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, PropertySet, RecordCodec}
+import io.github.aspen_ddp.amoebagraph.impl.tombstones.LabelDeletion
 import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision}
 
 import java.util.UUID
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.duration.Duration
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -504,3 +506,133 @@ class ConcurrencySuite extends GraphTestSuite:
     yield
       outcome should be(AttemptOutcome.Committed)
       k should be(Some(str("v")))
+
+  /** The label key's value in the label index of `kind` */
+  private def labelState(db: GraphDatabase, kind: IndexKind, label: String)
+                        (using ExecutionContext): Future[ValueState] =
+    db.indexes.tree(kind).flatMap(_.get(Key(label))).map(_.getOrElse(fail(s"no label key for $label")))
+
+  private def labelHost(state: ValueState): KeyValueObjectPointer = KeyValueObjectPointer(state.value.bytes)
+
+  /** Deletes the label's tree (`LabelDeletion.deleteIfEmpty`), its state read just before, once only. The outcome and
+    * the label's state as read are kept in `outcome` and `deleted`
+    */
+  private def deletion(db: GraphDatabase, kind: IndexKind, label: String,
+                       outcome: AtomicReference[Option[LabelDeletion.Outcome]],
+                       deleted: AtomicReference[Option[ValueState]])(using ExecutionContext): () => Future[Unit] =
+    once:
+      for
+        state <- labelState(db, kind, label)
+        o <- LabelDeletion.deleteIfEmpty(db, kind, Key(label), state)
+        _ <- waitForTransactionsToComplete()
+      yield
+        deleted.set(Some(state))
+        outcome.set(Some(o))
+
+  private def labelled(db: GraphDatabase, label: String)(using ExecutionContext): Future[Set[GraphId]] =
+    var found = Set.empty[GraphId]
+    db.foreachVertexWithLabel(label)(v => Future.successful { found += v.id }).map(_ => found)
+
+  private def edgesLabelled(db: GraphDatabase, label: String)(using ExecutionContext): Future[Set[GraphId]] =
+    var found = Set.empty[GraphId]
+    db.foreachEdgeWithLabel(label)(e => Future.successful { found += e.id }).map(_ => found)
+
+  atest("a commit racing the deletion of its label's tree retries into a new tree"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    val outcome = AtomicReference(Option.empty[LabelDeletion.Outcome])
+    val deleted = AtomicReference(Option.empty[ValueState])
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "temp"))
+      _ <- commit(db)(_.removeVertex(id("a")))
+      tx = db.newTransaction()
+      race = deletion(db, IndexKind.VertexLabel, "temp", outcome, deleted)
+      _ <- CommitLoop.run(10, _ => Duration.Zero, may =>
+        attempts.incrementAndGet()
+        new CommitAttempt(db, Vector(Operation.AddVertex(id("b"), "temp", Map())), tx.token, may.isDefined, race,
+          readSet = tx.readSet).run())
+      _ <- waitForTransactionsToComplete()
+      walked <- labelled(db, "temp")
+      now <- labelState(db, IndexKind.VertexLabel, "temp")
+    yield
+      outcome.get should be(Some(LabelDeletion.Outcome.Deleted))
+      attempts.get should be(2)
+      walked should be(Set(id("b")))
+      labelHost(now) should not be (labelHost(deleted.get.get))
+
+  atest("a commit racing the deletion of its edge label's tree retries into a new tree"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    val outcome = AtomicReference(Option.empty[LabelDeletion.Outcome])
+    val deleted = AtomicReference(Option.empty[ValueState])
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("x"), "person")
+        tx.addVertex(id("y"), "person")
+        tx.addEdge(id("a"), "temp", id("x"), id("y"))
+      _ <- commit(db)(_.removeEdge(id("a")))
+      tx = db.newTransaction()
+      race = deletion(db, IndexKind.EdgeLabel, "temp", outcome, deleted)
+      _ <- CommitLoop.run(10, _ => Duration.Zero, may =>
+        attempts.incrementAndGet()
+        new CommitAttempt(db, Vector(Operation.AddEdge(id("b"), "temp", id("x"), id("y"), Map())), tx.token,
+          may.isDefined, race, readSet = tx.readSet).run())
+      _ <- waitForTransactionsToComplete()
+      walked <- edgesLabelled(db, "temp")
+      now <- labelState(db, IndexKind.EdgeLabel, "temp")
+    yield
+      outcome.get should be(Some(LabelDeletion.Outcome.Deleted))
+      attempts.get should be(2)
+      walked should be(Set(id("b")))
+      labelHost(now) should not be (labelHost(deleted.get.get))
+
+  atest("a commit whose label tree is deleted after staging retries into a new tree"):
+    given ExecutionContext = executionContext
+    val outcome = AtomicReference(Option.empty[LabelDeletion.Outcome])
+    val deleted = AtomicReference(Option.empty[ValueState])
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "temp"))
+      _ <- commit(db)(_.removeVertex(id("a")))
+      tx = db.newTransaction()
+      race = deletion(db, IndexKind.VertexLabel, "temp", outcome, deleted)
+      _ <- CommitLoop.run(10, _ => Duration.Zero, may =>
+        new CommitAttempt(db, Vector(Operation.AddVertex(id("b"), "temp", Map())), tx.token, may.isDefined,
+          readSet = tx.readSet, beforeCommit = race).run())
+      _ <- waitForTransactionsToComplete()
+      walked <- labelled(db, "temp")
+      now <- labelState(db, IndexKind.VertexLabel, "temp")
+    yield
+      outcome.get should be(Some(LabelDeletion.Outcome.Deleted))
+      walked should be(Set(id("b")))
+      labelHost(now) should not be (labelHost(deleted.get.get))
+
+  atest("a commit whose label key is deleted after staging, its tree kept, fails the key requirement and retries"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    for
+      db <- newDatabase()
+      _ <- commit(db)(_.addVertex(id("a"), "temp"))
+      _ <- commit(db)(_.removeVertex(id("a")))
+      before <- labelState(db, IndexKind.VertexLabel, "temp")
+      // Only the label key goes: the tree's host and nodes stay, so only the key requirement stops the insert
+      race = once:
+        db.client.transact: tx =>
+          given Transaction = tx
+          db.indexes.tree(IndexKind.VertexLabel)
+            .flatMap(_.prepareUpdates(Nil, Nil, deletesAtRevision = List(Key("temp") -> before.revision)))
+        .flatMap(_ => waitForTransactionsToComplete())
+      tx = db.newTransaction()
+      _ <- CommitLoop.run(10, _ => Duration.Zero, may =>
+        attempts.incrementAndGet()
+        new CommitAttempt(db, Vector(Operation.AddVertex(id("b"), "temp", Map())), tx.token, may.isDefined,
+          readSet = tx.readSet, beforeCommit = race).run())
+      _ <- waitForTransactionsToComplete()
+      walked <- labelled(db, "temp")
+      now <- labelState(db, IndexKind.VertexLabel, "temp")
+    yield
+      attempts.get should be(2)
+      walked should be(Set(id("b")))
+      labelHost(now) should not be (labelHost(before))

@@ -20,6 +20,11 @@ final case class ReadNode(pointer: DataObjectPointer, state: DataObjectState, no
 /** An entry of the vertex or edge index as read, with the revision of its key */
 final case class ReadIndexEntry(entry: IndexEntry, revision: ObjectRevision)
 
+/** A label's tree host, and the revision of the label's key in the label index as read: a commit writing into the tree
+  * requires the key at that revision, which changes only when the empty tree is deleted (`LabelDeletion`)
+  */
+final case class LabelHost(host: KeyValueObjectPointer, revision: ObjectRevision)
+
 /** An object as read for its deletion */
 final case class ReadObject(pointer: ObjectPointer, revision: ObjectRevision, refcount: ObjectRefcount)
 
@@ -115,8 +120,12 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
     * (`IndexKind.EdgeLabel`)
     */
   def labelHost(kind: IndexKind, label: String): Future[Option[KeyValueObjectPointer]] =
+    labelHostRead(kind, label).map(_.map(_.host))
+
+  /** The host of the label's tree, as `labelHost`, with the revision of the label's key as read */
+  def labelHostRead(kind: IndexKind, label: String): Future[Option[LabelHost]] =
     indexes.tree(kind).flatMap(_.get(ObjectReads.labelKey(label)))
-      .map(_.map(vs => KeyValueObjectPointer(vs.value.bytes)))
+      .map(_.map(vs => LabelHost(KeyValueObjectPointer(vs.value.bytes), vs.revision)))
 
   /** The pointer of the edge's outgoing vertex, which the edge index holds for `id`. None for a removed edge too */
   def edgeOutPointer(id: GraphId): Future[Option[DataObjectPointer]] =

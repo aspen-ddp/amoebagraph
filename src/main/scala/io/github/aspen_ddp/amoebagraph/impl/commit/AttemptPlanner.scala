@@ -2,10 +2,10 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
@@ -370,8 +370,8 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
     vertices.flatMap(_.removal).filter(r => AttemptPlanner.removalSize(r, edgeRemovals) > maxObjectsPerRemoval)
       .map(_.id).toSet
 
-  private def labelHosts(kind: IndexKind, labels: Vector[String]): Future[Map[String, Option[KeyValueObjectPointer]]] =
-    Future.sequence(labels.distinct.map(l => reads.labelHost(kind, l).map(l -> _))).map(_.toMap)
+  private def labelHosts(kind: IndexKind, labels: Vector[String]): Future[Map[String, Option[LabelHost]]] =
+    Future.sequence(labels.distinct.map(l => reads.labelHostRead(kind, l).map(l -> _))).map(_.toMap)
 
 object AttemptPlanner:
 

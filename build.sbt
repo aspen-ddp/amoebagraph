@@ -24,6 +24,10 @@ lazy val root = (project in file(".")).
       scalapb.gen(flatPackage = true, scala3Sources = true) -> (Compile / sourceManaged).value
     ),
 
+    // Projects built on AmoebaGraph use its test fixtures (GraphTestSuite): the tests jar is published with it
+    Test / publishArtifact := true,
+    Test / packageDoc / publishArtifact := false,
+
     Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "10", "5"),
     // Aspen's test fixtures: silences logging
     Test / testOptions += Tests.Setup(cl => cl.loadClass("io.github.aspen_ddp.aspen.TestLoggingConfig$").getField("MODULE$").get(null)),

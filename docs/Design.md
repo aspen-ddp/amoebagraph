@@ -14,7 +14,7 @@ its own: each process using the library is an Aspen client, and Aspen's hosts st
 background cleanup, below).
 
 Not included: a query language, property indexes, full-text or geo search, id generation, multi-valued properties or
-meta-properties. A TinkerPop frontend is meant to be built on top as a separate project.
+meta-properties. The TinkerPop frontend is a separate project, `amoebagraph-tinkerpop`.
 
 ## Storage model
 

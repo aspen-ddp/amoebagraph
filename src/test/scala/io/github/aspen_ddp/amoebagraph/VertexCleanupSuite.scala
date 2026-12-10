@@ -145,6 +145,18 @@ class VertexCleanupSuite extends GraphTestSuite:
       // v's tree, e1's tree and e2's large value
       owned.size shouldBe 3
 
+  atest("a cleanup with every step apart removes every edge copy, entry and tree, then the vertex and its entry"):
+    given ExecutionContext = executionContext
+    for
+      db <- graph()
+      v <- pointer(db, id("v"))
+      owned <- ownedByV(db)
+      token <- beginRemoval(db, id("v"))
+      _ <- cleanUp(db, v, token, everyStepApart = true)
+      _ <- checkCleanedUp(db, v, token, owned)
+    yield
+      owned.size shouldBe 3
+
   atest("a cleanup over the budget takes several batches"):
     given ExecutionContext = executionContext
     val ns = (1 to 30).map(i => s"n$i").toVector

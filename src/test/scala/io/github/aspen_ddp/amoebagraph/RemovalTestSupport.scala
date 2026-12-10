@@ -52,16 +52,17 @@ object RemovalTestSupport:
   /** Runs the cleanup of the vertex at `v`, whose removal `token` began, to its end: `VertexCleanup.step` again and
     * again, a step that failed as a race does (TransactionAborted, TransactionOutcomeUnknown, Collided) run again,
     * until one is `Done`; any other failure fails it. Waits for the transactions to settle after each step. Returns
-    * the number of steps that did not fail
+    * the number of steps that did not fail. As `VertexCleanupTask` does, a step after a race runs apart
     *
     * @param budget the byte budget of each batch, None for the database's
+    * @param everyStepApart run every step apart, not only those after a race
     */
-  def cleanUp(db: GraphDatabase, v: DataObjectPointer, token: UUID, budget: Option[Long] = None)
-             (using suite: GraphTestSuite): Future[Int] =
+  def cleanUp(db: GraphDatabase, v: DataObjectPointer, token: UUID, budget: Option[Long] = None,
+              everyStepApart: Boolean = false)(using suite: GraphTestSuite): Future[Int] =
     given ExecutionContext = suite.executionContext
     val bytes = budget.getOrElse(db.limits.config.maxTransactionBytes.toLong)
     def loop(steps: Int, failed: Int): Future[Int] =
-      VertexCleanup.step(db, v, token, bytes).transformWith: result =>
+      VertexCleanup.step(db, v, token, bytes, apart = everyStepApart || failed > 0).transformWith: result =>
         suite.waitForTransactionsToComplete().flatMap: _ =>
           result match
             case Success(CleanupProgress.Done) => Future.successful(steps + 1)

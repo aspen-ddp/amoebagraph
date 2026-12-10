@@ -76,6 +76,11 @@ object VertexCleanupTask extends DurableTaskFactory:
     case Some(e) if isRace(e) => math.max(math.min(floor, full), budget / 2)
     case Some(_) => budget
 
+  /** Whether the step after one that ended with `failure` runs apart (`VertexCleanup.step`): after a race only. A
+    * batch that raced may have raced a busy neighbour's node, which changes faster than a whole batch reads
+    */
+  def apartAfter(failure: Option[Throwable]): Boolean = failure.exists(isRace)
+
   /** The least time between two log lines of one task's unexpected failures */
   val UnexpectedFailureLogPeriod: FiniteDuration = Duration(1, TimeUnit.MINUTES)
 
@@ -91,7 +96,8 @@ object VertexCleanupTask extends DurableTaskFactory:
   * through its own client first. A failed load or step (a batch that raced, an unreachable store) is tried again after
   * a random wait of up to a second (`CommitLoop.defaultBackoff`), with no limit on attempts: giving up would leave the
   * removal's register entry forever. A step that raced is tried again with half the byte budget, down to a floor, and
-  * the full budget is back after a step that commits (`nextBudget`). A race is logged at debug; any other failure at
+  * the full budget is back after a step that commits (`nextBudget`); it also runs apart, removing the neighbours'
+  * copies in small transactions of their own first (`apartAfter`). A race is logged at debug; any other failure at
   * warn, at most once a minute (`UnexpectedFailureLogPeriod`), since one that persists (a bug, a host with an old jar)
   * would otherwise keep the entry with no trace. Completes `completed` with None when done; fails it with
   * `TaskStopped` when stopped.
@@ -134,23 +140,27 @@ class VertexCleanupTask(client: AspenClient, val taskPointer: DurableTaskPointer
     else Future.delegate(GraphDatabase.loadByUuid(client, database)).recoverWith:
       case e => afterFailure(s"Loading database $database", e, failures).flatMap(_ => load(failures + 1))
 
-  /** Runs the steps of the vertex's cleanup until one is `Done`, each with the byte budget `nextBudget` gives */
-  private def clean(db: GraphDatabase, vertex: DataObjectPointer, budget: Long, failures: Int): Future[Unit] =
+  /** Runs the steps of the vertex's cleanup until one is `Done`, each with the byte budget `nextBudget` gives, and
+    * apart after a race (`apartAfter`)
+    */
+  private def clean(db: GraphDatabase, vertex: DataObjectPointer, budget: Long, failures: Int,
+                    apart: Boolean): Future[Unit] =
     val full = db.limits.config.maxTransactionBytes.toLong
     val floor = Limits.minTransactionBytes(db.limits.objectLimit, db.limits.indexNodeSize)
     if isStopped then
       Future.failed(TaskStopped())
     else
-      Future.delegate(VertexCleanup.step(db, vertex, token, budget)).transformWith:
+      Future.delegate(VertexCleanup.step(db, vertex, token, budget, apart)).transformWith:
         case Success(CleanupProgress.Done) => Future.unit
-        case Success(CleanupProgress.Continuing) => clean(db, vertex, full, 0)
+        case Success(CleanupProgress.Continuing) => clean(db, vertex, full, 0, apart = false)
         case Failure(e) =>
           afterFailure("A step", e, failures).flatMap: _ =>
-            clean(db, vertex, VertexCleanupTask.nextBudget(budget, full, floor, Some(e)), failures + 1)
+            clean(db, vertex, VertexCleanupTask.nextBudget(budget, full, floor, Some(e)), failures + 1,
+              VertexCleanupTask.apartAfter(Some(e)))
 
   private def run(db: GraphDatabase): Future[Unit] =
     vertices.foldLeft(Future.unit): (done, vertex) =>
-      done.flatMap(_ => clean(db, vertex, db.limits.config.maxTransactionBytes.toLong, 0))
+      done.flatMap(_ => clean(db, vertex, db.limits.config.maxTransactionBytes.toLong, 0, apart = false))
 
   load(0).flatMap(run).onComplete:
     case Success(_) => promise.trySuccess(None)

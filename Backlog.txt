@@ -4,18 +4,18 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Cleanup batches on a busy neighbour node
-  The durable removal's cleanup (impl/removal/CleanupBatch: stageNeighbour, stageList), the task's loop
-  (VertexCleanupTask.nextBudget)
-  A batch writes, at its revision as read, the neighbour's node holding its copy of the edge (often a hub's head
-  node), and the predecessor of a node it unlinks. Any concurrent change to those, an edge added to a hub included,
-  aborts the batch. The task halves its
-  budget after each raced step, down to a batch of one edge, but a node changed faster than a single-edge batch
-  commits keeps V's cleanup, and V's register entry, from finishing: a liveness risk, not a safety one (reads hide the
-  dangling edges). What the batch only reads of a neighbour is not locked.
+Cleanup against a node rewritten faster than a read and a commit
+  The durable removal's cleanup (impl/removal/CleanupBatch.commitApart, VertexCleanupTask.apartAfter)
+  After a race a cleanup step removes each neighbour's copies in a small transaction of its own, re-reading the
+  neighbour: it races the neighbour's writers over one read and one commit. A node (often a hub's head) rewritten
+  faster than that still keeps V's cleanup, and V's register entry, from finishing: a liveness risk, not a safety one.
   Notes:
-  - A copy removal could be made without the node's revision: Aspen appends, or a retry that re-reads only the one
-    node, as a small transaction of its own.
+  - Writers could strip dangling copies from the nodes they rewrite: the busier the node, the sooner it is cleared.
+    It reverses the rule that only the task removes dangling copies (AttemptPlan.dangling) and needs the register in
+    every commit rewriting a list; a cached register is safe for this, as a vertex stays in it until its copies are
+    gone.
+  - Aspen appends (after "Appending edges instead of rewriting nodes"): a removal record appended to the node needs
+    no revision.
 
 Cleaning up empty label trees
   The label indexes (impl/Indexes), label host objects

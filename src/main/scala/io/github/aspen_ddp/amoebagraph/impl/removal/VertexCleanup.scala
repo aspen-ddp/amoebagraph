@@ -26,10 +26,11 @@ object VertexCleanup:
     * Aspen transaction of at most `maxTransactionBytes`. Done once the vertex object is deleted and the register no
     * longer names it, and Done at once, writing nothing, when the register's entry for it holds another token: that
     * entry is another removal's. Fails (TransactionAborted, TransactionOutcomeUnknown, Collided) when a batch raced;
-    * the caller runs it again
+    * the caller runs it again. `apart` (a step after a raced step) removes the neighbours' copies in small
+    * transactions of their own first (`CleanupBatch.commitApart`)
     */
   def step(db: GraphDatabase, vertex: DataObjectPointer, token: UUID,
-           maxTransactionBytes: Long): Future[CleanupProgress] =
+           maxTransactionBytes: Long, apart: Boolean = false): Future[CleanupProgress] =
     given ExecutionContext = db.client.clientContext
     db.reads.removals().flatMap: register =>
       if !register.entries.get(vertex.id).exists(_.token == token) then
@@ -37,7 +38,7 @@ object VertexCleanup:
       else
         CleanupBatch.optional(db.reads.readVertex(vertex)).flatMap:
           case None => forget(db, register, vertex)
-          case Some(v) => new CleanupBatch(db, register, v, token, maxTransactionBytes).run()
+          case Some(v) => new CleanupBatch(db, register, v, token, maxTransactionBytes).run(apart)
 
   /** Removes the register's entry of a vertex already deleted, in a transaction of its own */
   private def forget(db: GraphDatabase, register: RemovalRegister, vertex: DataObjectPointer)

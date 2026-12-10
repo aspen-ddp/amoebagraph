@@ -26,6 +26,11 @@ class VertexCleanupTaskSuite extends AnyFunSuite with Matchers:
   test("any other failure leaves the budget as it was"):
     VertexCleanupTask.nextBudget(250L, 1000L, 100L, Some(IllegalStateException("bug"))) shouldBe 250L
 
+  test("a step after a race runs apart; after a success or another failure it does not"):
+    VertexCleanupTask.apartAfter(Some(Collided("raced"))) shouldBe true
+    VertexCleanupTask.apartAfter(None) shouldBe false
+    VertexCleanupTask.apartAfter(Some(IllegalStateException("bug"))) shouldBe false
+
   test("the vertices' pointers are decoded as encoded, in order"):
     val ps = Vector(ptr(), ptr(), ptr())
     VertexCleanupTask.decodeVertices(VertexCleanupTask.encodeVertices(ps)) shouldBe ps

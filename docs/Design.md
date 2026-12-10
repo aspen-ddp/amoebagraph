@@ -120,6 +120,11 @@ vertex's objects and its register entry. Every batch writes the vertex, and each
 revisions as read, so two runners cannot double-apply. What it only reads of a neighbour is not locked, so changes to a
 busy neighbour abort it only when they touch an object it writes: the node holding the copy, or a node it unlinks and
 that node's predecessor. A batch that races halves its budget, down to one edge, and grows back after a success.
+The step after a race also runs apart: each neighbour loses its copies first in a small transaction of its own, which
+reads the neighbour afresh and writes only the objects holding them (without unlinking a node it empties, as that
+rewrites its predecessor, often a busy head), and the batch then commits the rest with no neighbour object written.
+Removing a dangling copy on its own is safe, since no transaction adds a copy whose other end the register names, so
+a busy neighbour delays the cleanup no more than it delays its own writers.
 Failures are retried forever: races logged at debug, anything else at warn (rate-limited).
 
 ### Deleting tombstones
@@ -196,7 +201,8 @@ the keys examined, the tombstones among them, the deleted and the skipped.
   its edges by id scans them, and removing it runs as a long background task. Properties are capped at 10 MiB per value;
   each object at 10 MiB. Large blobs belong elsewhere, referenced by id.
 - **Frequent removal of hub vertices.** Durable removal is the rare path: it is slow, holds a register slot until done,
-  may stall behind a neighbour whose node holding the edge's copy changes constantly, and its start and end conflict
+  stalls behind a neighbour whose node holding the edge's copy is rewritten faster than one read and one commit (when
+  that neighbour's own writers barely progress), and its start and end conflict
   with every concurrent edge-reading transaction.
 - **Large bulk transactions.** A transaction must fit the byte budget (24 MiB by default). Bulk loads and mass
   deletions must be split into many transactions.
@@ -220,5 +226,5 @@ the keys examined, the tombstones among them, the deleted and the skipped.
 ## Open work
 
 `Backlog.txt` lists what is known and not yet done: stale label entries after id reuse, cleanup
-batches on a busy neighbour node, empty label trees, cheaper edge walks, concurrent creation of one name, an index into
+cleanup against a node rewritten faster than a read and a commit, empty label trees, cheaper edge walks, concurrent creation of one name, an index into
 overflow lists, changing limits after creation, and appending edges.

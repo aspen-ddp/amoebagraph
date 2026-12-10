@@ -7,7 +7,9 @@ import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import java.util.UUID
 
-/** The content of a database's root KeyValue object: its uuid, its configuration and the hosts of its four indexes, and its removal register */
+/** The content of a database's root KeyValue object: its uuid, its configuration, the hosts of its four indexes and
+  * its removal register
+  */
 final case class DatabaseRoot(uuid: UUID, config: DatabaseConfig, indexHosts: Map[IndexKind, KeyValueObjectPointer],
                         removalRegister: KeyValueObjectPointer):
 

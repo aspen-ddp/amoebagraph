@@ -45,6 +45,11 @@ val names: Future[List[String]] = GraphDatabase.list(client)
 `create` fails `InvalidConfig` when the allocators cannot hold what the configuration asks for, and
 `DatabaseNameInUse` when the name is taken; `load` fails `NoSuchDatabase`. The configuration is fixed at creation.
 
+`maxTransactionBytes`, the most one commit may write, must be at least twice the node allocator's object limit (at
+most 10 MiB) plus four index tree nodes (`indexTreeNodeSize`): what a single edge operation may write. With a 10 MiB
+object limit the 24 MiB default stops meeting that once `indexTreeNodeSize` reaches about 1 MiB, and `create` then
+fails `InvalidConfig`: raising the index node size may need a higher `maxTransactionBytes` too.
+
 ### Transactions
 
 Writes are buffered in a `GraphTransaction` and committed together as one Aspen transaction. Its reads see its own

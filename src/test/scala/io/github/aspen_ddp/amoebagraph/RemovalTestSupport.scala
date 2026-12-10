@@ -38,8 +38,8 @@ object RemovalTestSupport:
         RemovalRegister.stageAdd(register, RemovalEntry(ptr, token))
         for
           _ <- vertexIndex.prepareUpdates(
-            TKVLInsert(key, Value(RecordCodec.encode(IndexEntry.Removed(token))), requiredRevision = Some(entry.revision))
-              :: Nil, Nil)
+            TKVLInsert(key, Value(RecordCodec.encode(IndexEntry.Removed(token))),
+              requiredRevision = Some(entry.revision)) :: Nil, Nil)
           _ <- labelTree.prepareUpdates(Nil, Nil, deletesAtRevision = (key -> labelEntry.revision) :: Nil)
         yield ()
       _ <- suite.waitForTransactionsToComplete()

@@ -79,10 +79,11 @@ object EdgeListPlanner:
     * copies and precedes an unlinked node is one rewrite. A node holding a rewritten copy is rewritten even when the
     * copy's new state is the one it had, as a vertex holding one is: the write is what pins the transaction.
     *
-    * A node other than the head that is empty after the change, even one read empty, is unlinked: its predecessor (the nearest node before it that
-    * stays) links past it. An emptied head stays, so that a vertex whose list holds edges always has its head, which
-    * an add may write alone. With `unlink` false none is unlinked: a node the removals empty is rewritten
-    * empty and stays, for a later change to unlink, which keeps this one small. Only when the list is read to its end and is left without an edge is it `emptied`.
+    * A node other than the head that is empty after the change, even one read empty, is unlinked: its predecessor (the
+    * nearest node before it that stays) links past it. An emptied head stays, so that a vertex whose list holds edges
+    * always has its head, which an add may write alone. With `unlink` false none is unlinked: a node the removals
+    * empty is rewritten empty and stays, for a later change to unlink, which keeps this one small. Only when the list
+    * is read to its end and is left without an edge is it `emptied`.
     *
     * @param nodes the nodes read, head first: a prefix of the list holding every copy `rewrite` gives a new state and
     *              every copy in `remove`, and the head when there are adds

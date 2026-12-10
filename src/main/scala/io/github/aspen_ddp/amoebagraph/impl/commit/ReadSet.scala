@@ -82,8 +82,9 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
   /** The trees whose keys were read */
   def trees: Set[IndexRef] = keys.keySet
 
-  /** Stages a tree's batch of writes, with the keys read in the tree checked alongside them (see above), each check counted in `bytes`. A key read
-    * that changed since fails `ReadConflict`; other failures of the batch are left to the caller
+  /** Stages a tree's batch of writes, with the keys read in the tree checked alongside them (see above), each check
+    * counted in `bytes`. A key read that changed since fails `ReadConflict`; other failures of the batch are left to
+    * the caller
     */
   def stageBatch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key],
                  bytes: StagedBytes)(using Transaction): Future[Unit] =

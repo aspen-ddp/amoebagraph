@@ -129,7 +129,8 @@ object GraphDatabase:
     // A single attempt, as AmoebaFS creates a filesystem: a retry would strand the previous attempt's allocations, and
     // the failure most likely here, a name already taken, is not one a retry could fix. The name, the objects and the
     // root's registration commit together, so no name resolves to nothing.
-    def createAll(indexAllocator: ObjectAllocator, limits: Limits): Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer)] =
+    def createAll(indexAllocator: ObjectAllocator, limits: Limits)
+        : Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer)] =
       client.transact: t =>
         given Transaction = t
         def newHost(): Future[KeyValueObjectPointer] =

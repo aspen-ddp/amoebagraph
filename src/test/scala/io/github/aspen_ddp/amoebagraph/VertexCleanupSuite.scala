@@ -278,6 +278,92 @@ class VertexCleanupSuite extends GraphTestSuite:
       register.entries.values.map(_.token) shouldBe Iterable(token)
       after shouldBe before
 
+  /** The copies of `e` the vertex `x` stores, out and in, dangling ones included */
+  private def storedOf(db: GraphDatabase, x: String, e: GraphId)(using ExecutionContext)
+      : Future[(Vector[EdgeCopy], Vector[EdgeCopy])] =
+    storedCopies(db, id(x)).map((out, in) => (out.filter(_.edgeId == e), in.filter(_.edgeId == e)))
+
+  atest("reused edge id under another label, the new edge removed before the cleanup"):
+    given ExecutionContext = executionContext
+    def scenario(i: Int, newFrom: String, newTo: String) =
+      for
+        db <- newDatabase(name = s"g$i", config = smallLimits)
+        _ <- commit(db): tx =>
+          Seq("a", "v", "b").foreach(x => tx.addVertex(id(x), "person"))
+          tx.addEdge(id("e1"), "knows", id("a"), id("v"))
+        v <- pointer(db, id("v"))
+        token <- beginRemoval(db, id("v"))
+        _ <- commit(db)(_.addEdge(id("e1"), "likes", id(newFrom), id(newTo)))
+        _ <- commit(db)(_.removeEdge(id("e1")))
+        (aOutBefore, _) <- storedOf(db, "a", id("e1"))
+        _ <- cleanUp(db, v, token)
+        knows <- labelEntry(db, "knows", id("e1"))
+        likes <- labelEntry(db, "likes", id("e1"))
+        index <- indexEntry(db, id("e1"))
+        (aOut, aIn) <- storedOf(db, "a", id("e1"))
+      yield
+        withClue(s"$newFrom -> $newTo: "):
+          // The removal of the new edge leaves the old, dangling copy to the cleanup
+          aOutBefore.map(_.otherId) shouldBe Vector(id("v"))
+          knows shouldBe None
+          likes shouldBe None
+          index.map(_.isInstanceOf[IndexEntry.Removed]) shouldBe Some(true)
+          aOut shouldBe empty
+          aIn shouldBe empty
+    for
+      _ <- scenario(0, "a", "b")
+      _ <- scenario(1, "a", "a")
+    yield succeed
+
+  atest("a property change on an edge reusing a dangling id leaves the dangling copy's properties"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("a", "v", "b").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("v"), Map("p" -> filled(1, 1)))
+      v <- pointer(db, id("v"))
+      a <- pointer(db, id("a"))
+      (oldBefore, _) <- storedOf(db, "a", id("e1"))
+      token <- beginRemoval(db, id("v"))
+      _ <- commit(db)(_.addEdge(id("e1"), "knows", id("a"), id("b")))
+      _ <- commit(db)(_.setEdgeProperty(id("e1"), "q", filled(1, 2)))
+      (aOut, _) <- storedOf(db, "a", id("e1"))
+      _ <- cleanUp(db, v, token)
+      e1 <- db.getEdge(id("e1"))
+      props <- db.edgeProperties(id("e1"))
+      label <- labelEntry(db, "knows", id("e1"))
+    yield
+      val (oldCopy, newCopy) = aOut.partition(_.otherId == id("v"))
+      oldCopy shouldBe oldBefore
+      newCopy.map(_.properties) shouldBe Vector(PropertySet.Embedded(Map("q" -> StoredValue.Inline(filled(1, 2)))))
+      e1 shouldBe Some(Edge(id("e1"), "knows", id("a"), id("b")))
+      props shouldBe Map("q" -> filled(1, 2))
+      label.map(_.id) shouldBe Some(a.id)
+
+  atest("removing and adding a reused id in one transaction keeps the dangling copy"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("a", "v", "b").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("v"))
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      _ <- commit(db)(_.addEdge(id("e1"), "knows", id("a"), id("b")))
+      _ <- commit(db): tx =>
+        tx.removeEdge(id("e1"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("b"))
+      (aOutBefore, _) <- storedOf(db, "a", id("e1"))
+      _ <- cleanUp(db, v, token)
+      (aOut, _) <- storedOf(db, "a", id("e1"))
+      e1 <- db.getEdge(id("e1"))
+    yield
+      aOutBefore.map(_.otherId).toSet shouldBe Set(id("b"), id("v"))
+      aOutBefore.size shouldBe 2
+      aOut.map(_.otherId) shouldBe Vector(id("b"))
+      e1 shouldBe Some(Edge(id("e1"), "knows", id("a"), id("b")))
+
   atest("reused edge id"):
     given ExecutionContext = executionContext
     for

@@ -56,7 +56,9 @@ tombstone as absent. Tombstones are deleted once they are safe to delete (see "D
 ### The removal register
 
 One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk
-and commit treats an edge copy whose other end the register names as absent.
+and commit treats an edge copy whose other end the register names as absent. Such a dangling copy belongs to the removal's task
+alone: a commit never removes or rewrites it, even when its id has been used again for a new edge that the commit
+removes or whose properties it changes in the same vertex.
 
 ## Transactions
 

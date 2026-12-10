@@ -296,9 +296,9 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       // What removed vertices and edges own goes with them; an edge's, shared by its copies, once
       _ = removedVertices.foreach(deleteVertex)
       _ = removedEdges.foreach(r => deleteOwned(r.props))
-      _ <- sequentially(plan.vertices)(v => stageVertex(v, pointers, copyProps, unlink))
+      _ <- sequentially(plan.vertices)(v => stageVertex(v, pointers, copyProps, plan.dangling, unlink))
       // A vertex removed durably keeps its objects, but loses its copies of the edges removed inline
-      _ <- sequentially(durableVertices)(d => stageDurableCopies(d, removedEdges, unlink))
+      _ <- sequentially(durableVertices)(d => stageDurableCopies(d, removedEdges, plan.dangling, unlink))
       // A created id's entry holds its pointer; a removed id's that is not created again, a tombstone
       _ <- indexes.stageIdIndex(IndexKind.Vertex, plan.vertices.filter(_.writesIndex).map: v =>
         indexWrite(v.change.id, v.index,
@@ -347,7 +347,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
   /** Removes a vertex removed durably's copies of the edges removed inline (`removed`): from the vertex, or from the
     * nodes of its lists holding them, as `stageVertex` removes copies
     */
-  private def stageDurableCopies(d: DurableRemoval, removed: Vector[EdgeRemoval], unlink: Boolean)
+  private def stageDurableCopies(d: DurableRemoval, removed: Vector[EdgeRemoval], dangling: EdgeCopy => Boolean,
+                                 unlink: Boolean)
                                 (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
     val removeOut = removed.filter(_.edge.outId == d.id).map(_.edge.id).toSet
     val removeIn = removed.filter(_.edge.inId == d.id).map(_.edge.id).toSet
@@ -355,9 +356,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       val content = RecordCodec.encode(d.read.record.copy(edges = edges))
       bytes.add(content.length)
       tx.overwrite(d.read.pointer, d.read.state.revision, DataBuffer(content))
+    def removing(ids: Set[GraphId])(c: EdgeCopy) = ids.contains(c.edgeId) && !dangling(c)
     def listChange(head: Option[DataObjectPointer], nodes: Vector[ReadNode], remove: Set[GraphId]) =
       if remove.isEmpty then Future.successful(None)
-      else stageList(head, nodes, Vector(), _ => None, remove, unlink)
+      else stageList(head, nodes, Vector(), _ => None, removing(remove), unlink)
     if removeOut.isEmpty && removeIn.isEmpty then
       Future.unit
     else
@@ -372,8 +374,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
               write(if out.isEmpty && in.isEmpty then EdgeSet.Embedded(Vector(), Vector())
                     else EdgeSet.Overflow(out, in))
         case (out, in) =>
-          write(EdgeSet.Embedded(out.copies.filterNot(c => removeOut.contains(c.edgeId)),
-            in.copies.filterNot(c => removeIn.contains(c.edgeId))))
+          write(EdgeSet.Embedded(out.copies.filterNot(removing(removeOut)),
+            in.copies.filterNot(removing(removeIn))))
           Future.unit
 
   /** Deletes a removed vertex, its overflow nodes and what its properties hold, each at its revision as read */
@@ -403,10 +405,12 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     * @param copyProps the property set of each edge whose copies are written
     */
   private def stageVertex(v: VertexPlan, pointers: Map[GraphId, DataObjectPointer],
-                          copyProps: Map[GraphId, PropertySet], unlink: Boolean)
+                          copyProps: Map[GraphId, PropertySet], dangling: EdgeCopy => Boolean, unlink: Boolean)
                          (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
     def newCopy(e: EdgeEnd) = EdgeCopy(e.edgeId, e.label, pointers(e.otherId), e.otherId, copyProps(e.edgeId), token)
-    def rewritten(c: EdgeCopy) = copyProps.get(c.edgeId).map(p => c.copy(properties = p))
+    // A dangling copy sharing its id with an edge the commit changes is the removal task's: neither removed nor rewritten
+    def rewritten(c: EdgeCopy) = if dangling(c) then None else copyProps.get(c.edgeId).map(p => c.copy(properties = p))
+    def removing(ids: Set[GraphId])(c: EdgeCopy) = ids.contains(c.edgeId) && !dangling(c)
     def rewrite(c: EdgeCopy) = rewritten(c).getOrElse(c)
     val addOut = v.change.addOut.map(newCopy)
     val addIn = v.change.addIn.map(newCopy)
@@ -428,8 +432,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
           case (CopiesRead.Listed(outHead, outNodes), CopiesRead.Listed(inHead, inNodes)) =>
             val rv = v.existing.get
             for
-              newOut <- stageList(outHead, outNodes, addOut, rewritten, v.change.removeOut, unlink)
-              newIn <- stageList(inHead, inNodes, addIn, rewritten, v.change.removeIn, unlink)
+              newOut <- stageList(outHead, outNodes, addOut, rewritten, removing(v.change.removeOut), unlink)
+              newIn <- stageList(inHead, inNodes, addIn, rewritten, removing(v.change.removeIn), unlink)
             yield
               if propsInVertex || newOut.isDefined || newIn.isDefined then
                 val (out, in) = (newOut.getOrElse(outHead), newIn.getOrElse(inHead))
@@ -438,7 +442,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
                             else EdgeSet.Overflow(out, in)
                 write(rv.record.copy(properties = properties, edges = edges))
           case (out, in) =>
-            val rewritesCopies = (out.copies ++ in.copies).exists(c => copyProps.contains(c.edgeId))
+            val rewritesCopies = (out.copies ++ in.copies).exists(c => rewritten(c).isDefined)
             if v.existing.isDefined && !rewritesCopies && !v.change.addsEdges && !v.change.removesCopies &&
               !propsInVertex then
               Future.unit
@@ -447,7 +451,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
                 case Some(rv) => rv.record.copy(properties = properties)
                 case None => VertexRecord(v.change.id, v.change.created.get, properties,
                   EdgeSet.Embedded(Vector(), Vector()), token)
-              val changes = EdgeChanges(addOut, addIn, v.change.removeOut, v.change.removeIn)
+              val changes = EdgeChanges(addOut, addIn, removing(v.change.removeOut), removing(v.change.removeIn))
               EdgeListPlanner.planEmbedded(base, out.copies.map(rewrite), in.copies.map(rewrite), changes,
                 db.limits.objectLimit) match
                 case EmbeddedPlan.StayEmbedded(newOut, newIn) =>
@@ -462,17 +466,17 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
                     write(base.copy(edges = EdgeSet.Overflow(outHead, inHead)))
       yield ()
 
-  /** Stages one overflow list's change: the copies in `remove` removed, others rewritten, and `adds` inserted at the
-    * head (`EdgeListPlanner.planListChange`). Each node read is written or deleted at most once, at the revision read,
-    * and new nodes are linked in the same transaction. A node left empty is deleted and its predecessor links past
-    * it, unless `unlink` is false: it is then rewritten empty and stays. Returns the head the vertex must now hold,
+  /** Stages one overflow list's change: the copies `remove` holds for removed, others rewritten, and `adds`
+    * inserted at the head (`EdgeListPlanner.planListChange`). Each node read is written or deleted at most once, at the
+    * revision read, and new nodes are linked in the same transaction. A node left empty is deleted and its predecessor
+    * links past it, unless `unlink` is false: it is then rewritten empty and stays. Returns the head the vertex must now hold,
     * when it changes: the first of the new heads pushed in front of `head`, or None when the list is left with no edge
     * and every node of it is deleted
     *
     * @param nodes the list's nodes as read, head first
     */
   private def stageList(head: Option[DataObjectPointer], nodes: Vector[ReadNode], adds: Vector[EdgeCopy],
-                        rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId], unlink: Boolean)
+                        rewrite: EdgeCopy => Option[EdgeCopy], remove: EdgeCopy => Boolean, unlink: Boolean)
                        (using tx: Transaction, bytes: StagedBytes): Future[Option[Option[DataObjectPointer]]] =
     def delete(rn: ReadNode) =
       deleted()

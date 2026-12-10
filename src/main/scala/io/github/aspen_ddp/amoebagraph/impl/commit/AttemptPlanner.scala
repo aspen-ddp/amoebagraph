@@ -120,8 +120,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
             edgeHosts <- labelHosts(IndexKind.EdgeLabel,
               edgePlans.flatMap(e => e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label)))
           yield
-            AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts,
-              if vertices.exists(_.durable.isDefined) then removals.register else None)
+            AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register)
     yield
       plan
 

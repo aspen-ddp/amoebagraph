@@ -129,7 +129,8 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
   *
   * @param vertexLabelHosts the host of each label of a new or removed vertex, None for a label not used yet
   * @param edgeLabelHosts the same for each label of a new or removed edge
-  * @param register the removal register as read, when a vertex is removed durably
+  * @param register the removal register as the attempt read it: whenever an operation names an edge or removes a
+  *                 vertex
   */
 final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePlan],
                              vertexLabelHosts: Map[String, Option[KeyValueObjectPointer]],
@@ -137,6 +138,11 @@ final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePla
                              register: Option[RemovalRegister] = None):
   /** Whether any object that exists is written. Exact: the commit's pin depends on it */
   def writesExisting: Boolean = vertices.exists(_.writesExisting) || edges.exists(_.writesExisting)
+
+  /** The copy is dangling: its other end's durable removal runs. It belongs to that removal's task, which alone removes
+    * it, so the commit neither removes nor rewrites it, though it shares its id with an edge the commit changes
+    */
+  def dangling(copy: EdgeCopy): Boolean = register.exists(_.dangling(copy))
 
   /** The property changes written into existing trees */
   def treeWrites: Vector[PropertiesPlan] = (vertices.map(_.props) ++ edges.map(_.props)).filter(_.writesTree)

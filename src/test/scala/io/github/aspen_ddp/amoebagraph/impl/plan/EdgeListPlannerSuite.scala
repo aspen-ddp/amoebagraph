@@ -22,7 +22,10 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
   private def vertex(out: Vector[EdgeCopy], in: Vector[EdgeCopy]) =
     VertexRecord(gid("v1"), "person", PropertySet.Embedded(Map()), EdgeSet.Embedded(out, in), UUID.randomUUID())
 
-  private val noChanges = EdgeChanges(Vector(), Vector(), Set(), Set())
+  /** Removes the copies of the ids */
+  private def byIds(ids: Set[GraphId]): EdgeCopy => Boolean = c => ids.contains(c.edgeId)
+
+  private val noChanges = EdgeChanges(Vector(), Vector(), _ => false, _ => false)
   private val base = vertex(Vector(), Vector())
 
   private def nodeSize(edges: Vector[EdgeCopy], hasNext: Boolean): Int =
@@ -63,13 +66,21 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
   test("removals are applied before the size decision"):
     val es = (1 to 10).map(i => edge(f"o$i%03d")).toVector
     val limit = RecordCodec.encodedSize(base) + 5 * oneEdgeSize
-    EdgeListPlanner.planEmbedded(base, es, Vector(), noChanges.copy(removeOut = es.drop(2).map(_.edgeId).toSet), limit) shouldBe
+    EdgeListPlanner.planEmbedded(base, es, Vector(), noChanges.copy(removeOut = byIds(es.drop(2).map(_.edgeId).toSet)), limit) shouldBe
       EmbeddedPlan.StayEmbedded(es.take(2), Vector())
+
+  test("a removal chooses copies, not ids: of two copies with one id, one may stay"):
+    val other = ptr()
+    val old = edge("e1").copy(other = other)
+    val renewed = edge("e1")
+    val limit = RecordCodec.encodedSize(base) + 5 * oneEdgeSize
+    EdgeListPlanner.planEmbedded(base, Vector(old, renewed), Vector(), noChanges.copy(removeOut = _ eq renewed),
+      limit) shouldBe EmbeddedPlan.StayEmbedded(Vector(old), Vector())
 
   test("MoveToOverflow applies removals as well as adds"):
     val es = (1 to 30).map(i => edge(f"o$i%03d")).toVector
     val limit = RecordCodec.encodedSize(base) + 5 * oneEdgeSize
-    EdgeListPlanner.planEmbedded(base, es, Vector(), noChanges.copy(removeOut = Set(gid("o001"))), limit) match
+    EdgeListPlanner.planEmbedded(base, es, Vector(), noChanges.copy(removeOut = byIds(Set(gid("o001")))), limit) match
       case EmbeddedPlan.MoveToOverflow(out, _) => out.flatten shouldBe es.drop(1)
       case other => fail(s"expected MoveToOverflow, got $other")
 
@@ -101,7 +112,7 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
       OverflowNode(Vector(edge("m1")), Some(ptr())),
       OverflowNode(Vector(edge("m2")), Some(ptr())),
       OverflowNode(Vector(edge("t1"), edge("t2")), None))
-    def remove(ids: String*) = EdgeListPlanner.planListChange(nodes, _ => None, ids.map(gid).toSet, Vector(), 100000)
+    def remove(ids: String*) = EdgeListPlanner.planListChange(nodes, _ => None, byIds(ids.map(gid).toSet), Vector(), 100000)
     remove("m1") shouldBe ListChange(Map(0 -> NodeRewrite(nodes(0).edges, Vector())), Vector(), Set(1))
     // Consecutive emptied nodes are skipped by one rewrite of the node before them, which loses its own copy too
     remove("h1", "m1", "m2") shouldBe ListChange(Map(0 -> NodeRewrite(Vector(), Vector())), Vector(), Set(1, 2))
@@ -110,11 +121,11 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
     // Every edge removed from a list read to its end: the whole list goes, head included
     remove("h1", "m1", "m2", "t1", "t2") shouldBe ListChange(Map(), Vector(), Set(1, 2, 3), emptied = true)
     // Not read to its end: the emptied head stays
-    EdgeListPlanner.planListChange(nodes.take(2), _ => None, Set(gid("h1"), gid("m1")), Vector(), 100000) shouldBe
+    EdgeListPlanner.planListChange(nodes.take(2), _ => None, byIds(Set(gid("h1"), gid("m1"))), Vector(), 100000) shouldBe
       ListChange(Map(0 -> NodeRewrite(Vector(), Vector())), Vector(), Set(1))
     // An add goes into the emptied head
     val add = edge("new")
-    EdgeListPlanner.planListChange(nodes, _ => None, Set(gid("h1"), gid("m1"), gid("m2"), gid("t1"), gid("t2")),
+    EdgeListPlanner.planListChange(nodes, _ => None, byIds(Set(gid("h1"), gid("m1"), gid("m2"), gid("t1"), gid("t2"))),
       Vector(add), 100000) shouldBe ListChange(Map(0 -> NodeRewrite(Vector(add), Vector())), Vector(), Set(1, 2, 3))
 
   test("without unlinking, an emptied non-head node is rewritten empty"):
@@ -122,7 +133,7 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
       OverflowNode(Vector(edge("a")), Some(ptr())),
       OverflowNode(Vector(edge("b")), Some(ptr())),
       OverflowNode(Vector(edge("c")), None))
-    val change = EdgeListPlanner.planListChange(nodes, _ => None, Set(gid("b")), Vector(), 100000, unlink = false)
+    val change = EdgeListPlanner.planListChange(nodes, _ => None, byIds(Set(gid("b"))), Vector(), 100000, unlink = false)
     change.unlinked shouldBe empty
     change.rewrites shouldBe Map(1 -> NodeRewrite(Vector(), Vector()))
 
@@ -131,7 +142,7 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
       OverflowNode(Vector(edge("a")), Some(ptr())),
       OverflowNode(Vector(), Some(ptr())),
       OverflowNode(Vector(edge("c")), None))
-    val change = EdgeListPlanner.planListChange(nodes, _ => None, Set(), Vector(edge("d")), 100000)
+    val change = EdgeListPlanner.planListChange(nodes, _ => None, _ => false, Vector(edge("d")), 100000)
     change.unlinked shouldBe Set(1)
     change.rewrites.keySet should contain(0)
 
@@ -149,7 +160,7 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
         val remove = all.filter(_ => rnd.nextInt(3) == 0).toSet
         val adds = Vector.fill(rnd.nextInt(5))(fresh())
         // Applied as the commit applies it, the list read whole
-        val change = EdgeListPlanner.planListChange(nodes, _ => None, remove, adds, limit)
+        val change = EdgeListPlanner.planListChange(nodes, _ => None, byIds(remove), adds, limit)
         if change.emptied then
           nodes = Vector()
         else
@@ -173,13 +184,13 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
     def rewrite(c: EdgeCopy) = if changed.contains(c.edgeId) then grown(c, 8) else c
     def rewritten(c: EdgeCopy) = Option.when(changed.contains(c.edgeId))(rewrite(c))
     val add = edge("new")
-    EdgeListPlanner.planListChange(nodes, rewritten, Set(), Vector(add), 100000) shouldBe ListChange(
+    EdgeListPlanner.planListChange(nodes, rewritten, _ => false, Vector(add), 100000) shouldBe ListChange(
       Map(0 -> NodeRewrite(nodes(0).edges.map(rewrite) :+ add, Vector()),
         2 -> NodeRewrite(nodes(2).edges.map(rewrite), Vector())),
       Vector())
-    EdgeListPlanner.planListChange(nodes, _ => None, Set(), Vector(), 100000) shouldBe ListChange(Map(), Vector())
+    EdgeListPlanner.planListChange(nodes, _ => None, _ => false, Vector(), 100000) shouldBe ListChange(Map(), Vector())
     // A copy rewritten to the state it had still rewrites its node
-    EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("m1"))(c), Set(), Vector(), 100000) shouldBe
+    EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("m1"))(c), _ => false, Vector(), 100000) shouldBe
       ListChange(Map(1 -> NodeRewrite(nodes(1).edges, Vector())), Vector())
 
   test("planListChange pushes new heads when the head is full, and splits a node its rewrite overfills"):
@@ -187,12 +198,12 @@ class EdgeListPlannerSuite extends AnyFunSuite with Matchers:
     val full = (1 to 5).map(i => edge(f"f$i%03d")).toVector
     val nodes = Vector(OverflowNode(full, Some(ptr())), OverflowNode(Vector(edge("t1")), None))
     val adds = (1 to 3).map(i => edge(f"a$i%03d")).toVector
-    val pushed = EdgeListPlanner.planListChange(nodes, _ => None, Set(), adds, limit)
+    val pushed = EdgeListPlanner.planListChange(nodes, _ => None, _ => false, adds, limit)
     pushed.rewrites shouldBe Map()
     pushed.newHeads.flatten shouldBe adds
     // Growing one copy of the full head overfills it: it keeps what fits and the rest goes into a node after it
     def rewrite(c: EdgeCopy) = if c.edgeId == gid("f002") then grown(c, 2 * oneEdgeSize) else c
-    val split = EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("f002"))(rewrite(c)), Set(),
+    val split = EdgeListPlanner.planListChange(nodes, c => Option.when(c.edgeId == gid("f002"))(rewrite(c)), _ => false,
       Vector(), limit)
     split.newHeads shouldBe Vector()
     split.rewrites.keySet shouldBe Set(0)

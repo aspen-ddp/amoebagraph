@@ -1,11 +1,12 @@
 package io.github.aspen_ddp.amoebagraph.impl.plan
 
-import io.github.aspen_ddp.amoebagraph.GraphId
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, RecordCodec, VertexRecord}
 
-/** The edge copies a transaction adds to, and removes from, one vertex */
-final case class EdgeChanges(addOut: Vector[EdgeCopy], addIn: Vector[EdgeCopy], removeOut: Set[GraphId],
-                             removeIn: Set[GraphId])
+/** The edge copies a transaction adds to, and removes from, one vertex. Removals choose copies, not ids: of two copies
+  * with one id (a dangling edge's and a new edge's that used the id again), one may go and the other stay
+  */
+final case class EdgeChanges(addOut: Vector[EdgeCopy], addIn: Vector[EdgeCopy], removeOut: EdgeCopy => Boolean,
+                             removeIn: EdgeCopy => Boolean)
 
 /** Where a vertex's edges go after a change */
 enum EmbeddedPlan:
@@ -52,8 +53,8 @@ object EdgeListPlanner:
     */
   def planEmbedded(vertexWithoutEdges: VertexRecord, out: Vector[EdgeCopy], in: Vector[EdgeCopy], changes: EdgeChanges,
                    objectLimit: Int): EmbeddedPlan =
-    val newOut = out.filterNot(e => changes.removeOut.contains(e.edgeId)) ++ changes.addOut
-    val newIn = in.filterNot(e => changes.removeIn.contains(e.edgeId)) ++ changes.addIn
+    val newOut = out.filterNot(changes.removeOut) ++ changes.addOut
+    val newIn = in.filterNot(changes.removeIn) ++ changes.addIn
     val candidate = vertexWithoutEdges.copy(edges = EdgeSet.Embedded(newOut, newIn))
     if RecordCodec.encodedSize(candidate) <= objectLimit then
       EmbeddedPlan.StayEmbedded(newOut, newIn)
@@ -73,7 +74,7 @@ object EdgeListPlanner:
         case Some(h) => ListPlan.PushHeads(h.edges, pack(adds, objectLimit))
         case None    => ListPlan.PushHeads(Vector(), pack(adds, objectLimit))
 
-  /** Plans a change to an overflow list: the copies in `remove` are removed and those `rewrite` gives a new state are
+  /** Plans a change to an overflow list: the copies `remove` holds for are removed and those `rewrite` gives a new state are
     * rewritten, in the nodes read, then `adds` are inserted at the head as `planHeadInsert` does. Every node changes at
     * most once, so a head that both holds a rewritten copy and receives adds is one rewrite, and a node that loses
     * copies and precedes an unlinked node is one rewrite. A node holding a rewritten copy is rewritten even when the
@@ -89,13 +90,12 @@ object EdgeListPlanner:
     *              every copy in `remove`, and the head when there are adds
     * @param rewrite the new state of each copy rewritten, None for one left as it is
     */
-  def planListChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy], remove: Set[GraphId],
+  def planListChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy], remove: EdgeCopy => Boolean,
                      adds: Vector[EdgeCopy], objectLimit: Int, unlink: Boolean = true): ListChange =
-    planChange(nodes, rewrite, e => remove.contains(e.edgeId), adds, objectLimit, unlink)
+    planChange(nodes, rewrite, remove, adds, objectLimit, unlink)
 
-  /** Plans removing the copies `remove` holds for from an overflow list, as `planListChange` does, but choosing them by
-    * copy rather than by id: of two copies with one id (a dangling edge's, and a new edge's that used the id again),
-    * one may go and the other stay
+  /** Plans removing the copies `remove` holds for from an overflow list, as `planListChange` does with nothing rewritten
+    * or added
     */
   def planListRemoval(nodes: Vector[OverflowNode], remove: EdgeCopy => Boolean, objectLimit: Int,
                       unlink: Boolean): ListChange =

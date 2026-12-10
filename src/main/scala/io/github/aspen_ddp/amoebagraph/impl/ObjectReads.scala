@@ -143,18 +143,37 @@ class ObjectReads(client: AspenClient, indexes: Indexes):
 
   /** Every node of `tier` and the tiers below it, each with its tier, starting from the tier's leftmost node */
   private def readTiers(leftmost: ListNode, tier: Int, root: Root): Future[Vector[(Int, ListNode)]] =
-    def along(node: ListNode): Future[Vector[ListNode]] = node.link match
-      case None => Future.successful(Vector(node))
-      case Some(link) => readTreeNode(link.pointer, root).flatMap(along).map(node +: _)
-    along(leftmost).flatMap: nodes =>
+    along(leftmost, root).flatMap: nodes =>
       val here = nodes.map(tier -> _)
-      if tier == 0 then
-        Future.successful(here)
-      else
-        leftmost.get(Key.AbsoluteMinimum) match
-          case None => Future.failed(IllegalStateException(s"tier $tier of a property tree has no leftmost entry"))
-          case Some(down) =>
-            readTreeNode(ObjectPointer(down.bytes), root).flatMap(readTiers(_, tier - 1, root)).map(here ++ _)
+      if tier == 0 then Future.successful(here)
+      else down(leftmost, tier, root).flatMap(readTiers(_, tier - 1, root)).map(here ++ _)
+
+  /** The nodes of a tier from `node` on, along their links */
+  private def along(node: ListNode, root: Root): Future[Vector[ListNode]] = node.link match
+    case None => Future.successful(Vector(node))
+    case Some(link) => readTreeNode(link.pointer, root).flatMap(along(_, root)).map(node +: _)
+
+  /** The leftmost node of the tier below `leftmost`'s, the leftmost node of `tier` */
+  private def down(leftmost: ListNode, tier: Int, root: Root): Future[ListNode] =
+    leftmost.get(Key.AbsoluteMinimum) match
+      case None => Future.failed(IllegalStateException(s"tier $tier of a property tree has no leftmost entry"))
+      case Some(d) => readTreeNode(ObjectPointer(d.bytes), root)
+
+  /** The tier-0 nodes of the property tree hosted at `host`, leftmost first, walked along their links, and the
+    * host's revision as read
+    */
+  def treeLeaves(host: KeyValueObjectPointer): Future[(ObjectRevision, Vector[ListNode])] =
+    def leftmostLeaf(node: ListNode, tier: Int, root: Root): Future[ListNode] =
+      if tier == 0 then Future.successful(node)
+      else down(node, tier, root).flatMap(leftmostLeaf(_, tier - 1, root))
+    for
+      kvos <- client.read(host)
+      root = Root(client, kvos.contents(Indexes.RootKey).value.bytes)
+      leaves <- root.orootObject match
+        case None => Future.successful(Vector())
+        case Some(p) => readTreeNode(p, root).flatMap(leftmostLeaf(_, root.tier, root)).flatMap(along(_, root))
+    yield
+      (kvos.revision, leaves)
 
   /** The edge, found in the outgoing vertex at `outPointer`. None if that vertex holds no such edge. An overflow list
     * is read only as far as the node holding the edge

@@ -1,8 +1,9 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
@@ -30,6 +31,24 @@ class GraphDatabase(val client: AspenClient,
 
   /** A new transaction: buffered writes and reads that see them, committed as one Aspen transaction */
   def newTransaction(): GraphTransaction = new GraphTransaction(this)
+
+  /** Runs `fn` on a new transaction and commits it. When `fn` or the commit fails `ReadConflict` (what `fn` read
+    * changed before the commit), runs `fn` again on another new transaction, after a randomized backoff, up to
+    * `maxAttempts` runs in all; then fails `TooManyCollisions`. Each commit retries its own collisions as `commit`
+    * does. Any other failure fails at once. `fn` must do its work through the transaction alone: it may run more than
+    * once
+    */
+  def withRetries[T](maxAttempts: Int = 10)(fn: GraphTransaction => Future[T]): Future[T] =
+    def run(n: Int): Future[T] =
+      val tx = newTransaction()
+      Future.delegate(fn(tx)).flatMap(result => tx.commit().map(_ => result)).recoverWith:
+        case _: ReadConflict if n < maxAttempts =>
+          CommitLoop.delay(CommitLoop.defaultBackoff(n)).flatMap(_ => run(n + 1))
+        case _: ReadConflict => Future.failed(TooManyCollisions(maxAttempts))
+    if maxAttempts < 1 then
+      Future.failed(IllegalArgumentException(s"maxAttempts must be positive, not $maxAttempts"))
+    else
+      run(1)
 
   def getVertex(id: GraphId): Future[Option[Vertex]] =
     reads.vertex(id).map(_.map(rv => Vertex(id, rv.record.label)))

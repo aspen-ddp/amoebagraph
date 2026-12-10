@@ -48,7 +48,8 @@ object CommitLoop:
     else
       loop(1, false)
 
-  private def delay(d: FiniteDuration): Future[Unit] =
+  /** Completes after `d` */
+  private[amoebagraph] def delay(d: FiniteDuration): Future[Unit] =
     if d <= Duration.Zero then
       Future.unit
     else

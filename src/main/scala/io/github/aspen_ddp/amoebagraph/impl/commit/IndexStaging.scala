@@ -6,31 +6,48 @@ import io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.records.{IndexEntry, RecordCodec}
 import io.github.aspen_ddp.aspen.client.Transaction
-import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, KeyValueObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectRevision, Value}
 
 import scala.concurrent.{ExecutionContext, Future}
 
-/** Stages a commit's changes to the vertex and edge indexes and to the label trees */
-private[commit] class IndexStaging(db: GraphDatabase):
+/** Stages a commit's changes to the vertex and edge indexes and to the label trees, each tree's in one batch, which
+  * also checks the keys the transaction's reads saw in that tree (`ReadValidation.stageBatch`). Used for one attempt.
+  */
+private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation):
 
   import CommitAttempt.sequentially
   import IndexStaging.IndexWrite
 
   private given ExecutionContext = db.client.clientContext
 
+  /** The trees batched so far: a tree gets one batch per transaction, which updates each of its nodes once */
+  private var staged = Set.empty[IndexRef]
+
+  private def batch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key])
+                   (using Transaction): Future[Unit] =
+    staged += ref
+    validation.stageBatch(ref, tree, inserts, deletes)
+
+  /** Checks the keys read in every tree no write of the attempt touched, in a batch of requirements alone */
+  def stageReadsElsewhere()(using Transaction): Future[Unit] =
+    sequentially((validation.trees -- staged).toVector): ref =>
+      ReadValidation.tree(db, ref).flatMap(tree => batch(ref, tree, Nil, Nil))
+    .map(_ => ())
+
   /** Writes ids' entries in the vertex or edge index: a new id's under `DoesNotExist`, an id whose key the attempt
     * read (live or tombstone) at the key's revision as read. An id taken since it was read fails `IdAlreadyInUse`; a
     * key otherwise changed since is a collision
     */
   def stageIdIndex(kind: IndexKind, writes: Vector[IndexWrite])(using Transaction): Future[Unit] =
-    if writes.isEmpty then
+    val ref = IndexRef.Index(kind)
+    if writes.isEmpty && !validation.trees.contains(ref) then
       Future.unit
     else
       val inserts = writes.toList.map: w =>
         TKVLInsert(ObjectReads.idKey(w.id), Value(RecordCodec.encode(w.entry)),
           requireDoesNotExist = w.revision.isEmpty, requiredRevision = w.revision)
-      db.indexes.tree(kind).flatMap(_.prepareUpdates(inserts, Nil)).recoverWith:
+      db.indexes.tree(kind).flatMap(batch(ref, _, inserts, Nil)).recoverWith:
         case e: KeyAlreadyExists => Future.failed(IdAlreadyInUse(GraphId(ByteString.copyFrom(e.key.bytes))))
         case _: KeyNotAtRevision => Future.failed(Collided("an index entry changed after it was read"))
 
@@ -56,17 +73,19 @@ private[commit] class IndexStaging(db: GraphDatabase):
       hosts(label) match
         case Some(host) =>
           db.indexes.labelTree(host)
-            .flatMap(_.prepareUpdates(puts.toList.map((k, v) => TKVLInsert(k, v)), removes.toList)).map(_ => None)
+            .flatMap(batch(IndexRef.LabelTree(host), _, puts.toList.map((k, v) => TKVLInsert(k, v)), removes.toList))
+            .map(_ => None)
         case None if removes.nonEmpty =>
           Future.failed(Collided("the label tree of a removed vertex or edge was not found"))
         case None =>
           db.indexes.newLabelHost(puts.toMap).map: host =>
             Some(TKVLInsert(ObjectReads.labelKey(label), Value(host.toArray), requireDoesNotExist = true))
     .flatMap: newLabels =>
-      if newLabels.flatten.isEmpty then
+      val ref = IndexRef.Index(kind)
+      if newLabels.flatten.isEmpty && !validation.trees.contains(ref) then
         Future.unit
       else
-        db.indexes.tree(kind).flatMap(_.prepareUpdates(newLabels.flatten.toList, Nil)).recoverWith:
+        db.indexes.tree(kind).flatMap(batch(ref, _, newLabels.flatten.toList, Nil)).recoverWith:
           case _: KeyAlreadyExists => Future.failed(Collided("a label's first use lost to another transaction's"))
 
 private[commit] object IndexStaging:

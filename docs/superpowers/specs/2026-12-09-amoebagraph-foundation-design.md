@@ -241,6 +241,16 @@ commit itself reads to apply blind writes.
 Which of the two an abort was is decided from the fresh reads of the next attempt: if any read-set object is at a
 new revision, `ReadConflict`; otherwise replay.
 
+How it is checked (decided in Task 12): each read reaches Aspen once per transaction and is remembered, so the read
+set holds one revision per object (vertex, overflow node, property tree leaf, or the host of an empty tree) and per
+index key. After staging, each attempt reads the metadata of every read-set object: a revision other than the one
+recorded fails `ReadConflict` (revisions never repeat, so an equal one also held at the attempt's own read). Objects the
+transaction does not update get `sharedLockRevision`; index keys join their tree's batch as `requireAtRevision` /
+`requireAbsent`, or are held by the batch's own write once the attempt's read of the key equals the caller's. A
+commit failing `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` or `VertexTooLargeToDelete` fails `ReadConflict`
+instead when the read set is no longer current. A read in a transaction that reaches an object removed since an
+earlier remembered read fails `ReadConflict` at once.
+
 On commit:
 
 1. Every object the operations touch is read: vertices (through the vertex index, or the pointers already held),
@@ -273,7 +283,12 @@ creates. When retrying after an unknown outcome:
 - a create that finds its id in use by an object holding this transaction's token is already applied
 - a remove that finds its target gone is already applied
 
-If every operation is found already applied, the commit returns success without writing. Builder's call how
+If every operation is found already applied, the commit returns success without writing. (Decided in Task 12: a
+token found, in a created vertex or edge copy or in a removal's tombstone, proves that an attempt committed, and an
+attempt commits whole, so the retry then returns success without writing anything, property changes included. Without
+that proof the operations are replayed, but removals of targets already gone (no entry, or another transaction's
+tombstone) are taken as applied; the read-set objects and keys the replay itself writes are not checked, since the
+earlier attempt may have changed them.) Builder's call how
 property-only transactions recognise themselves (for example a token kept in each vertex it writes); the rule from
 Aspen is that a retry must recognise its own committed attempt and never report its own work as a conflict.
 

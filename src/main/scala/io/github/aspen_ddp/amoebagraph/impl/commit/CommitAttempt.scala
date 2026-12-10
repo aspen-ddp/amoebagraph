@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
+import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdAlreadyInUse, ReadConflict, VertexNotFound, VertexTooLargeToDelete}
 import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, PropertyTree, ReadIndexEntry, ReadNode}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
@@ -17,50 +18,75 @@ import scala.concurrent.{ExecutionContext, Future}
   * `AttemptPlanner` reads every object the operations touch afresh, applies the operations per object
   * (`VertexChange`, `EdgeChange`) and plans each object's new state with the pure planners. Only then is the Aspen
   * transaction staged: new objects allocated pointer first, one update per object, one `prepareUpdates` batch per tree.
+  * Last, the transaction's read set is validated (`ReadValidation`): a change to what the caller read fails
+  * `ReadConflict`, while a change to what the attempt only writes is a collision, replayed by the next attempt.
   *
   * @param token the graph transaction's token, stored in the vertices and edge copies it creates
-  * @param mayHaveCommitted whether an earlier attempt of the same transaction may have committed. Not acted on yet:
-  *                         after such an attempt an add finds its own vertex or edge and fails `IdAlreadyInUse`
+  * @param mayHaveCommitted whether an earlier attempt of the same transaction may have committed. Its work is then
+  *                         recognised first (`Recognition`), and only what is left is applied
   * @param afterPlan run between planning and staging; tests use it to commit a racing transaction there
   * @param afterEdgeReads run inside planning, once the edges are read (`AttemptPlanner`); for tests too
   * @param maxObjectsPerRemoval the most objects the removal of one vertex may touch; above it the removal fails
   *                             `VertexTooLargeToDelete` (`AttemptPlanner.removalSize`). Tests lower it
+  * @param readSet what the graph transaction's own reads saw
   */
 class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayHaveCommitted: Boolean,
                     afterPlan: () => Future[Unit] = () => Future.unit,
                     afterEdgeReads: () => Future[Unit] = () => Future.unit,
-                    maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval):
+                    maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval,
+                    readSet: ReadSet = ReadSet()):
 
   private val client = db.client
   private val reads = db.reads
-  private val indexes = IndexStaging(db)
   private given ExecutionContext = client.clientContext
 
   import CommitAttempt.sequentially
 
-  /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse` */
+  /** Commits, or reports why it did not. Fails with errors no retry can fix, such as `IdAlreadyInUse`, and with
+    * `ReadConflict`
+    */
   def run(): Future[AttemptOutcome] =
-    val attempt =
-      for
-        planned <- new AttemptPlanner(db, ops, maxObjectsPerRemoval, afterEdgeReads).plan()
-        _ <- afterPlan()
-        _ <- commit(planned)
-      yield ()
+    val recognised =
+      if mayHaveCommitted then Recognition.recognise(db, ops, token)
+      else Future.successful(Recognition.Result.Remaining(ops, Set()))
+    val attempt = recognised.flatMap:
+      case Recognition.Result.Committed => Future.unit
+      case Recognition.Result.Remaining(left, _) if left.isEmpty => Future.unit
+      case Recognition.Result.Remaining(left, applied) =>
+        val validation = new ReadValidation(db, readSet, mayHaveCommitted, applied)
+        for
+          planned <- plan(left)
+          _ <- afterPlan()
+          _ <- commit(planned, validation)
+        yield ()
     Future.delegate(attempt).map(_ => AttemptOutcome.Committed).recover:
       case _: TransactionAborted => AttemptOutcome.Collision
       case _: TransactionOutcomeUnknown => AttemptOutcome.Unknown
       case _: Collided => AttemptOutcome.Collision
-      // An object read through an index or a list was deleted since: a removal raced the reads
-      case _: InvalidObject => AttemptOutcome.Collision
+      // An object read through an index or a list was deleted since: a removal raced the reads. Any other failure to
+      // find an object is not a race, and is reported as it is
+      case e: InvalidObject if e.provesDeletion => AttemptOutcome.Collision
 
-  private def commit(plan: AttemptPlan): Future[Unit] =
+  /** Plans the operations. A failure that depends on what is stored (an id in use, a missing vertex or edge) is a
+    * `ReadConflict` instead when the caller's reads are no longer current: the caller decided on a state that is gone
+    */
+  private def plan(left: Vector[Operation]): Future[AttemptPlan] =
+    new AttemptPlanner(db, left, maxObjectsPerRemoval, afterEdgeReads).plan().recoverWith:
+      case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound | _: VertexTooLargeToDelete)
+          if !mayHaveCommitted =>
+        ReadValidation.changed(db, readSet).recover(_ => false).flatMap: changed =>
+          Future.failed(if changed then ReadConflict() else e)
+
+  private def commit(plan: AttemptPlan, validation: ReadValidation): Future[Unit] =
     val tx = client.newTransaction()
-    val staged = Future.delegate(stage(plan)(using tx))
+    val staged = Future.delegate(stage(plan, IndexStaging(db, validation))(using tx)).flatMap: _ =>
+      // Operations that change nothing (removing an absent key) stage nothing, and there is nothing to commit
+      if tx.isEmpty then Future.successful(false)
+      else validation.validateObjects()(using tx).map(_ => true)
     // As AspenClient.transact: only a failure while staging aborts
     staged.failed.foreach(err => tx.abort(err))
-    staged.flatMap: _ =>
-      if tx.isEmpty then
-        // Operations that change nothing (removing an absent key) stage nothing, and there is nothing to commit
+    staged.flatMap: nonEmpty =>
+      if !nonEmpty then
         Future.unit
       else
         // Writes to existing objects pin the transaction, and so do removals: each deletion bumps its object's version
@@ -72,15 +98,17 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // aborts, even after what it created was removed. A create over a tombstone is not such a transaction: it
         // overwrites the tombstone at the key's revision as read, which pins it. (The allocation of each new vertex is
         // no argument once objects are deleted.) Tombstones may go only past Aspen's transaction horizon: see
-        // Backlog.txt, "Sweeping index tombstones"
+        // Backlog.txt, "Sweeping index tombstones". The checks of the read set (shared locks, key requirements) are
+        // no pin, and write nothing: one whose operations write nothing replays harmlessly
         if !plan.writesExisting then
           tx.replaySafe("only creates vertices and edges between them, each id inserted into the vertex or edge " +
-            "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again")
+            "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again. Read " +
+            "checks write nothing")
         tx.commit().map(_ => ())
 
   // ---- Staging: everything was read; each step adds to the transaction, one at a time ----
 
-  private def stage(plan: AttemptPlan)(using Transaction): Future[Unit] =
+  private def stage(plan: AttemptPlan, indexes: IndexStaging)(using Transaction): Future[Unit] =
     val created = plan.vertices.filter(_.change.created.isDefined).map(_.change.id)
     val newEdges = plan.edges.flatMap(_.change.created)
     val removedVertices = plan.vertices.flatMap(_.removal)
@@ -111,6 +139,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       // An edge's label tree entry holds its outgoing vertex's pointer
       _ <- indexes.stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts,
         newEdges.map(e => (e.label, e.id, pointers(e.outId))), removedEdges.map(r => (r.edge.label, r.edge.id)))
+      _ <- indexes.stageReadsElsewhere()
       _ <- confirmTreeReads(plan.treeWrites)
     yield ()
 

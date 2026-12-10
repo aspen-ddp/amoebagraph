@@ -55,10 +55,13 @@ object Operation:
     *
     * @param existing the ends (out, in) of each edge that exists as read, among those the operations name and those
     *                 of every vertex they remove
+    * @param skipMissing leave out a `RemoveEdge` of an edge that does not exist at that point, rather than fail. For
+    *                    the transaction's reads, which see such an edge missing, as it is
     * @return the operations with removals resolved; `EdgeNotFound` for a `RemoveEdge` of an edge that does not exist
     *         at that point
     */
-  def expand(ops: Vector[Operation], existing: Map[GraphId, (GraphId, GraphId)]): Either[Exception, Vector[Operation]] =
+  def expand(ops: Vector[Operation], existing: Map[GraphId, (GraphId, GraphId)],
+             skipMissing: Boolean = false): Either[Exception, Vector[Operation]] =
     // The edges that exist at each point, in a fixed order so that the expansion is too
     val byId = ByteString.unsignedLexicographicalComparator()
     val initial = VectorMap.from(existing.toVector.sortWith((a, b) => byId.compare(a._1.bytes, b._1.bytes) < 0))
@@ -71,7 +74,7 @@ object Operation:
             Right((if live.contains(id) then live else live.updated(id, (outId, inId)), out :+ op))
           case RemoveEdge(id) =>
             live.get(id) match
-              case None => Left(EdgeNotFound(id))
+              case None => if skipMissing then Right((live, out)) else Left(EdgeNotFound(id))
               case Some((outId, inId)) => Right((live.removed(id), out :+ EdgeRemoved(id, outId, inId)))
           case RemoveVertex(v) =>
             val incident = live.filter((_, ends) => ends._1 == v || ends._2 == v)

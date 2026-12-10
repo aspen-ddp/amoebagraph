@@ -4,17 +4,6 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Cheaper whole-graph edge walks
-  IndexWalks.edges and edgesWithLabel (impl)
-  Each edge the edge index or a label tree names is read through its outgoing vertex: the vertex, then its outgoing
-  overflow list as far as the node holding the copy. A walk of every edge therefore costs O(degree x out-vertex size)
-  per vertex, reading a high-degree vertex's list once per edge in it.
-  Notes:
-  - Walking the vertex index instead, and each vertex's outgoing copies in turn, reads every list once. It yields edges
-    in vertex order rather than edge id order, which the walks do not promise to keep.
-  - A label walk could do the same by grouping its entries by the outgoing vertex pointer they hold, at the cost of
-    holding a group in memory.
-
 Concurrent creation of one database name
   GraphDatabase.create
   Two processes creating a database under the same name at once both pass the name check; the registry insert of the

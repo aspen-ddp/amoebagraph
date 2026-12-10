@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.impl.{IndexWalks, ObjectReads, ReadEdge}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, IndexWalks, ObjectReads, ReadEdge}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.InvalidObject
@@ -526,3 +526,47 @@ class OverflowSuite extends GraphTestSuite:
       ids.distinct shouldBe ids
       ids should contain(id("target"))
       ids.toSet.intersect(list(1)._2.edges.map(_.edgeId).toSet) shouldBe empty
+
+  /** How many tier-0 nodes the edge label's tree has */
+  private def labelTreeNodes(db: GraphDatabase, label: String)(using ExecutionContext): Future[Int] =
+    val count = java.util.concurrent.atomic.AtomicInteger()
+    for
+      host <- db.reads.labelHost(IndexKind.EdgeLabel, label).map(_.get)
+      tree <- db.indexes.labelTree(host)
+      _ <- tree.foreachNode((tier, _) => Future.successful(if tier == 0 then count.incrementAndGet()))
+    yield count.get
+
+  /** Walks "knows" on h's list behind `target`, counting node reads: the edges walked, the "knows" edges, the label
+    * tree's tier-0 nodes, the reads and the list's node count
+    */
+  private def knowsWalk(config: DatabaseConfig => DatabaseConfig)(using ExecutionContext)
+      : Future[(Vector[Edge], Set[GraphId], Int, Int, Int)] =
+    val nodeReads = java.util.concurrent.atomic.AtomicInteger()
+    for
+      db <- newDatabase(config = config)
+      list <- targetBehindNodes(db)
+      labelNodes <- labelTreeNodes(db, "knows")
+      found <- walked(new IndexWalks(db.client, db.indexes, counting(db, nodeReads)).edgesWithLabel("knows"))
+    yield
+      val knows = list.flatMap(_._2.edges).filter(_.label == "knows").map(_.edgeId).toSet
+      (found, knows, labelNodes, nodeReads.get, list.size)
+
+  atest("a label walk reads a hub's outgoing list once per label-tree node, yielding each edge once"):
+    given ExecutionContext = executionContext
+    for
+      (found, knows, labelNodes, nodeReads, listNodes) <- knowsWalk(smallLimits)
+    yield
+      nodeReads should be <= (labelNodes * listNodes)
+      nodeReads should be < knows.size
+      found.map(_.id).distinct shouldBe found.map(_.id)
+      found.map(_.id).toSet shouldBe knows
+
+  atest("a label walk over a label tree of many nodes yields each edge once, reading the list once per tree node"):
+    given ExecutionContext = executionContext
+    for
+      (found, knows, labelNodes, nodeReads, listNodes) <- knowsWalk(c => smallLimits(c).copy(indexTreeNodeSize = 1024, propertyKeyLimit = 64))
+    yield
+      labelNodes should be > 1
+      nodeReads should be <= (labelNodes * listNodes)
+      found.map(_.id).distinct shouldBe found.map(_.id)
+      found.map(_.id).toSet shouldBe knows

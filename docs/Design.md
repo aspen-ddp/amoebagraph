@@ -63,6 +63,17 @@ read: requirements do not conflict with one another, so writers of one label do 
 fails (the label was deleted) is a collision, whose next attempt finds the label absent and creates a new host. A label
 host found deleted when read is an empty label: label walks yield nothing, and a commit's label write collides.
 
+### Walks
+
+Walks of every vertex, every edge, or those with a label read their tree one node at a time, never the whole of it.
+Vertices come in id order. Edges are read through their outgoing vertex, its outgoing overflow list one node at a time,
+and come in no particular order (ids are opaque, so their order means nothing). The walk of every edge walks the vertex
+index, not the edge index, and reads each vertex's outgoing list once. A label's edge walk takes the entries of one node
+of the label's tree at a time, groups them by outgoing vertex, and reads each vertex's list once, as far as the copies
+of every id it wants: a vertex holding many of the label's edges is read once per tree node holding some of them,
+rather than once per edge. A node deleted under a walk's read is read again from its vertex, and no edge is yielded
+twice. Walks are not isolated: a change committed during a walk may or may not be seen.
+
 ### The removal register
 
 One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk
@@ -249,8 +260,9 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
   with every concurrent edge-reading transaction.
 - **Large bulk transactions.** A transaction must fit the byte budget (24 MiB by default). Bulk loads and mass
   deletions must be split into many transactions.
-- **Analytical whole-graph scans.** Walks are not isolated snapshots, and a walk of all edges reads each edge through
-  its outgoing vertex, re-reading high-degree vertices' lists once per edge. Export to an analytics system instead.
+- **Analytical whole-graph scans.** Walks are not isolated snapshots, and run one element at a time through the
+  client. A walk of all edges reads every vertex and its outgoing list once, which is fine for occasional scans but not
+  for analytics. Export to an analytics system instead.
 - **Rich querying.** There are no property indexes or query language; lookups are by id or label only.
 - **Workloads with constant id churn.** A removed id leaves a tombstone, one index entry, until the writer's queue
   deletes it (minutes) or a sweep does, which is at least an hour after the removal. Ids removed faster than the
@@ -269,5 +281,5 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
 ## Open work
 
 `Backlog.txt` lists what is known and not yet done: cleanup against a node rewritten faster than a read and a commit,
-cheaper edge walks, concurrent creation of one name, an index into overflow lists, changing limits after creation, and
+concurrent creation of one name, an index into overflow lists, changing limits after creation, and
 appending edges.

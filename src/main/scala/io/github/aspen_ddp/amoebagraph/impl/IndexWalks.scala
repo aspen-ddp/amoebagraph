@@ -3,8 +3,8 @@ package io.github.aspen_ddp.amoebagraph.impl
 import io.github.aspen_ddp.amoebagraph.GraphId
 import io.github.aspen_ddp.amoebagraph.impl.records.RecordCodec
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
-import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, Value}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectId, Value}
 
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
@@ -34,7 +34,7 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
 
   /** Every vertex the vertex index holds */
   def vertices(fn: ReadVertex => Future[Unit]): Future[Unit] =
-    walk(indexes.tree(IndexKind.Vertex)): (_, value) =>
+    walk(indexes.tree(IndexKind.Vertex)): (_, _, value) =>
       RecordCodec.decodeIndexEntry(value.bytes).live.fold(Future.unit)(vertexAt(_, fn))
 
   /** Every edge: the outgoing copies of each vertex the vertex index holds, each vertex's list read once
@@ -42,7 +42,7 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
     */
   def edges(fn: ReadEdge => Future[Unit]): Future[Unit] =
     reads.removals().flatMap: register =>
-      walk(indexes.tree(IndexKind.Vertex)): (_, value) =>
+      walk(indexes.tree(IndexKind.Vertex)): (_, _, value) =>
         RecordCodec.decodeIndexEntry(value.bytes).live match
           case Some(ptr) if !register.names(ptr) =>
             skipIfRemoved:
@@ -55,24 +55,54 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
 
   /** Every vertex the label's tree holds; none if the label has no tree */
   def verticesWithLabel(label: String)(fn: ReadVertex => Future[Unit]): Future[Unit] =
-    walkLabel(IndexKind.VertexLabel, label): (_, value) =>
+    walkLabel(IndexKind.VertexLabel, label): (_, _, value) =>
       vertexAt(ObjectReads.labelEntry(value).pointer, fn)
 
-  /** Every edge the label's tree holds; none if the label has no tree. An entry left by a dangling edge whose id is
-    * used again since finds the new edge, which is passed over unless it has the label
+  /** Every edge the label's tree holds; none if the label has no tree. The entries of each node of the tree are read
+    * together once the walk leaves the node (`labelGroup`). An entry left by a dangling edge whose id is used again
+    * since finds the new edge, which is passed over unless it has the label
     */
   def edgesWithLabel(label: String)(fn: ReadEdge => Future[Unit]): Future[Unit] =
     reads.removals().flatMap: register =>
-      walkLabel(IndexKind.EdgeLabel, label): (key, value) =>
-        edgeAt(ObjectReads.labelEntry(value).pointer, ObjectReads.keyId(key), register,
-          re => if re.copy.label == label then fn(re) else Future.unit)
+      // The entries of the tree node being walked, each id with its outgoing vertex. One step at a time
+      var group = Vector.empty[(GraphId, DataObjectPointer)]
+      var groupNode: Option[ObjectId] = None
+      def readGroup(): Future[Unit] =
+        val entries = group
+        group = Vector()
+        labelGroup(entries, label, register, fn)
+      walkLabel(IndexKind.EdgeLabel, label)(
+        (node, key, value) =>
+          val read = if groupNode.contains(node.pointer.id) then Future.unit else readGroup()
+          groupNode = Some(node.pointer.id)
+          group :+= (ObjectReads.keyId(key), ObjectReads.labelEntry(value).pointer)
+          read,
+        atEnd = () => readGroup())
 
   private def vertexAt(ptr: DataObjectPointer, fn: ReadVertex => Future[Unit]): Future[Unit] =
     unlessRemoved(reads.readVertex(ptr).map(Some(_))).flatMap(_.fold(Future.unit)(fn))
 
-  private def edgeAt(outPointer: DataObjectPointer, id: GraphId, register: RemovalRegister,
-                     fn: ReadEdge => Future[Unit]): Future[Unit] =
-    unlessRemoved(reads.edgeAt(outPointer, id, register)).flatMap(_.fold(Future.unit)(fn))
+  /** Runs `fn` on the edges of `entries` with the label. The entries are grouped by outgoing vertex, groups in order
+    * of their first entry, and each vertex's outgoing list is read once, as far as the copies of every id of its group
+    * are found. For each id, the first copy that is not dangling is the edge, passed over unless it has the label. A
+    * vertex the register names is skipped, and so is the rest of a vertex whose read proves it deleted
+    */
+  private def labelGroup(entries: Vector[(GraphId, DataObjectPointer)], label: String, register: RemovalRegister,
+                         fn: ReadEdge => Future[Unit]): Future[Unit] =
+    val wantedBy = entries.groupMap(_._2.id)(_._1).view.mapValues(_.toSet).toMap
+    entries.map(_._2).distinctBy(_.id).filterNot(register.names).foldLeft(Future.unit): (prev, ptr) =>
+      prev.flatMap: _ =>
+        val wanted = wantedBy(ptr.id)
+        // Read and written by one step at a time
+        var found = Set.empty[GraphId]
+        skipIfRemoved:
+          reads.readVertex(ptr).flatMap: vertex =>
+            reads.walkOutgoing(vertex, () => found.size == wanted.size): (rv, copies) =>
+              val edges = copies.filter: c =>
+                val hit = wanted(c.edgeId) && !found(c.edgeId) && !register.dangling(c)
+                if hit then found += c.edgeId
+                hit
+              inTurn(edges.filter(_.label == label).map(ReadEdge(rv, _)), fn)
 
   /** Runs `fn` on each of `edges` in turn, a failure of `fn` wrapped as `VisitFailed`, so that no read's recovery
     * takes it for its own
@@ -95,14 +125,18 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
     * (`LabelDeletion`), is an empty label: a host already deleted opens as an empty tree (`LabelTreeRootManager`), and
     * when walking the tree fails proving an object deleted, the host is read again, and if that read proves it deleted
     * too the walk ends there without failing. Otherwise (a node deleted by joins the walk could not get past) the walk
-    * fails with the original error. A failing `visit` fails the walk as it is
+    * fails with the original error. `atEnd` runs once the whole tree is walked, not when the walk ends at a deleted
+    * host. A failing `visit` or `atEnd` fails the walk as it is
     */
-  private def walkLabel(kind: IndexKind, label: String)(visit: (Key, Value) => Future[Unit]): Future[Unit] =
+  private def walkLabel(kind: IndexKind, label: String)(visit: (KeyValueListNode, Key, Value) => Future[Unit],
+                                                        atEnd: () => Future[Unit] = () => Future.unit): Future[Unit] =
+    def visited(f: => Future[Unit]): Future[Unit] =
+      Future.delegate(f).recoverWith { case e => Future.failed(IndexWalks.VisitFailed(e)) }
     reads.labelHost(kind, label).flatMap:
       case None => Future.unit
       case Some(host) =>
-        walk(indexes.labelTree(host)): (key, value) =>
-          Future.delegate(visit(key, value)).recoverWith { case e => Future.failed(IndexWalks.VisitFailed(e)) }
+        walk(indexes.labelTree(host))((node, key, value) => visited(visit(node, key, value)))
+          .flatMap(_ => visited(atEnd()))
         .recoverWith:
           case e: InvalidObject if e.provesDeletion =>
             client.read(host).transformWith:
@@ -113,10 +147,11 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
   /** Runs `visit` on each entry of the tree in turn. `TieredKeyValueList.foreach` logs a failing callback and goes on,
     * so the first failure is kept here instead, ends the walk, and fails it
     */
-  private def walk(tree: Future[TieredKeyValueList])(visit: (Key, Value) => Future[Unit]): Future[Unit] =
+  private def walk(tree: Future[TieredKeyValueList])
+                  (visit: (KeyValueListNode, Key, Value) => Future[Unit]): Future[Unit] =
     val failure = AtomicReference[Option[Throwable]](None)
     tree.flatMap: t =>
-      t.foreach((_, key, vs) => Future.delegate(visit(key, vs.value)).recover { case e => failure.set(Some(e)) },
+      t.foreach((node, key, vs) => Future.delegate(visit(node, key, vs.value)).recover { case e => failure.set(Some(e)) },
         stopWhen = () => failure.get.isDefined)
     .flatMap(_ => failure.get.fold(Future.unit)(Future.failed))
 

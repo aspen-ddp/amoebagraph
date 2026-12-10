@@ -3,8 +3,8 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.PropertyTreeRootManager
 import io.github.aspen_ddp.amoebagraph.impl.records.PropertySet
-import io.github.aspen_ddp.aspen.client.tkvl.SplitFinalizationAction
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, SplitFinalizationAction}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, Value}
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -55,6 +55,24 @@ class PropertyTreeRootManagerSuite extends GraphTestSuite:
       completed <- within(20)(action.complete)
     yield
       completed should be(Some(()))
+
+  atest("creating the initial node of a property tree that has one fails InitialNodeAlreadyExists, staging nothing"):
+    given ExecutionContext = executionContext
+    val v = id("v")
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- db.newTransaction().tap(_.addVertex(v, "person", (1 to 8).map(i => s"t$i" -> filled(300, i)).toMap))
+        .commit()
+      _ <- waitForTransactionsToComplete()
+      host <- treeHost(db, v)
+      // As a creator that read the tree empty, then lost to another: its fresh read finds the node
+      tx = client.newTransaction()
+      err <- new PropertyTreeRootManager(client, host).createInitialNode(Map(Key("x") -> Value(Array[Byte](1))))(using tx)
+        .failed
+      txErr <- tx.result.failed
+    yield
+      err shouldBe an[InitialNodeAlreadyExists]
+      txErr should be theSameInstanceAs err
 
   atest("removing a vertex right after writes split its property tree lets their finalization actions complete"):
     given ExecutionContext = executionContext

@@ -7,7 +7,7 @@ import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, 
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, LabelEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
-import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectRevision}
 
@@ -141,6 +141,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       case _: TransactionOutcomeUnknown if ops.isEmpty => AttemptOutcome.Collision
       case _: TransactionOutcomeUnknown => AttemptOutcome.Unknown
       case _: Collided => AttemptOutcome.Collision
+      // A tree read empty had its first node created by another transaction before this one's staging created it
+      case _: InitialNodeAlreadyExists => AttemptOutcome.Collision
       // An object read through an index or a list was deleted since: a removal raced the reads. Any other failure to
       // find an object is not a race, and is reported as it is
       case e: InvalidObject if e.provesDeletion => AttemptOutcome.Collision

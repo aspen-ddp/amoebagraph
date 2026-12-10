@@ -12,6 +12,7 @@ import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision}
 
 import java.util.UUID
+import java.util.concurrent.{ThreadLocalRandom, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.duration.Duration
 import scala.concurrent.{ExecutionContext, Future}
@@ -296,6 +297,28 @@ class ConcurrencySuite extends GraphTestSuite:
     yield
       attempts.get should be(2)
       into.map(_.id).toSet should be(Set(id("e1"), id("e2")))
+
+  atest("concurrent first commits into the empty indexes of new databases all commit"):
+    given ExecutionContext = executionContext
+    // A commit that reads an index empty and plans its initial node, while another commit creates that node in the
+    // moment before its staging reads the root again, finds the node there: a collision, which the next attempt
+    // inserts past. The moment is short, so each round staggers the commits of a new database over a few milliseconds
+    def round(n: Int): Future[Int] =
+      for
+        db <- newDatabase(s"g$n")
+        _ <- Future.sequence((1 to 8).map: i =>
+          CommitLoop.delay(Duration(ThreadLocalRandom.current().nextLong(15000), TimeUnit.MICROSECONDS)).flatMap: _ =>
+            val tx = db.newTransaction()
+            tx.addVertex(id(s"v$i"), "person")
+            tx.commit())
+        _ <- waitForTransactionsToComplete()
+        found <- Future.sequence((1 to 8).map(i => db.getVertex(id(s"v$i"))))
+      yield
+        found.flatten.size
+    (1 to 20).foldLeft(Future.successful(Vector.empty[Int])): (acc, n) =>
+      acc.flatMap(sizes => round(n).map(sizes :+ _))
+    .map: sizes =>
+      sizes should be(Vector.fill(20)(8))
 
   /** Gives the vertex an empty property tree: a host whose tree has no node yet */
   private def withEmptyTree(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[KeyValueObjectPointer] =

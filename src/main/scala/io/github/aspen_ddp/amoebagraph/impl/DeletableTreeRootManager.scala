@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectAllocator, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{InvalidRoot, ListNode, NodeAllocator, NodeEncoding, Root, RootManager, RootState, SplitFinalizationAction, TierCache, TreeKind}
+import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, InvalidRoot, ListNode, NodeAllocator, NodeEncoding, Root, RootManager, RootState, SplitFinalizationAction, TierCache, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 
@@ -71,7 +71,7 @@ abstract class DeletableTreeRootManager(val client: AspenClient,
     for
       RootState(root, rootRevision, onode, _) <- readState(fresh = true, tolerateDeletion = false)
       // A concurrent creator may have won; checked before allocating so that a loser stages nothing
-      _ = if onode.isDefined then tx.abortAndThrow(new Exception("Initial TKVL node already exists."))
+      _ = if onode.isDefined then tx.abortAndThrow(InitialNodeAlreadyExists())
       alloc <- root.nodeAllocator.getAllocatorForTier(0, root.kind)
       rptr <- NodeEncoding(root.kind).allocateChain(alloc, root.ordering, contents,
         root.nodeAllocator.getMaxNodeSize(0), onSplit)

@@ -100,6 +100,11 @@ read set). `commit`:
    one batch per index or tree, deletions. It always contains a pin, and is held to the byte budget.
 4. On a collision, re-reads and replays the buffered operations (up to 10 attempts, randomized backoff), unless a
    read-set object changed, which fails `ReadConflict` so the caller reruns its logic (`withRetries` does that).
+   A collision is an attempt that lost a race on what it only writes: its Aspen transaction aborted at commit; an
+   index entry or a label's first use changed since it was read, or a label tree was deleted since; an object read
+   through an index or list was deleted since; or a tree it read empty, such as an index of a new database, had its
+   first node created by another transaction before its own staging created it (Aspen's `InitialNodeAlreadyExists`,
+   which `DeletableTreeRootManager` raises too). The next attempt reads afresh and writes past it.
 5. After an unknown outcome, a retry recognises its own commit by its token (in a created copy or a tombstone) rather
    than doing the work twice or reporting it as a conflict. A retry that finds an id it adds now a tombstone of another
    transaction, at a revision other than the one the first unknown attempt read, fails `CommitOutcomeUnknown` rather

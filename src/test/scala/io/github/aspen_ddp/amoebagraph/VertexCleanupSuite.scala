@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, OverflowNode, PropertySet, RecordCodec, StoredValue}
 import io.github.aspen_ddp.amoebagraph.impl.removal.{CleanupProgress, VertexCleanup}
+import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer}
 
 import java.util.UUID
@@ -362,6 +363,69 @@ class VertexCleanupSuite extends GraphTestSuite:
       aOutBefore.map(_.otherId).toSet shouldBe Set(id("b"), id("v"))
       aOutBefore.size shouldBe 2
       aOut.map(_.otherId) shouldBe Vector(id("b"))
+      e1 shouldBe Some(Edge(id("e1"), "knows", id("a"), id("b")))
+
+  /** Rewrites the vertex `x`, its copies embedded, without its copies of `e`, behind the database's back */
+  private def dropCopies(db: GraphDatabase, x: String, e: GraphId)(using ExecutionContext): Future[Unit] =
+    for
+      ptr <- pointer(db, id(x))
+      rv <- db.reads.readVertex(ptr)
+      _ <- rv.record.edges match
+        case EdgeSet.Embedded(out, in) =>
+          val tx = client.newTransaction()
+          val edges = EdgeSet.Embedded(out.filterNot(_.edgeId == e), in.filterNot(_.edgeId == e))
+          tx.overwrite(ptr, rv.state.revision, DataBuffer(RecordCodec.encode(rv.record.copy(edges = edges))))
+          tx.commit().flatMap(_ => waitForTransactionsToComplete())
+        case other => fail(s"not embedded: $other")
+    yield ()
+
+  atest("the cleanup removes an old edge's entries by token, though the neighbour no longer holds its copy"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("a", "v").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("v"))
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      _ <- dropCopies(db, "a", id("e1"))
+      _ <- cleanUp(db, v, token)
+      label <- labelEntry(db, "knows", id("e1"))
+      index <- indexEntry(db, id("e1"))
+      vLeft <- exists(v)
+    yield
+      label shouldBe None
+      index shouldBe Some(IndexEntry.Removed(token))
+      vLeft shouldBe false
+
+  atest("an overflowed neighbour holding the old and the new copy of one id"):
+    given ExecutionContext = executionContext
+    // Edges a -> o, twenty a transaction, until a's out list has at least three nodes
+    def round(db: GraphDatabase, n: Int): Future[Unit] =
+      commit(db)(tx => (0 until 20).foreach(i => tx.addEdge(id(s"f-$n-$i"), "knows", id("a"), id("o"))))
+        .flatMap(_ => outList(db, id("a")))
+        .flatMap(nodes => if nodes.size >= 3 then Future.unit else round(db, n + 1))
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("a", "v", "b", "o").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("v"))
+      _ <- round(db, 0)
+      a <- pointer(db, id("a"))
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      _ <- commit(db)(_.addEdge(id("e1"), "knows", id("a"), id("b")))
+      before <- outList(db, id("a"))
+      _ <- cleanUp(db, v, token)
+      after <- outList(db, id("a"))
+      label <- labelEntry(db, "knows", id("e1"))
+      e1 <- db.getEdge(id("e1"))
+    yield
+      // The new copy is in the head, the old one further on
+      before.head._2.edges.filter(_.edgeId == id("e1")).map(_.otherId) shouldBe Vector(id("b"))
+      before.drop(1).flatMap(_._2.edges).filter(_.edgeId == id("e1")).map(_.otherId) shouldBe Vector(id("v"))
+      after.flatMap(_._2.edges).filter(_.edgeId == id("e1")).map(_.otherId) shouldBe Vector(id("b"))
+      label.map(_.id) shouldBe Some(a.id)
       e1 shouldBe Some(Edge(id("e1"), "knows", id("a"), id("b")))
 
   atest("reused edge id"):

@@ -4,37 +4,22 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Stale label entries after id reuse
-  The durable removal's cleanup (impl/removal/CleanupBatch, namesOld), the edge label trees (impl/Indexes)
-  While a durably removed vertex's edge dangles, its id may be used again for a new edge. The cleanup removes the old
-  edge's label tree entry only while it can tell that the entry still names the old edge. When the id is used again
-  under another label and that new edge is removed before the cleanup reaches the old one, the old edge's label entry
-  is left behind. Reads ignore it (a label entry leading to no copy of the id is skipped), so it is a leak, not a wrong
-  answer.
-  Notes:
-  - Recording the creating token in the label entry (or in IndexEntry.Live, as the durable removal design offers)
-    would let the cleanup compare tokens instead of reading copies.
-  - Cost: for each edge whose id was used again, telling the old copy from the new one reads the neighbour's whole
-    list in that direction. A hub neighbour makes that a full scan of many 10 MiB nodes per such edge.
-
 Cleanup batches on busy neighbours
   The durable removal's cleanup (impl/removal/CleanupBatch: add, readNeighbour, stageNeighbour, stageList), the
   task's loop (VertexCleanupTask.nextBudget)
-  A batch locks, at its revision as read, every neighbour object and overflow node it reads and does not write
-  (sharedLockRevision). For an edge into the removed vertex V (V its in end) it reads the neighbour's whole outgoing
-  list (`whole = !vOut`) to decide `namesOld`: whether the edge's index and label entries, which hold the neighbour's
-  pointer, still name the old edge rather than a new one that used the id again. A batch filled to the budget so
-  spans many neighbours and locks many nodes, and any concurrent edge added to or removed from one of them aborts it.
-  The task halves its budget after each raced step, down to a batch of one edge, which bounds the damage, but a
-  neighbour hub busy enough that no single-edge batch reading its whole outgoing list can commit keeps V's cleanup,
-  and V's register entry, from finishing: a liveness risk, not a safety one (reads hide the dangling edges).
+  A batch reads each neighbour as far as the node holding its copy of the edge, and locks, at their revisions as read,
+  the neighbour objects and overflow nodes it reads and does not write (sharedLockRevision): the nodes before the one
+  holding the copy, and the neighbour object when only its nodes change. A batch filled to the budget so spans many
+  neighbours and locks many nodes, and any concurrent edge added to or removed from one of them aborts it. The task
+  halves its budget after each raced step, down to a batch of one edge, which bounds the damage, but a neighbour hub
+  busy enough that no single-edge batch can commit keeps V's cleanup, and V's register entry, from finishing: a
+  liveness risk, not a safety one (reads hide the dangling edges).
   Notes:
-  - Store the creating token in IndexEntry.Live (and the label entry). `namesOld` then compares tokens with the copy
-    in V, and the neighbour's list need not be read past the node holding the copy, nor locked.
-  - Or read the edge's index and label entries before the neighbour, so that the entries' revisions, required by the
-    batch's writes of them, guard the decision; then drop the locks on neighbour nodes the batch does not write.
-  - Either way the batch still writes the node holding the neighbour's copy at its revision, so an edge change in
-    that very node still aborts it.
+  - Drop the locks on neighbour nodes the batch reads and does not write. Check first that nothing depends on them:
+    unlinking an emptied node rewrites its predecessor (which is then written, not locked), and a concurrent unlink of
+    the node holding the copy deletes it, which the batch's write of it at its revision already catches.
+  - The batch still writes the node holding the neighbour's copy at its revision, so an edge change in that very node
+    still aborts it.
 
 Cleaning up empty label trees
   The label indexes (impl/Indexes), label host objects

@@ -20,8 +20,8 @@ import scala.concurrent.{ExecutionContext, Future}
   * bytes written stays within `budget` (`bytes`), and always at least one. For each copy taken it removes the
   * neighbour's copy of the edge, found by the edge's id and its other end being V (of two copies with one id, a
   * dangling edge's and a new edge's that used the id again, only the old one goes); the edge's index entry (a
-  * tombstone) and its label tree entry, only while they still name the old edge (`namesOld`); and the edge's property
-  * tree and large values, if they still exist. A neighbour the register names (both ends being removed, a self-loop
+  * tombstone) and its label tree entry, only while they still name the old edge: while they hold the creating token
+  * V's copy holds; and the edge's property tree and large values, if they still exist. A neighbour the register names (both ends being removed, a self-loop
   * included) keeps its copy for its own cleanup, which deletes its objects; a deleted neighbour has none. Then V loses
   * the copies taken: V is rewritten, or its head node is, or unlinked when emptied. When that leaves V without a copy
   * the batch deletes V, its overflow node, property tree and large values, and removes V's register entry.
@@ -107,7 +107,8 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
     from(0, Plan.empty)
 
   /** The plan with V's copy `c`, held in V's `direction` list, added: the neighbour read as far as its copy of the
-    * edge, the edge's entries, tree and large values read
+    * edge, the edge's entries, tree and large values read. An entry is the old edge's when it holds the creating token
+    * of V's copy: a new edge that used the id again was created by another transaction, whose token its entries hold
     */
   private def add(plan: Plan, direction: Direction, c: EdgeCopy): Future[Plan] =
     val vOut = direction == Direction.Out
@@ -115,39 +116,29 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
     // The neighbour's direction holding its copy of the edge
     val nDirection = if vOut then Direction.In else Direction.Out
     def old(x: EdgeCopy) = x.edgeId == c.edgeId && toV(x)
-    // A neighbour the register names keeps its copy, but when V is the edge's in end it is read all the same: the
-    // edge's entries name it, and only its copies tell whether they name this edge
-    val readsNeighbour = !toV(c) && !(vOut && register.names(n))
+    // A neighbour the register names keeps its copy, for its own cleanup to delete with its objects: it is not read
+    val readsNeighbour = !toV(c) && !register.names(n)
+    def ownToken(entry: IndexEntry) = entry match
+      case IndexEntry.Live(_, token) => token == c.token
+      case IndexEntry.Removed(_) => false
     for
-      neighbour <- if readsNeighbour then readNeighbour(plan, n, nDirection, old, whole = !vOut).map(Some(_))
+      neighbour <- if readsNeighbour then readNeighbour(plan, n, nDirection, old).map(Some(_))
                    else Future.successful(None)
       index <- reads.indexEntry(IndexKind.Edge, c.edgeId)
       label <- labelEntry(c)
       owned <- ownedObjects(c.properties)
     yield
-      // The entry, holding `p`, names the old edge: its outgoing vertex is V, or, V being its in end, the neighbour,
-      // whose outgoing copies of the id are the old one alone: a new edge with the id (of the same label, for a label
-      // tree entry) has its copy there. A deleted neighbour holds no new edge: removing it would have removed that
-      def namesOld(p: DataObjectPointer, sameLabel: Boolean): Boolean =
-        p.id == vertex.id || (!vOut && p.id == n.id && neighbour.exists:
-          case NeighbourRead.Deleted => true
-          case r: NeighbourRead.Read =>
-            val ofId = r.copies(Direction.Out).filter(_.edgeId == c.edgeId)
-            ofId.exists(old) && !ofId.exists(x => !old(x) && (!sameLabel || x.label == c.label)))
-      val work = EdgeWork(c,
-        index.filter(_.entry.live.exists(namesOld(_, sameLabel = false))),
-        label.filter(l => namesOld(l.pointer, sameLabel = true)),
-        owned)
+      val work = EdgeWork(c, index.filter(e => ownToken(e.entry)), label.filter(_.entry.token == c.token), owned)
       val removes = neighbour.exists:
-        case r: NeighbourRead.Read => !register.names(n) && r.copies(nDirection).exists(old)
+        case r: NeighbourRead.Read => r.copies(nDirection).exists(old)
         case NeighbourRead.Deleted => false
       plan.add(work, neighbour.map(n.id -> _), Option.when(removes)((n.id, nDirection, c.edgeId)), vertex)
 
   /** The neighbour at `n` as `plan` read it, read on in `direction` as far as a copy `wanted` holds for, or to its
-    * end when `whole`. Deleted when its object is
+    * end when it holds none. Deleted when its object is
     */
-  private def readNeighbour(plan: Plan, n: DataObjectPointer, direction: Direction, wanted: EdgeCopy => Boolean,
-                            whole: Boolean): Future[NeighbourRead] =
+  private def readNeighbour(plan: Plan, n: DataObjectPointer, direction: Direction,
+                            wanted: EdgeCopy => Boolean): Future[NeighbourRead] =
     val read = plan.neighbours.get(n.id) match
       case Some(r) => Future.successful(r)
       case None => optional(reads.readVertex(n)).map(_.fold(NeighbourRead.Deleted)(NeighbourRead.Read(_, Map())))
@@ -159,7 +150,7 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
           case EdgeSet.Overflow(outHead, inHead) =>
             val head = if direction == Direction.Out then outHead else inHead
             val already = nodes.getOrElse(direction, Vector())
-            def enough(ns: Vector[ReadNode]) = !whole && ns.exists(_.node.edges.exists(wanted))
+            def enough(ns: Vector[ReadNode]) = ns.exists(_.node.edges.exists(wanted))
             val start = already.lastOption.fold(head)(_.node.next)
             if enough(already) || (already.nonEmpty && start.isEmpty) then
               Future.successful(r)
@@ -168,13 +159,13 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
                 .map(more => r.copy(nodes = nodes + (direction -> (already ++ more))))
 
   /** The edge's entry in its label's tree, if there is one */
-  private def labelEntry(c: EdgeCopy): Future[Option[LabelEntry]] =
+  private def labelEntry(c: EdgeCopy): Future[Option[LabelRead]] =
     val key = ObjectReads.idKey(c.edgeId)
     reads.labelHost(IndexKind.EdgeLabel, c.label).flatMap:
       case None => Future.successful(None)
       case Some(host) =>
         db.indexes.labelTree(host).flatMap(_.get(key)).map(_.map: vs =>
-          LabelEntry(host, key, ObjectReads.labelEntry(vs.value).pointer, vs.revision))
+          LabelRead(host, key, ObjectReads.labelEntry(vs.value), vs.revision))
 
   /** What a property set holds that still exists: its tree, read whole, and its large values */
   private def ownedObjects(props: PropertySet): Future[OwnedObjects] =
@@ -315,7 +306,7 @@ private[removal] class CleanupBatch(db: GraphDatabase, register: RemovalRegister
         TKVLInsert(ObjectReads.idKey(id), tombstone, requiredRevision = Some(read.revision)), Nil))
 
   /** Deletes each entry at its key's revision as read, one batch per label tree */
-  private def stageLabelDeletes(entries: Vector[LabelEntry])(using Transaction): Future[Unit] =
+  private def stageLabelDeletes(entries: Vector[LabelRead])(using Transaction): Future[Unit] =
     entries.groupBy(_.host.id).values.foldLeft(Future.unit): (acc, ofTree) =>
       acc.flatMap: _ =>
         db.indexes.labelTree(ofTree.head.host).flatMap(_.prepareUpdates(Nil, Nil,

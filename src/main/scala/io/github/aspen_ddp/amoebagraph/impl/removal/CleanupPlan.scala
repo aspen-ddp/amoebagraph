@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.removal
 import io.github.aspen_ddp.amoebagraph.{Direction, GraphId}
 import io.github.aspen_ddp.amoebagraph.impl.{Limits, ObjectReads, ReadIndexEntry, ReadNode, ReadVertex}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{OwnedObjects, StagedBytes}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, LabelEntry}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectId, ObjectRevision}
 
 /** What a `CleanupBatch` reads and decides before it stages anything, and its estimate of the bytes it writes */
@@ -31,14 +31,14 @@ private[removal] object CleanupPlan:
       case EdgeSet.Embedded(out, in) => if d == Direction.Out then out else in
       case EdgeSet.Overflow(_, _) => r.nodes.getOrElse(d, Vector()).flatMap(_.node.edges)
 
-  /** An edge's entry in its label's tree as read: the tree's host, the key, the pointer it holds and its revision */
-  final case class LabelEntry(host: KeyValueObjectPointer, key: Key, pointer: DataObjectPointer,
-                              revision: ObjectRevision)
+  /** An edge's entry in its label's tree as read: the tree's host, the key, the entry and its revision */
+  final case class LabelRead(host: KeyValueObjectPointer, key: Key, entry: LabelEntry, revision: ObjectRevision)
 
-  /** An edge a batch removes: V's copy, the edge's index and label entries when they still name it, and what its
+  /** An edge a batch removes: V's copy, the edge's index and label entries when they still name it (hold its creating
+    * token), and what its
     * properties hold that still exists
     */
-  final case class EdgeWork(copy: EdgeCopy, index: Option[ReadIndexEntry], label: Option[LabelEntry],
+  final case class EdgeWork(copy: EdgeCopy, index: Option[ReadIndexEntry], label: Option[LabelRead],
                             owned: OwnedObjects):
     def bytes: Long =
       val key = ObjectReads.idKey(copy.edgeId).bytes.length.toLong

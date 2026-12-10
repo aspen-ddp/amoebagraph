@@ -112,7 +112,9 @@ register (from which point its edges disappear from every read and commit) and e
 for all the vertices the commit removes durably. The task id comes from the token and the vertices' object pointers, so
 a retry after an unknown outcome never enrolls twice. Hosts run the task (`VertexCleanupTask`): in budgeted batches it
 removes each edge's copy from the neighbour, the edge's entries and tree, then rewrites the vertex so its lists record
-the progress. The last batch deletes the vertex's objects and its register entry. Batches lock every object they read,
+the progress. An entry is removed only while it holds the creating token of the vertex's copy: an id used again for a
+new edge meanwhile keeps that edge's entries. A neighbour is read only as far as the node holding its copy, and a
+neighbour itself being removed durably is not read at all: its own task deletes its copy. The last batch deletes the vertex's objects and its register entry. Batches lock every object they read,
 so two runners cannot double-apply; a batch that races halves its budget, down to one edge, and grows back after a
 success. Failures are retried forever: races logged at debug, anything else at warn (rate-limited).
 

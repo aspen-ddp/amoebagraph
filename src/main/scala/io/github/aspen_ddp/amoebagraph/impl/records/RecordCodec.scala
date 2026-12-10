@@ -33,7 +33,8 @@ object RecordCodec:
   ).toByteArray
 
   def decodeIndexEntry(a: Array[Byte]): IndexEntry = pb.IndexEntry.parseFrom(a).value match
-    case pb.IndexEntry.Value.Live(l) => IndexEntry.Live(DataObjectPointer(l.pointer.toByteArray), uuidFromBytes(l.token))
+    case pb.IndexEntry.Value.Live(l) =>
+      IndexEntry.Live(DataObjectPointer(l.pointer.toByteArray), uuidFromBytes(l.token))
     case pb.IndexEntry.Value.Removed(r) => IndexEntry.Removed(uuidFromBytes(r.token))
     case pb.IndexEntry.Value.Empty => throw IllegalArgumentException("IndexEntry has no value")
 

@@ -50,17 +50,18 @@ no extra reads.
 
 Four KeyValue TKVLs: vertex id → vertex pointer, edge id → outgoing vertex pointer, vertex label → label host, edge
 label → label host (each label host roots a tree of the ids with that label, each id → the same pointer as its index
-entry). Every index and label tree entry of a vertex or edge also holds its creating token, the one its record or
-copies hold, so an entry tells which vertex or edge it names even after the id has been used again. Removing a vertex or edge overwrites its
-id's entry with a tombstone carrying the removing transaction's token instead of deleting the key; readers treat a
-tombstone as absent. Tombstones are deleted once they are safe to delete (see "Deleting tombstones").
+entry). Every index and label tree entry of a vertex or edge also holds its creating token, the one its record or copies
+hold, so an entry tells which vertex or edge it names even after the id has been used again. Databases created before
+entries held the token must be recreated. Removing a vertex or edge overwrites its id's entry with a tombstone carrying
+the removing transaction's token instead of deleting the key; readers treat a tombstone as absent. Tombstones are
+deleted once they are safe to delete (see "Deleting tombstones").
 
 ### The removal register
 
 One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk
-and commit treats an edge copy whose other end the register names as absent. Such a dangling copy belongs to the removal's task
-alone: a commit never removes or rewrites it, even when its id has been used again for a new edge that the commit
-removes or whose properties it changes in the same vertex.
+and commit treats an edge copy whose other end the register names as absent. Such a dangling copy belongs to the
+removal's task alone: a commit never removes or rewrites it, even when its id has been used again for a new edge that
+the commit removes or whose properties it changes in the same vertex.
 
 ## Transactions
 
@@ -108,15 +109,16 @@ every neighbour, their index and label entries, property trees and large values,
 the one transaction.
 
 Otherwise it is **durable**. The commit tombstones the vertex's index entry, removes its label entry, adds it to the
-register (from which point its edges disappear from every read and commit) and enrolls one Aspen system durable task
-for all the vertices the commit removes durably. The task id comes from the token and the vertices' object pointers, so
-a retry after an unknown outcome never enrolls twice. Hosts run the task (`VertexCleanupTask`): in budgeted batches it
+register (from which point its edges disappear from every read and commit) and enrolls one Aspen system durable task for
+all the vertices the commit removes durably. The task id comes from the token and the vertices' object pointers, so a
+retry after an unknown outcome never enrolls twice. Hosts run the task (`VertexCleanupTask`): in budgeted batches it
 removes each edge's copy from the neighbour, the edge's entries and tree, then rewrites the vertex so its lists record
 the progress. An entry is removed only while it holds the creating token of the vertex's copy: an id used again for a
 new edge meanwhile keeps that edge's entries. A neighbour is read only as far as the node holding its copy, and a
-neighbour itself being removed durably is not read at all: its own task deletes its copy. The last batch deletes the vertex's objects and its register entry. Batches lock every object they read,
-so two runners cannot double-apply; a batch that races halves its budget, down to one edge, and grows back after a
-success. Failures are retried forever: races logged at debug, anything else at warn (rate-limited).
+neighbour itself being removed durably is not read at all: its own task deletes its copy. The last batch deletes the
+vertex's objects and its register entry. Batches lock every object they read, so two runners cannot double-apply; a
+batch that races halves its budget, down to one edge, and grows back after a success. Failures are retried forever:
+races logged at debug, anything else at warn (rate-limited).
 
 ### Deleting tombstones
 

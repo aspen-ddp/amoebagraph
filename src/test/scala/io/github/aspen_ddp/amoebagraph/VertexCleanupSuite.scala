@@ -416,17 +416,78 @@ class VertexCleanupSuite extends GraphTestSuite:
       token <- beginRemoval(db, id("v"))
       _ <- commit(db)(_.addEdge(id("e1"), "knows", id("a"), id("b")))
       before <- outList(db, id("a"))
+      headBefore <- db.reads.readNode(before.head._1)
       _ <- cleanUp(db, v, token)
       after <- outList(db, id("a"))
+      headAfter <- db.reads.readNode(before.head._1)
       label <- labelEntry(db, "knows", id("e1"))
       e1 <- db.getEdge(id("e1"))
     yield
       // The new copy is in the head, the old one further on
       before.head._2.edges.filter(_.edgeId == id("e1")).map(_.otherId) shouldBe Vector(id("b"))
+      // Only the node holding the old copy is written: the head, holding the new one, is not
+      headAfter.state.revision shouldBe headBefore.state.revision
       before.drop(1).flatMap(_._2.edges).filter(_.edgeId == id("e1")).map(_.otherId) shouldBe Vector(id("v"))
       after.flatMap(_._2.edges).filter(_.edgeId == id("e1")).map(_.otherId) shouldBe Vector(id("b"))
       label.map(_.id) shouldBe Some(a.id)
       e1 shouldBe Some(Edge(id("e1"), "knows", id("a"), id("b")))
+
+  atest("an overflowed vertex: changing and removing an edge reusing a dangling id leaves the dangling copy"):
+    given ExecutionContext = executionContext
+    // Edges a -> o, twenty a transaction, until a's out list has at least three nodes
+    def round(db: GraphDatabase, n: Int): Future[Unit] =
+      commit(db)(tx => (0 until 20).foreach(i => tx.addEdge(id(s"f-$n-$i"), "knows", id("a"), id("o"))))
+        .flatMap(_ => outList(db, id("a")))
+        .flatMap(nodes => if nodes.size >= 3 then Future.unit else round(db, n + 1))
+    def oldCopies(db: GraphDatabase) =
+      outList(db, id("a")).map(_.flatMap(_._2.edges).filter(c => c.edgeId == id("e1") && c.otherId == id("v")))
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("a", "v", "b", "o").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("v"), Map("p" -> filled(1, 1)))
+      _ <- round(db, 0)
+      v <- pointer(db, id("v"))
+      oldBefore <- oldCopies(db)
+      token <- beginRemoval(db, id("v"))
+      _ <- commit(db)(_.addEdge(id("e1"), "likes", id("a"), id("b")))
+      _ <- commit(db)(_.setEdgeProperty(id("e1"), "q", filled(1, 2)))
+      oldAfterChange <- oldCopies(db)
+      _ <- commit(db)(_.removeEdge(id("e1")))
+      oldAfterRemoval <- oldCopies(db)
+      _ <- cleanUp(db, v, token)
+      knows <- labelEntry(db, "knows", id("e1"))
+      likes <- labelEntry(db, "likes", id("e1"))
+      left <- outList(db, id("a"))
+    yield
+      oldBefore.size shouldBe 1
+      oldAfterChange shouldBe oldBefore
+      oldAfterRemoval shouldBe oldBefore
+      knows shouldBe None
+      likes shouldBe None
+      left.flatMap(_._2.edges).filter(_.edgeId == id("e1")) shouldBe empty
+
+  atest("removing inline the other end of an edge reusing a dangling id leaves the dangling copy"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("a", "v", "b").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("v"))
+      v <- pointer(db, id("v"))
+      token <- beginRemoval(db, id("v"))
+      _ <- commit(db)(_.addEdge(id("e1"), "likes", id("a"), id("b")))
+      _ <- commit(db)(_.removeVertex(id("b")))
+      (aOutBefore, _) <- storedOf(db, "a", id("e1"))
+      _ <- cleanUp(db, v, token)
+      knows <- labelEntry(db, "knows", id("e1"))
+      likes <- labelEntry(db, "likes", id("e1"))
+      (aOut, _) <- storedOf(db, "a", id("e1"))
+    yield
+      aOutBefore.map(_.otherId) shouldBe Vector(id("v"))
+      knows shouldBe None
+      likes shouldBe None
+      aOut shouldBe empty
 
   atest("reused edge id"):
     given ExecutionContext = executionContext

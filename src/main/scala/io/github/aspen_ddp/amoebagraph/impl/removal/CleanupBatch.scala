@@ -21,8 +21,9 @@ import scala.concurrent.{ExecutionContext, Future}
   * neighbour's copy of the edge, found by the edge's id and its other end being V (of two copies with one id, a
   * dangling edge's and a new edge's that used the id again, only the old one goes); the edge's index entry (a
   * tombstone) and its label tree entry, only while they still name the old edge: while they hold the creating token
-  * V's copy holds; and the edge's property tree and large values, if they still exist. A neighbour the register names (both ends being removed, a self-loop
-  * included) keeps its copy for its own cleanup, which deletes its objects; a deleted neighbour has none. Then V loses
+  * V's copy holds; and the edge's property tree and large values, if they still exist. A neighbour the register names
+  * (both ends being removed, a self-loop included) keeps its copy for its own cleanup, which deletes its objects, and
+  * is not read; a deleted neighbour has none. Then V loses
   * the copies taken: V is rewritten, or its head node is, or unlinked when emptied. When that leaves V without a copy
   * the batch deletes V, its overflow node, property tree and large values, and removes V's register entry.
   *

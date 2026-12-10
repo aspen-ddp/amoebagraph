@@ -35,8 +35,7 @@ private[removal] object CleanupPlan:
   final case class LabelRead(host: KeyValueObjectPointer, key: Key, entry: LabelEntry, revision: ObjectRevision)
 
   /** An edge a batch removes: V's copy, the edge's index and label entries when they still name it (hold its creating
-    * token), and what its
-    * properties hold that still exists
+    * token), and what its properties hold that still exists
     */
   final case class EdgeWork(copy: EdgeCopy, index: Option[ReadIndexEntry], label: Option[LabelRead],
                             owned: OwnedObjects):

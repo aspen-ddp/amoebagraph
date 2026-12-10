@@ -74,8 +74,8 @@ object EdgeListPlanner:
         case Some(h) => ListPlan.PushHeads(h.edges, pack(adds, objectLimit))
         case None    => ListPlan.PushHeads(Vector(), pack(adds, objectLimit))
 
-  /** Plans a change to an overflow list: the copies `remove` holds for are removed and those `rewrite` gives a new state are
-    * rewritten, in the nodes read, then `adds` are inserted at the head as `planHeadInsert` does. Every node changes at
+  /** Plans a change to an overflow list: the copies `remove` selects are removed and those `rewrite` gives a new state
+    * are rewritten, in the nodes read, then `adds` are inserted at the head as `planHeadInsert` does. Every node changes at
     * most once, so a head that both holds a rewritten copy and receives adds is one rewrite, and a node that loses
     * copies and precedes an unlinked node is one rewrite. A node holding a rewritten copy is rewritten even when the
     * copy's new state is the one it had, as a vertex holding one is: the write is what pins the transaction.
@@ -87,15 +87,15 @@ object EdgeListPlanner:
     * is read to its end and is left without an edge is it `emptied`.
     *
     * @param nodes the nodes read, head first: a prefix of the list holding every copy `rewrite` gives a new state and
-    *              every copy in `remove`, and the head when there are adds
+    *              every copy `remove` selects, and the head when there are adds
     * @param rewrite the new state of each copy rewritten, None for one left as it is
     */
   def planListChange(nodes: Vector[OverflowNode], rewrite: EdgeCopy => Option[EdgeCopy], remove: EdgeCopy => Boolean,
                      adds: Vector[EdgeCopy], objectLimit: Int, unlink: Boolean = true): ListChange =
     planChange(nodes, rewrite, remove, adds, objectLimit, unlink)
 
-  /** Plans removing the copies `remove` holds for from an overflow list, as `planListChange` does with nothing rewritten
-    * or added
+  /** Plans removing the copies `remove` selects from an overflow list, as `planListChange` does with nothing
+    * rewritten or added
     */
   def planListRemoval(nodes: Vector[OverflowNode], remove: EdgeCopy => Boolean, objectLimit: Int,
                       unlink: Boolean): ListChange =

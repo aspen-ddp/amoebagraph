@@ -302,16 +302,19 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       // A created id's entry holds its pointer; a removed id's that is not created again, a tombstone
       _ <- indexes.stageIdIndex(IndexKind.Vertex, plan.vertices.filter(_.writesIndex).map: v =>
         indexWrite(v.change.id, v.index,
-          if v.change.created.isDefined then IndexEntry.Live(pointers(v.change.id), token) else IndexEntry.Removed(token)))
+          if v.change.created.isDefined then IndexEntry.Live(pointers(v.change.id), token)
+          else IndexEntry.Removed(token)))
       _ <- indexes.stageIdIndex(IndexKind.Edge, plan.edges.filter(_.writesIndex).map: e =>
         indexWrite(e.change.id, e.index,
           e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId), token))))
       _ <- indexes.stageLabels(IndexKind.VertexLabel, plan.vertexLabelHosts,
-        plan.vertices.flatMap(v => v.change.created.map(l => (l, v.change.id, LabelEntry(pointers(v.change.id), token)))),
+        plan.vertices.flatMap(v =>
+          v.change.created.map(l => (l, v.change.id, LabelEntry(pointers(v.change.id), token)))),
         removedVertices.map(r => (r.read.record.label, r.id)) ++ durableVertices.map(d => (d.read.record.label, d.id)))
       // An edge's label tree entry holds its outgoing vertex's pointer
       _ <- indexes.stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts,
-        newEdges.map(e => (e.label, e.id, LabelEntry(pointers(e.outId), token))), removedEdges.map(r => (r.edge.label, r.edge.id)))
+        newEdges.map(e => (e.label, e.id, LabelEntry(pointers(e.outId), token))),
+        removedEdges.map(r => (r.edge.label, r.edge.id)))
       _ <- stageDurableRemovals(plan.register, durableVertices)
       _ <- indexes.stageReadsElsewhere()
       _ <- confirmTreeReads(plan.treeWrites)
@@ -408,7 +411,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
                           copyProps: Map[GraphId, PropertySet], dangling: EdgeCopy => Boolean, unlink: Boolean)
                          (using tx: Transaction, bytes: StagedBytes): Future[Unit] =
     def newCopy(e: EdgeEnd) = EdgeCopy(e.edgeId, e.label, pointers(e.otherId), e.otherId, copyProps(e.edgeId), token)
-    // A dangling copy sharing its id with an edge the commit changes is the removal task's: neither removed nor rewritten
+    // A dangling copy sharing its id with an edge the commit changes is the removal task's: neither removed nor
+    // rewritten
     def rewritten(c: EdgeCopy) = if dangling(c) then None else copyProps.get(c.edgeId).map(p => c.copy(properties = p))
     def removing(ids: Set[GraphId])(c: EdgeCopy) = ids.contains(c.edgeId) && !dangling(c)
     def rewrite(c: EdgeCopy) = rewritten(c).getOrElse(c)
@@ -466,12 +470,12 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
                     write(base.copy(edges = EdgeSet.Overflow(outHead, inHead)))
       yield ()
 
-  /** Stages one overflow list's change: the copies `remove` holds for removed, others rewritten, and `adds`
-    * inserted at the head (`EdgeListPlanner.planListChange`). Each node read is written or deleted at most once, at the
+  /** Stages one overflow list's change: the copies `remove` selects removed, others rewritten, and `adds` inserted
+    * at the head (`EdgeListPlanner.planListChange`). Each node read is written or deleted at most once, at the
     * revision read, and new nodes are linked in the same transaction. A node left empty is deleted and its predecessor
-    * links past it, unless `unlink` is false: it is then rewritten empty and stays. Returns the head the vertex must now hold,
-    * when it changes: the first of the new heads pushed in front of `head`, or None when the list is left with no edge
-    * and every node of it is deleted
+    * links past it, unless `unlink` is false: it is then rewritten empty and stays. Returns the head the vertex must
+    * now hold, when it changes: the first of the new heads pushed in front of `head`, or None when the list is left
+    * with no edge and every node of it is deleted
     *
     * @param nodes the list's nodes as read, head first
     */

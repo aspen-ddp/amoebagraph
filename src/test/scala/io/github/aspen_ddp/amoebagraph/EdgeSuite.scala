@@ -74,7 +74,8 @@ class EdgeSuite extends GraphTestSuite:
       missing should be(None)
       edgeEntry.map(b => RecordCodec.decodeIndexEntry(b.toArray).live.get.toArray.toList) should
         be(Some(aPtr.toArray.toList))
-      labelEntry.map(b => RecordCodec.decodeLabelEntry(b.toArray).pointer.toArray.toList) should be(Some(aPtr.toArray.toList))
+      labelEntry.map(b => RecordCodec.decodeLabelEntry(b.toArray).pointer.toArray.toList) should
+        be(Some(aPtr.toArray.toList))
       inVertexIndex should be(None)
 
   atest("an edge between two vertices created in its transaction holds each vertex's real pointer"):

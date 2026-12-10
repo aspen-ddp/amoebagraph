@@ -25,7 +25,7 @@ import scala.concurrent.{ExecutionContext, Future, Promise}
   */
 class DurableRemovalSuite extends GraphTestSuite:
 
-  import RemovalTestSupport.edges
+  import RemovalTestSupport.{beginRemoval, edges}
 
   private given GraphTestSuite = this
 
@@ -209,6 +209,30 @@ class DurableRemovalSuite extends GraphTestSuite:
       e2Entry.flatMap(_.live).map(_.id) shouldBe Some(v.id)
       vCopies.map(_.edgeId).toSet shouldBe Set(id("e2"), id("e3"), id("e4"))
       n1Copies shouldBe empty
+
+  atest("a vertex removed durably with an edge reusing a dangling id keeps the dangling copy for the task"):
+    given ExecutionContext = executionContext
+    val token = UUID.randomUUID()
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        Seq("a", "v", "b").foreach(x => tx.addVertex(id(x), "person"))
+        tx.addEdge(id("e1"), "knows", id("a"), id("v"))
+      a <- pointer(db, id("a"))
+      _ <- beginRemoval(db, id("v"))
+      _ <- commit(db)(_.addEdge(id("e1"), "likes", id("a"), id("b")))
+      // a goes durable, losing its copy of the new e1, removed inline (`stageDurableCopies`)
+      outcome <- new CommitAttempt(db, Vector(Operation.RemoveEdge(id("e1")), Operation.RemoveVertex(id("a"))), token,
+        false, maxObjectsPerRemoval = 1).run()
+      _ <- waitForTransactionsToComplete()
+      register <- db.reads.removals()
+      aCopies <- storedCopies(db, a)
+      e1Entry <- indexEntry(db, id("e1"))
+    yield
+      outcome shouldBe AttemptOutcome.Committed
+      register.entries.keySet should contain(a.id)
+      aCopies.filter(_.edgeId == id("e1")).map(_.otherId) shouldBe Vector(id("v"))
+      e1Entry shouldBe Some(IndexEntry.Removed(token))
 
   atest("a vertex removed durably and created again in one transaction"):
     given ExecutionContext = executionContext

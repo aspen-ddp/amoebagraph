@@ -59,7 +59,8 @@ class RemovalSuite extends GraphTestSuite:
   private def labelEntry(db: GraphDatabase, kind: IndexKind, label: String, id: GraphId)
                         (using ExecutionContext): Future[Option[DataObjectPointer]] =
     db.reads.labelHost(kind, label).flatMap: host =>
-      db.indexes.labelTree(host.get).flatMap(_.get(ObjectReads.idKey(id))).map(_.map(v => ObjectReads.labelEntry(v.value).pointer))
+      db.indexes.labelTree(host.get).flatMap(_.get(ObjectReads.idKey(id)))
+        .map(_.map(v => ObjectReads.labelEntry(v.value).pointer))
 
   /** The host and every node, in every tier, of the property tree hosted at `host` */
   private def treeObjects(host: KeyValueObjectPointer)(using ExecutionContext): Future[Vector[ObjectPointer]] =

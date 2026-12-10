@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebagraph.impl.records
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.GraphId
+import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import org.scalatest.funsuite.AnyFunSuite
@@ -47,8 +48,8 @@ class RecordCodecSuite extends AnyFunSuite with Matchers:
     RecordCodec.decodeIndexEntry(RecordCodec.encode(IndexEntry.Live(p, t))) shouldBe IndexEntry.Live(p, t)
     RecordCodec.decodeIndexEntry(RecordCodec.encode(IndexEntry.Removed(t))) shouldBe IndexEntry.Removed(t)
     RecordCodec.decodeLabelEntry(RecordCodec.encode(LabelEntry(p, t))) shouldBe LabelEntry(p, t)
-    RecordCodec.encode(IndexEntry.Live(p, t)).length should be <= io.github.aspen_ddp.amoebagraph.impl.Limits.IndexValueAllowance
-    RecordCodec.encode(LabelEntry(p, t)).length should be <= io.github.aspen_ddp.amoebagraph.impl.Limits.IndexValueAllowance
+    RecordCodec.encode(IndexEntry.Live(p, t)).length should be <= Limits.IndexValueAllowance
+    RecordCodec.encode(LabelEntry(p, t)).length should be <= Limits.IndexValueAllowance
 
   test("overflow edges with no heads round-trip"):
     val v = VertexRecord(gid("v"), "", PropertySet.Embedded(Map.empty), EdgeSet.Overflow(None, None), UUID.randomUUID())

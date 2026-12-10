@@ -18,7 +18,8 @@ The design is in `docs/superpowers/specs/2026-12-09-amoebagraph-foundation-desig
 ### Registering AmoebaGraph's types
 
 Aspen decodes some of AmoebaGraph's types by UUID: the finalization actions of property tree writes carry
-AmoebaGraph's root manager. Both sides that run them must know the types:
+AmoebaGraph's root manager, and the removal of a large vertex runs as one of AmoebaGraph's durable tasks (below). Both
+sides that run them must know the types:
 
 - **Clients.** Every `AspenClient` used with a database registers `GraphDatabase.typeFactories` as its
   `userTypeFactories` (Aspen's `ClientSession.createAspenClient(session, userTypeFactories = ...)`, or the
@@ -76,7 +77,16 @@ vertex's edges by direction and label, and walks of every vertex or edge, or of 
 - `TooManyCollisions` when every attempt collided with other transactions. Nothing was committed.
 - `CommitOutcomeUnknown` when Aspen could not tell whether an attempt committed and no later attempt settled it. The
   transaction may have committed: check what is stored before doing its work again.
-- `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` or `VertexTooLargeToDelete` for writes the stored graph refuses.
+- `IdAlreadyInUse`, `VertexNotFound` or `EdgeNotFound` for writes the stored graph refuses.
+- `TransactionTooLarge` when it would write more in one Aspen transaction than the database's byte budget
+  (`DatabaseConfig.maxTransactionBytes`). Nothing was committed; split the transaction.
+- `TooManyRemovalsInProgress` when it removes a large vertex while too many such removals are running. Nothing was
+  committed; try again later.
+
+`removeVertex` removes a vertex of any size. One too large to remove in one Aspen transaction (more than 1000 objects
+touched, or over the byte budget) is removed durably: the commit removes it
+from the indexes, its edges disappear from every read and commit at once, and an Aspen system task removes them and the
+vertex's objects afterwards. Aspen hosts run that task, which is one more reason every host must load AmoebaGraph's jar.
 
 Writes over a size limit (`IdTooLarge`, `LabelTooLarge`, `PropertyKeyTooLarge`, `PropertyValueTooLarge`) fail the call
 that buffers them, at once.

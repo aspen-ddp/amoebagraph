@@ -253,7 +253,7 @@ index key. After staging, each attempt reads the metadata of every read-set obje
 recorded fails `ReadConflict` (revisions never repeat, so an equal one also held at the attempt's own read). Objects the
 transaction does not update get `sharedLockRevision`; index keys join their tree's batch as `requireAtRevision` /
 `requireAbsent`, or are held by the batch's own write once the attempt's read of the key equals the caller's. A
-commit failing `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` or `VertexTooLargeToDelete` fails `ReadConflict`
+commit failing `IdAlreadyInUse`, `VertexNotFound` or `EdgeNotFound` fails `ReadConflict`
 instead when the read set is no longer current. A read in a transaction that reaches an object removed since an
 earlier remembered read fails `ReadConflict` at once.
 
@@ -274,7 +274,7 @@ On commit:
    transaction); when exhausted the commit fails `TooManyCollisions`
 
 Errors that a retry cannot fix fail the commit immediately: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`,
-size-limit errors, `VertexTooLargeToDelete`. Because each attempt re-reads the indexes, an id taken by someone else
+size-limit errors. Because each attempt re-reads the indexes, an id taken by someone else
 shows up as `IdAlreadyInUse` on the next attempt rather than as an endless series of aborts (this covers the
 requirement that repeated failures check whether the id is already in use).
 
@@ -307,9 +307,11 @@ If every operation is found already applied, the commit returns success without 
 
 Removing a vertex removes, in the same transaction: every edge copy in each neighbour, the edges' entries in the edge
 and edge-label indexes, the edges' property trees and large values, the vertex's overflow nodes, property tree,
-large values, and its vertex and vertex-label index entries. Above a limit of objects touched (builder chooses the
-limit and makes it a constant), the removal fails `VertexTooLargeToDelete` rather than building a transaction too
-large to commit. Durable deletion of huge vertices is in the backlog.
+large values, and its vertex and vertex-label index entries. Above a limit of objects touched
+(`CommitAttempt.MaxObjectsPerRemoval`), or over the commit's byte budget, the vertex is removed durably instead: the
+commit removes it from the indexes and adds it to a register of removals in progress, which hides its edges from
+every read and commit, and an Aspen system task removes the edges and the vertex's objects afterwards. See
+`2026-12-09-bounded-and-durable-vertex-removal-design.md`.
 
 ## Reads
 

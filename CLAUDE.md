@@ -16,13 +16,13 @@ is `docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md`; open wo
 
 - Every AspenClient used with a database must register `GraphDatabase.typeFactories` (its `userTypeFactories`,
   as AmoebaFS does). They hold AmoebaGraph's types that Aspen decodes by type UUID, such as `PropertyTreeRootManager`,
-  carried by the finalization actions of property tree writes. A type UUID there never changes. Tests get them from
-  `GraphTestSuite`
-- Aspen hosts run those finalization actions too, so every host needs AmoebaGraph's jar loaded: placed under
-  `<host-dir>/jars/<version>/` and the host started with `aspen host <host-dir> --load-jars=<version>` (Aspen's
-  UsageGuide, "Loading Your Types into Hosts"). The host finds `impl.AmoebaGraphTypes` through the ServiceLoader file
-  `src/main/resources/META-INF/services/io.github.aspen_ddp.aspen.client.AspenTypeProvider`. A new type goes into
-  `AmoebaGraphTypes`, which both lists come from
+  carried by the finalization actions of property tree writes, and `VertexCleanupTask`, the system task of a durable
+  vertex removal. A type UUID there never changes. Tests get them from `GraphTestSuite`
+- Aspen hosts run those finalization actions and system tasks too, so every host needs AmoebaGraph's jar loaded:
+  placed under `<host-dir>/jars/<version>/` and the host started with `aspen host <host-dir> --load-jars=<version>`
+  (Aspen's UsageGuide, "Loading Your Types into Hosts"). The host finds `impl.AmoebaGraphTypes` through the
+  ServiceLoader file `src/main/resources/META-INF/services/io.github.aspen_ddp.aspen.client.AspenTypeProvider`. A new
+  type goes into `AmoebaGraphTypes`, which both lists come from
 
 ## Layout
 Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
@@ -34,6 +34,7 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 | `impl/records` | The persisted records and their encoding |
 | `impl/plan` | The pure planners: `PropertyPlanner`, `EdgeListPlanner`, `ReservedPointer` |
 | `impl/commit` | Committing a transaction to Aspen: `CommitLoop`, `CommitAttempt`, `AttemptPlanner` (reads and plans an attempt with the pure planners), `Operation`, `ReadSet`/`ReadValidation`, `IndexStaging`, `Recognition` |
+| `impl/removal` | Durable vertex removal after its commit: `VertexCleanup` (one step), `CleanupBatch` and `CleanupPlan` (a step's batch), and `VertexCleanupTask` (the Aspen system task that runs the steps) |
 | `cmdline` | The command line program |
 | `error` | The errors the database reports |
 

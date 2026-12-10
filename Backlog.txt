@@ -4,32 +4,6 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Removal bounded by bytes, not objects
-  GraphTransaction.removeVertex, CommitAttempt.MaxObjectsPerRemoval, AttemptPlanner.removalSize (impl/commit)
-  The removal limit counts objects touched (1000). Each neighbour holding a copy is rewritten whole, up to the 10 MiB
-  object limit, so a removal under the limit can still build a transaction of gigabytes. A store drops a prepare too
-  large for it, which the client sees as TransactionOutcomeUnknown, and every attempt repeats it.
-  Notes:
-  - Sum the bytes the plan writes (rewritten vertices and nodes, index batches) and refuse above a byte budget as
-    VertexTooLargeToDelete, alongside the object count.
-  - Find the size Aspen's stores accept for one prepare (a message size limit) and set the budget well under it.
-  - Durable removal (above) removes the need for one large transaction altogether.
-
-Durable removal of vertices too large for one transaction
-  GraphTransaction.removeVertex, the VertexTooLargeToDelete limit (impl/commit)
-  Removing a vertex removes every edge copy in every neighbour, the edges' index entries, property trees and large
-  values, all in one Aspen transaction. Above a fixed number of objects touched it fails VertexTooLargeToDelete.
-  Notes:
-  - AmoebaFS frees file content with durable tasks (SimpleTaskExecutor, one executor object shared by its servers,
-    takeOverTasksEvery). Read its Architecture.md "Deletion" section and Aspen's client/CLAUDE.md "Transaction
-    outcomes" before designing this: every task type enrolled there must allow two processes to run one task.
-  - Likely shape: one transaction removes the vertex from the vertex and label indexes and enrolls a task; the task
-    then removes edge copies from neighbours in batches, each batch one transaction that records its progress.
-  - While the task runs, neighbours still hold copies pointing at the removed vertex. Reads must treat an edge whose
-    other end is gone (index entry absent or object deleted) as absent, and edge-by-id lookups through the edge index
-    must do the same. Decide whether the edge index entries are removed up front or by the task.
-  - A new vertex reusing the id while the task runs must not be confused with the old one: compare pointers, not ids.
-
 Sweeping index tombstones
   The vertex and edge indexes (impl/Indexes, impl/records/IndexEntry), CommitAttempt's replay note
   Removing a vertex or edge overwrites its index entry with a tombstone (IndexEntry.Removed, with the removing
@@ -46,6 +20,25 @@ Sweeping index tombstones
   - Until a tombstone is swept, every reader must treat it as no entry: getVertex/getEdge, the transaction's reads,
     the commit's planning, and the index walks still to come (all vertices, all edges) must skip tombstones. Creates
     over a tombstone write at its revision as read (a pin), never DoesNotExist.
+  - Durable vertex removal (impl/removal; its design is
+    docs/superpowers/specs/2026-12-09-bounded-and-durable-vertex-removal-design.md) writes tombstones too: its commit
+    tombstones the vertex's entry, and its cleanup task, batch by batch, the entries of the vertex's edges, all with
+    the removing transaction's token, which Recognition looks for after an unknown outcome. Sweeping must leave the
+    entries that the vertices the removal register names still own (the vertex's entry, and those of its edges)
+    until their removal has finished and left the register.
+
+Stale label entries after id reuse
+  The durable removal's cleanup (impl/removal/CleanupBatch, namesOld), the edge label trees (impl/Indexes)
+  While a durably removed vertex's edge dangles, its id may be used again for a new edge. The cleanup removes the old
+  edge's label tree entry only while it can tell that the entry still names the old edge. When the id is used again
+  under another label and that new edge is removed before the cleanup reaches the old one, the old edge's label entry
+  is left behind. Reads ignore it (a label entry leading to no copy of the id is skipped), so it is a leak, not a wrong
+  answer.
+  Notes:
+  - Recording the creating token in the label entry (or in IndexEntry.Live, as the durable removal design offers)
+    would let the cleanup compare tokens instead of reading copies.
+  - Cost: for each edge whose id was used again, telling the old copy from the new one reads the neighbour's whole
+    list in that direction. A hub neighbour makes that a full scan of many 10 MiB nodes per such edge.
 
 Cleaning up empty label trees
   The label indexes (impl/Indexes), label host objects

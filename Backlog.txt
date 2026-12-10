@@ -4,29 +4,6 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Sweeping index tombstones
-  The vertex and edge indexes (impl/Indexes, impl/records/IndexEntry), CommitAttempt's replay note
-  Removing a vertex or edge overwrites its index entry with a tombstone (IndexEntry.Removed, with the removing
-  transaction's token) instead of deleting the key. A create-only transaction has no pin and is marked replaySafe on
-  the argument that its DoesNotExist inserts fail on replay; that holds only while a key, once inserted, is never
-  absent again. Tombstones therefore accumulate, one per id ever removed.
-  Notes:
-  - A tombstone can be deleted once it is older than Aspen's transaction horizon (TransactionHorizon, 20 s from a
-    transaction's start timestamp): no transaction that started before it can still commit, so none can replay a
-    create of the id. Use the key's ValueState timestamp (the removal's commit), not a clock in the tombstone.
-  - Delete with deletesAtRevision at the tombstone's revision as read, so a create that has since replaced it is kept.
-  - Lazily (a create or a read that meets an old tombstone deletes it in a transaction of its own) or by a periodic
-    sweep walking the two indexes; the sweep avoids slowing commits but reads every key.
-  - Until a tombstone is swept, every reader must treat it as no entry: getVertex/getEdge, the transaction's reads,
-    the commit's planning, and the index walks still to come (all vertices, all edges) must skip tombstones. Creates
-    over a tombstone write at its revision as read (a pin), never DoesNotExist.
-  - Durable vertex removal (impl/removal; its design is
-    docs/superpowers/specs/2026-12-09-bounded-and-durable-vertex-removal-design.md) writes tombstones too: its commit
-    tombstones the vertex's entry, and its cleanup task, batch by batch, the entries of the vertex's edges, all with
-    the removing transaction's token, which Recognition looks for after an unknown outcome. Sweeping must leave the
-    entries that the vertices the removal register names still own (the vertex's entry, and those of its edges)
-    until their removal has finished and left the register.
-
 Stale label entries after id reuse
   The durable removal's cleanup (impl/removal/CleanupBatch, namesOld), the edge label trees (impl/Indexes)
   While a durably removed vertex's edge dangles, its id may be used again for a new edge. The cleanup removes the old

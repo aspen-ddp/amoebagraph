@@ -2,12 +2,15 @@ package io.github.aspen_ddp.amoebagraph.cmdline
 
 import io.github.aspen_ddp.aspen.cmdline.CommandLineProgramTests
 
+import java.io.{ByteArrayOutputStream, PrintStream}
+import scala.concurrent.duration.*
+
 class MainSuite extends CommandLineProgramTests:
 
   programTests(Main)
 
-  test("the commands are create and list"):
-    Main.Commands.map(_.name) shouldBe List("create", "list")
+  test("the commands are create, list and sweep-tombstones"):
+    Main.Commands.map(_.name) shouldBe List("create", "list", "sweep-tombstones")
 
   test("create takes a name, an allocator, and optional allocators and sizes"):
     val plain = parseClientCommand(Main, "create", "g", "fast").getOrElse(fail("create did not parse"))
@@ -28,3 +31,23 @@ class MainSuite extends CommandLineProgramTests:
 
     parseClientCommand(Main, "create", "g").isEmpty shouldBe true
     parseClientCommand(Main, "create", "--key-limit", "big", "g", "fast").isEmpty shouldBe true
+
+  test("sweep-tombstones takes a name and a minimum age that defaults to an hour"):
+    val plain = parseClientCommand(Main, "sweep-tombstones", "g").getOrElse(fail("sweep-tombstones did not parse"))
+    plain.name shouldBe "g"
+    plain.minAge shouldBe 1.hour
+
+    val aged = parseClientCommand(Main, "sweep-tombstones", "--min-age", "2h", "g")
+      .getOrElse(fail("--min-age 2h did not parse"))
+    aged.minAge shouldBe 2.hours
+
+    parseClientCommand(Main, "sweep-tombstones").isEmpty shouldBe true
+
+  test("sweep-tombstones rejects a minimum age below the floor, naming the floor"):
+    withTempDir("parse-cmd"): dir =>
+      val cfg = emptyFile(dir / "aspen-client-config.yaml")
+      val err = ByteArrayOutputStream()
+      val parsed = Console.withErr(err):
+        Main.buildParser.parse(Seq("sweep-tombstones", cfg, "--min-age", "30s", "g"), Main.emptyArgs)
+      parsed.isEmpty shouldBe true
+      err.toString should include("142 seconds")

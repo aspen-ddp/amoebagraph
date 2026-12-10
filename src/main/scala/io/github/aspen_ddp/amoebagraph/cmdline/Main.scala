@@ -1,11 +1,14 @@
 package io.github.aspen_ddp.amoebagraph.cmdline
 
-import io.github.aspen_ddp.amoebagraph.GraphDatabase
+import io.github.aspen_ddp.amoebagraph.{GraphDatabase, TombstoneCleanupSettings}
+import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
 import io.github.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport.{awaitAndReport, configureLogging, list_entries}
 import scopt.OptionDef
 
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.{Duration, FiniteDuration}
 import scala.util.{Failure, Success}
 
 /** The `amoebagraph` command line program */
@@ -51,10 +54,30 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
         action((x, c) => c.copy(allocator = x)),
     )
 
+  private def sweepArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
+    import p.*
+
+    val floor = TombstoneCleanupSettings.floor(TransactionHorizon.Horizon)
+
+    List(
+      opt[FiniteDuration]("min-age").valueName("<duration>").
+        text(s"Youngest tombstone to delete, such as 90m or 2h; at least $floor. Default: 1h").
+        action((x, c) => c.copy(minAge = x)).
+        validate(x => if x >= floor then success else failure(s"--min-age $x is below the floor $floor")),
+
+      clientConfigArg(p),
+      bootstrapHostOption(p),
+
+      arg[String]("<name>").text("Name of the database").
+        action((x, c) => c.copy(name = x)),
+    )
+
   val Commands: List[Command[AmoebagraphArgs]] = List(
     Command("create", "Creates a new AmoebaGraph database", createArgs, c => create_database(c.session, c)),
     Command("list", "Lists all AmoebaGraph databases", configOnlyArgs,
       c => list_entries(c.session, "Databases", _.listRegisteredIds(GraphDatabase.RegistryNamespace), identity)),
+    Command("sweep-tombstones", "Deletes index tombstones older than --min-age", sweepArgs,
+      c => sweep_tombstones(c.session, c)),
   )
 
   def create_database(session: ClientSession, args: AmoebagraphArgs): Int =
@@ -70,4 +93,23 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
         println("******************************************")
         println(s"* New Database Created: $uuid")
         println("******************************************")
+      case Failure(err) => println(s"Error: ${err.getMessage}")
+
+  def sweep_tombstones(session: ClientSession, args: AmoebagraphArgs): Int =
+    configureLogging()
+
+    val (client, network, _) = createAspenClient(session, userTypeFactories = GraphDatabase.typeFactories)
+
+    network.startIoThread(client)
+
+    given ExecutionContext = client.clientContext
+
+    // A sweep reads every key of both indexes, so it may run long: wait for as long as it takes
+    awaitAndReport(GraphDatabase.load(client, args.name).flatMap(_.sweepTombstones(minAge = args.minAge)),
+      Duration.Inf):
+      case Success(report) =>
+        println(s"Examined: ${report.examined}")
+        println(s"Tombstones: ${report.tombstones}")
+        println(s"Deleted: ${report.deleted}")
+        println(s"Skipped: ${report.skipped}")
       case Failure(err) => println(s"Error: ${err.getMessage}")

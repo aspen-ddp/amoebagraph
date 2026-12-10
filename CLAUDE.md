@@ -40,6 +40,7 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 | `impl/records` | The persisted records and their encoding |
 | `impl/plan` | The pure planners: `PropertyPlanner`, `EdgeListPlanner`, `ReservedPointer` |
 | `impl/commit` | Committing a transaction to Aspen: `CommitLoop`, `CommitAttempt`, `AttemptPlanner` (reads and plans an attempt with the pure planners), `Operation`, `ReadSet`/`ReadValidation`, `IndexStaging`, `Recognition` |
+| `impl/tombstones` | Deleting index tombstones: `TombstoneDeletion` (the rule and a batch's delete), `TombstoneSweep`, `RecentTombstones` (the queue) and `CleanupService` (the queue's drain and the sweep timer, behind `GraphDatabase.startTombstoneCleanup`) |
 | `impl/removal` | Durable vertex removal after its commit: `VertexCleanup` (one step), `CleanupBatch` and `CleanupPlan` (a step's batch), and `VertexCleanupTask` (the Aspen system task that runs the steps) |
 | `cmdline` | The command line program |
 | `error` | The errors the database reports |

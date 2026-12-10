@@ -51,7 +51,7 @@ no extra reads.
 Four KeyValue TKVLs: vertex id → vertex pointer, edge id → outgoing vertex pointer, vertex label → label host, edge
 label → label host (each label host roots a tree of the ids with that label). Removing a vertex or edge overwrites its
 id's entry with a tombstone carrying the removing transaction's token instead of deleting the key; readers treat a
-tombstone as absent. Tombstones are not yet swept (Backlog).
+tombstone as absent. Tombstones are deleted once they are safe to delete (see "Deleting tombstones").
 
 ### The removal register
 
@@ -71,7 +71,9 @@ read set). `commit`:
 4. On a collision, re-reads and replays the buffered operations (up to 10 attempts, randomized backoff), unless a
    read-set object changed, which fails `ReadConflict` so the caller reruns its logic (`withRetries` does that).
 5. After an unknown outcome, a retry recognises its own commit by its token (in a created copy or a tombstone) rather
-   than doing the work twice or reporting it as a conflict.
+   than doing the work twice or reporting it as a conflict. Retries after an unknown outcome stop 2 minutes
+   (`CommitLoop.UnknownOutcomeDeadline`) after the first attempt that ended unknown: no new attempt starts past it, and
+   the commit fails `CommitOutcomeUnknown`. The bound is what lets tombstones be deleted, below.
 
 Errors a retry cannot fix fail at once: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`, size limits,
 `TransactionTooLarge`, `TooManyRemovalsInProgress`.
@@ -107,6 +109,45 @@ the progress. The last batch deletes the vertex's objects and its register entry
 so two runners cannot double-apply; a batch that races halves its budget, down to one edge, and grows back after a
 success. Failures are retried forever: races logged at debug, anything else at warn (rate-limited).
 
+### Deleting tombstones
+
+A tombstone is what makes a replay of a create-only commit fail: the replay's `DoesNotExist` insert of the id finds the
+key held. So a tombstone may go only when no transaction that could replay or retry that create can still commit. A
+transaction commits for at most the transaction horizon after its start (Aspen's `TransactionHorizon`, 20 s) plus the
+lead its start timestamp may have (`MaxStartLead`, 2 s), and a graph commit retries for at most 2 minutes after an
+unknown outcome. Their sum is the **floor**, 2 minutes 22 seconds with Aspen's default horizon
+(`TombstoneCleanupSettings.floor`). A tombstone is deleted only when:
+
+1. Its age, its key's timestamp against the local clock, is at least the floor. A timestamp ahead of the clock is a
+   negative age, so the tombstone is kept.
+2. No removal in the register holds it: a tombstone carrying the token of a registered removal belongs to a durable
+   removal still running, whose cleanup needs it.
+3. The key is still at the revision read. The delete is a write at that revision, so a create that has since replaced
+   the tombstone is never deleted.
+
+Two parts delete, with different margins:
+
+- **The queue** (`impl/tombstones`). While `GraphDatabase.startTombstoneCleanup` runs, each commit of that instance
+  that succeeded, and removed no vertex durably, queues the index keys it tombstoned (at most 100000 entries; an
+  overflow is counted, logged once a minute, and left to the sweep). Every `queueDelay / 2` (the delay defaults to 3
+  minutes, a margin over the floor for clock skew) the entries at least `queueDelay` old are read again and those still
+  holding that commit's tombstone and past the floor are deleted. No register read is needed, as such commits have no
+  removal in progress.
+- **The sweep**. About every `sweepInterval` (24 hours, each delay drawn from 0.5 to 1.5 times it, so servers drift
+  apart) a sweep reads the register once, then walks the vertex index and the edge index a node at a time, and deletes
+  the tombstones at least `sweepMinAge` old (1 hour) that no registered removal holds. It catches what the queue does
+  not: tombstones of other processes and crashed ones, of durable removals and their cleanup tasks, and those a
+  full queue dropped. There is no coordination between servers: each sweeps on its own timer.
+
+Deletions go in batches of at most 100, each one Aspen transaction on one index, with a pause of 1 second after it, so
+the cleanup stays out of the way of commits. A batch that fails (a key changed, a collision, the network) is dropped,
+not split or retried; the sweep counts its keys as skipped and a later one gets them. Only a failure to read an index
+ends a sweep. Neither queue delay nor sweep age may be set below the floor, and the floor assumes Aspen's default
+transaction horizon unless `transactionHorizon` is set: a deployment whose hosts run a longer horizon must say so.
+
+`GraphDatabase.sweepTombstones` runs one sweep on demand (the `sweep-tombstones` command), and returns what it did:
+the keys examined, the tombstones among them, the deleted and the skipped.
+
 ## Key trade-offs
 
 | Choice | Gain | Cost |
@@ -116,7 +157,7 @@ success. Failures are retried forever: races logged at debug, anything else at w
 | Edge index points at the outgoing vertex, not the copy | Copies can move freely between nodes | Finding an edge by id scans the outgoing vertex's overflow list |
 | One graph transaction = one Aspen transaction | Atomic, crash-safe, no partial state | Size is capped by the byte budget; large changes must be split |
 | Optimistic validation with replay of blind writes | No locks; writes to unread objects retry automatically | Hot objects collide; bounded attempts end in `TooManyCollisions` |
-| Tombstones in the id indexes | Create-only commits stay replay-safe without pins | Tombstones accumulate until a sweep exists |
+| Tombstones in the id indexes | Create-only commits stay replay-safe without pins | A tombstone lives until the queue or a sweep deletes it, and a process that does not run the cleanup leaves its own to the sweeps of others |
 | Durable removal of large vertices through a host task | Any vertex can be removed; the commit stays small | Cleanup is asynchronous; hosts need the jar; any transaction that read edges conflicts while a removal starts or ends |
 | One register object for removals in progress | One small extra read per edge scan | Bounded capacity; register changes conflict with every edge-reading transaction |
 | Configuration fixed at creation | Stored objects always match the limits | Limits can't be tuned later |
@@ -148,7 +189,9 @@ success. Failures are retried forever: races logged at debug, anything else at w
 - **Analytical whole-graph scans.** Walks are not isolated snapshots, and a walk of all edges reads each edge through
   its outgoing vertex, re-reading high-degree vertices' lists once per edge. Export to an analytics system instead.
 - **Rich querying.** There are no property indexes or query language; lookups are by id or label only.
-- **Workloads with constant id churn.** Removed ids leave tombstones in the indexes until a sweep exists.
+- **Workloads with constant id churn.** A removed id leaves a tombstone, one index entry, until the writer's queue
+  deletes it (minutes) or a sweep does, which is at least an hour after the removal. Ids removed faster than the
+  cleanup deletes them, or by processes that do not run it, accumulate until the next sweep.
 
 ## Operational requirements
 
@@ -156,10 +199,12 @@ success. Failures are retried forever: races logged at debug, anything else at w
   and property-tree finalization actions never run.
 - `maxTransactionBytes` must stay below what the cluster's smallest CRL accepts (half a CRL stream), and at least two
   object limits plus four index nodes.
+- At least one frontend per database starts `startTombstoneCleanup`, or tombstones stay until someone runs the
+  `sweep-tombstones` command. Every instance that runs it queues its own commits' tombstones; each also sweeps.
 - Databases created before the removal register existed cannot be loaded and must be recreated.
 
 ## Open work
 
-`Backlog.txt` lists what is known and not yet done: sweeping tombstones, stale label entries after id reuse, cleanup
+`Backlog.txt` lists what is known and not yet done: stale label entries after id reuse, cleanup
 batches on busy neighbours, empty label trees, cheaper edge walks, concurrent creation of one name, an index into
 overflow lists, changing limits after creation, and appending edges.

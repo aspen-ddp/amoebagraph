@@ -110,13 +110,34 @@ db.withRetries(): tx =>
     tx.setVertexProperty(alice, "visits", ByteString.copyFromUtf8(n.toString))
 ```
 
+### Deleting tombstones
+
+Removing a vertex or edge leaves a tombstone in the id index, which is deleted once it is safe to delete (see "Deleting
+tombstones" in `docs/Design.md`). A long-running process starts the cleanup once per `GraphDatabase` instance:
+
+```scala
+val cleanup = db.startTombstoneCleanup()   // TombstoneCleanupSettings() unless given
+// ... later
+cleanup.stop()
+```
+
+It deletes the tombstones this instance's commits write a few minutes after each commit, and sweeps both indexes about
+once a day (each delay is random, so servers drift apart) for the rest. `cleanup.sweepNow()` runs a sweep at once, and
+`cleanup.queued` and `cleanup.dropped` count the tombstones waiting and those a full queue dropped. Starting a second
+cleanup on a running instance fails `IllegalStateException`. Neither age in the settings may be below the floor, 2
+minutes 22 seconds with Aspen's default transaction horizon (`TombstoneCleanupSettings.floor`).
+
+`db.sweepTombstones(minAge = 1.hour)` runs one sweep and yields a `SweepReport`: the keys examined, the tombstones among
+them, and those deleted and skipped. It fails `IllegalArgumentException` for a `minAge` below the floor.
+
 ## Command line
 
-The `amoebagraph` program creates and lists databases. Both commands take the path of an Aspen client config file first
-(as `amoebafs` does).
+The `amoebagraph` program creates and lists databases and sweeps their tombstones. Each command takes the path of an
+Aspen client config file first (as `amoebafs` does).
 
     amoebagraph create <client-config> [options] <name> <allocator>
     amoebagraph list <client-config>
+    amoebagraph sweep-tombstones <client-config> [--min-age <duration>] <name>
 
 `<allocator>` is the name or UUID of a storage pool or allocation group. It holds the database's index trees and its
 vertex, edge and property tree nodes, unless `--index <allocator>` or `--node <allocator>` names another for either.
@@ -127,3 +148,7 @@ The limits keep the library's defaults unless given, in bytes: `--vertex-embedde
 `--property-tree-node`, `--index-node`, `--key-limit`, `--embedded-value` and `--absolute-value`. For example:
 
     amoebagraph create client.yaml --node bulk --key-limit 4096 social fast
+
+`sweep-tombstones` deletes the database's index tombstones at least `--min-age` old (`90m`, `2h`; default 1 hour, at
+least the floor above) and prints how many keys it examined, how many tombstones it met, and how many it deleted and
+skipped. It may run for as long as the indexes are large.

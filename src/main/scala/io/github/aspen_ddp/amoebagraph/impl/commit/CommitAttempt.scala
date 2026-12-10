@@ -157,9 +157,10 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // rather than deleting the key, so a delayed replay of a create finds the key held, live or tombstone, and
         // aborts, even after what it created was removed. A create over a tombstone is not such a transaction: it
         // overwrites the tombstone at the key's revision as read, which pins it. (The allocation of each new vertex is
-        // no argument once objects are deleted.) Tombstones may go only past Aspen's transaction horizon: see
-        // Backlog.txt, "Sweeping index tombstones". The checks of the read set (shared locks, key requirements) are
-        // no pin, and write nothing: one whose operations write nothing, a transaction that only read included,
+        // no argument once objects are deleted.) Tombstones are deleted only past the floor
+        // (`TombstoneCleanupSettings.floor`: the commit retry deadline plus the transaction horizon, which no replay or
+        // retry of a create outlives): see `impl/tombstones`. The checks of the read set (shared locks, key
+        // requirements) are no pin, and write nothing: one whose operations write nothing, a transaction that only read included,
         // replays harmlessly
         if ops.isEmpty then
           tx.replaySafe("a transaction that only read: the checks of its reads alone, which write nothing")

@@ -4,18 +4,6 @@ Backlog
 Each item names where it starts and what a later task needs to know. The design they come from is
 docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md.
 
-Cleaning up empty label trees
-  The label indexes (impl/Indexes), label host objects
-  A label's host object and tree are created by the first transaction to use the label and kept forever, even when
-  empty. Databases with many short-lived labels accumulate empty trees.
-  Notes:
-  - The race to avoid: a cleanup removing the label entry while another transaction inserts into the label's tree.
-  - Candidate: one transaction removes the label index entry with deletesAtRevision (the revision read), requires the
-    label tree empty with TieredKeyValueList.prepareRequireEmpty, requires the host object's revision as read (that
-    call does not guard the host: see Aspen's client/tkvl/CLAUDE.md), and deletes the host and its nodes. An insert
-    racing it either aborts the cleanup or, arriving after, finds the label absent and creates a new host.
-  - Run it lazily (when a removal empties a label tree) or as a periodic sweep; the second avoids slowing commits.
-
 Cheaper whole-graph edge walks
   IndexWalks.edges and edgesWithLabel (impl)
   Each edge the edge index or a label tree names is read through its outgoing vertex: the vertex, then its outgoing

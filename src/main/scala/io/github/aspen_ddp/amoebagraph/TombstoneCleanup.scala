@@ -6,7 +6,7 @@ import scala.concurrent.Future
   *
   * It deletes the index tombstones this instance's own commits write, a while after each commit (the queue), and
   * sweeps both indexes now and then for the rest: those of other processes, of durable removals, and those the queue
-  * dropped or failed to delete.
+  * dropped or failed to delete. Each sweep also deletes the empty label trees.
   */
 trait TombstoneCleanup:
 

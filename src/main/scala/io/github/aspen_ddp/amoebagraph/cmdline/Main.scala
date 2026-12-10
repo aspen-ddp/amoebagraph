@@ -76,7 +76,7 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
     Command("create", "Creates a new AmoebaGraph database", createArgs, c => create_database(c.session, c)),
     Command("list", "Lists all AmoebaGraph databases", configOnlyArgs,
       c => list_entries(c.session, "Databases", _.listRegisteredIds(GraphDatabase.RegistryNamespace), identity)),
-    Command("sweep-tombstones", "Deletes index tombstones older than --min-age", sweepArgs,
+    Command("sweep-tombstones", "Deletes index tombstones older than --min-age, and empty label trees", sweepArgs,
       c => sweep_tombstones(c.session, c)),
   )
 
@@ -112,4 +112,7 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
         println(s"Tombstones: ${report.tombstones}")
         println(s"Deleted: ${report.deleted}")
         println(s"Skipped: ${report.skipped}")
+        println(s"Labels: ${report.labels}")
+        println(s"Labels deleted: ${report.labelsDeleted}")
+        println(s"Labels skipped: ${report.labelsSkipped}")
       case Failure(err) => println(s"Error: ${err.getMessage}")

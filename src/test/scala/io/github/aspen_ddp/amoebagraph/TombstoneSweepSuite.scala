@@ -77,7 +77,8 @@ class TombstoneSweepSuite extends GraphTestSuite:
       vs <- entries(db, IndexKind.Vertex)
       es <- entries(db, IndexKind.Edge)
     yield
-      report should be (SweepReport(examined = vs.size + es.size, tombstones = 0, deleted = 0, skipped = 0))
+      report should be (SweepReport(examined = vs.size + es.size, tombstones = 0, deleted = 0, skipped = 0,
+        labels = 0, labelsDeleted = 0, labelsSkipped = 0))
 
   atest("young tombstones are kept, old ones deleted"):
     given ExecutionContext = executionContext
@@ -88,8 +89,11 @@ class TombstoneSweepSuite extends GraphTestSuite:
       vertexTombstones <- tombstones(db, IndexKind.Vertex)
       edgeTombstones <- tombstones(db, IndexKind.Edge)
     yield
-      young should be (SweepReport(examined = 7, tombstones = 5, deleted = 0, skipped = 5))
-      old should be (SweepReport(examined = 7, tombstones = 5, deleted = 5, skipped = 0))
+      // "person" is kept; "knows", emptied, is deleted by the first sweep
+      young should be (SweepReport(examined = 7, tombstones = 5, deleted = 0, skipped = 5,
+        labels = 2, labelsDeleted = 1, labelsSkipped = 0))
+      old should be (SweepReport(examined = 7, tombstones = 5, deleted = 5, skipped = 0,
+        labels = 1, labelsDeleted = 0, labelsSkipped = 0))
       vertexTombstones shouldBe empty
       edgeTombstones shouldBe empty
 

@@ -127,8 +127,10 @@ once a day (each delay is random, so servers drift apart) for the rest. `cleanup
 cleanup on a running instance fails `IllegalStateException`. Neither age in the settings may be below the floor, 2
 minutes 22 seconds with Aspen's default transaction horizon (`TombstoneCleanupSettings.floor`).
 
-`db.sweepTombstones(minAge = 1.hour)` runs one sweep and yields a `SweepReport`: the keys examined, the tombstones among
-them, and those deleted and skipped. It fails `IllegalArgumentException` for a `minAge` below the floor.
+A sweep also deletes each vertex or edge label no vertex or edge holds any longer: its tree, and its entry in the label
+index. `db.sweepTombstones(minAge = 1.hour)` runs one sweep and yields a `SweepReport`: the keys examined, the
+tombstones among them, and those deleted and skipped; then the labels read, and the empty labels deleted and skipped. It
+fails `IllegalArgumentException` for a `minAge` below the floor.
 
 ## Command line
 
@@ -150,5 +152,6 @@ The limits keep the library's defaults unless given, in bytes: `--vertex-embedde
     amoebagraph create client.yaml --node bulk --key-limit 4096 social fast
 
 `sweep-tombstones` deletes the database's index tombstones at least `--min-age` old (`90m`, `2h`; default 1 hour, at
-least the floor above) and prints how many keys it examined, how many tombstones it met, and how many it deleted and
-skipped. It may run for as long as the indexes are large.
+least the floor above), and its empty label trees, and prints how many keys it examined, how many tombstones it met, and
+how many it deleted and skipped, then how many labels it read, and how many empty ones it deleted and skipped. It may
+run for as long as the indexes are large.

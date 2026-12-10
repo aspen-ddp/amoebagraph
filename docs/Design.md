@@ -56,6 +56,13 @@ entries held the token must be recreated. Removing a vertex or edge overwrites i
 the removing transaction's token instead of deleting the key; readers treat a tombstone as absent. Tombstones are
 deleted once they are safe to delete (see "Deleting tombstones").
 
+A label's host and tree are created by the first commit to use the label. A label tree left empty is deleted by the
+sweep, with its host and its label index entry ("Deleting empty label trees"); a label emptied, deleted and used again
+gets a new host. So a commit writing into an existing label tree requires the label's index key at the revision it
+read: requirements do not conflict with one another, so writers of one label do not collide, and a requirement that
+fails (the label was deleted) is a collision, whose next attempt finds the label absent and creates a new host. A label
+host found deleted when read is an empty label: label walks yield nothing, and a commit's label write collides.
+
 ### The removal register
 
 One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk
@@ -169,7 +176,26 @@ register or an index ends a sweep. Neither queue delay nor sweep age may be set 
 transaction horizon unless `transactionHorizon` is set: a deployment whose hosts run a longer horizon must say so.
 
 `GraphDatabase.sweepTombstones` runs one sweep on demand (the `sweep-tombstones` command), and returns what it did:
-the keys examined, the tombstones among them, the deleted and the skipped.
+the keys examined, the tombstones among them, the deleted and the skipped, and the label counts below.
+
+#### Deleting empty label trees
+
+After the tombstones, each sweep walks the vertex label index, then the edge label index, and deletes each label whose
+tree is empty (`impl/tombstones/LabelSweep`, `LabelDeletion`), one label at a time. For each label key it reads (host
+H at revision R) it walks the tree's entries up to the first; a label holding one is kept, at the cost of a node read
+or so. A tree that looks empty has its nodes read (at most 1000 objects with the host; a larger one is skipped), then
+one Aspen transaction:
+
+- deletes the label key at revision R, so no commit that read the label before it, and requires the key, commits after
+  it;
+- requires the tree empty (`prepareRequireEmpty`: an empty `FullContentLock` on every tier-0 node, read afresh), which
+  an insert committed or in flight fails. An entry that arrived since the read keeps the label: nothing is deleted;
+- deletes every node of the tree, the tier-0 nodes alongside their lock, and H at its revision.
+
+The key's deletion is the pin; nothing is allocated. A deletion that races (the key, the host or a node changed, an
+unknown outcome) is dropped and counted skipped; a later sweep tries again. Each deletion attempted is followed by the
+batch pause. A sweep reports the label keys read and the label trees deleted and skipped; a failure to walk a label
+index ends it.
 
 ## Key trade-offs
 
@@ -230,6 +256,6 @@ the keys examined, the tombstones among them, the deleted and the skipped.
 
 ## Open work
 
-`Backlog.txt` lists what is known and not yet done: stale label entries after id reuse, cleanup against a node
-rewritten faster than a read and a commit, empty label trees, cheaper edge walks, concurrent creation of one name, an
-index into overflow lists, changing limits after creation, and appending edges.
+`Backlog.txt` lists what is known and not yet done: cleanup against a node rewritten faster than a read and a commit,
+cheaper edge walks, concurrent creation of one name, an index into overflow lists, changing limits after creation, and
+appending edges.

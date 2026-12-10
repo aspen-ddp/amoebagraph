@@ -67,6 +67,13 @@ Deletions go one label per transaction, with the sweep's batch pause after each 
 - Whether Aspen accepts a `FullContentLock`-only update together with the refcount set to zero on one object (as
   `deleteTreeHost` pairs an update and a refcount set on the host); if not, tier-0 nodes are deleted in a second
   transaction right after, which is safe since no commit can reach them once the label key is gone.
+  **Decided:** Aspen accepts the lock and the refcount change on one object, so the tier-0 nodes are deleted in the
+  same transaction as the label key, the upper tiers and the host. There is no second transaction.
 - A tree too large to delete in one transaction cannot be empty in practice; cap the nodes deleted per transaction at
   the byte budget and skip a label over it.
+  **Decided:** the cap is `LabelDeletion.MaxObjects`, 1000 objects (the host and every node); a tree over it is
+  `TooLarge` and counted skipped. Before reading the nodes, a walk of the entries stops at the first: a label holding
+  one is kept after a node read or so.
+- A label filled between the deletion's read and its transaction (the lock's fresh read finds an entry, and the
+  transaction is failed before it commits) is `NotEmpty`, not a race: it is neither deleted nor counted skipped.
 - Updates to `docs/Design.md` (indexes, deleting tombstones, open work) and removing the Backlog item.

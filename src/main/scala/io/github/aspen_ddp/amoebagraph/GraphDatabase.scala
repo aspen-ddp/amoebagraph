@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
-import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, TombstoneSweep}
+import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, LabelSweep, TombstoneSweep}
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
@@ -103,8 +103,10 @@ class GraphDatabase(val client: AspenClient,
     walks.edgesWithLabel(label)(re => fn(re.edge))
 
   /** Sweeps the vertex and edge indexes once, deleting every tombstone at least `minAge` old, by `now` (millis), that
-    * no removal in progress holds, `batchSize` at a time with `batchPause` between batches. Meant for the command line;
-    * a tombstone a commit or a create races is left to a later sweep. Fails `IllegalArgumentException`, reading
+    * no removal in progress holds, `batchSize` at a time with `batchPause` between batches; then the vertex and edge
+    * label indexes, deleting each label whose tree is empty with its host and index entry, one label per transaction
+    * with `batchPause` after each. Meant for the command line; a tombstone or an empty label a commit or a create
+    * races is left to a later sweep. Fails `IllegalArgumentException`, reading
     * nothing, when `minAge` is below the floor of the default transaction horizon
     * (`TombstoneCleanupSettings.floor`), when `batchSize` is below 1 or `batchPause` negative
     */
@@ -120,7 +122,11 @@ class GraphDatabase(val client: AspenClient,
     else if batchPause < Duration.Zero then
       Future.failed(IllegalArgumentException(s"batchPause $batchPause is negative"))
     else
-      TombstoneSweep.run(this, minAge, batchSize, batchPause, now)
+      for
+        tombstones <- TombstoneSweep.run(this, minAge, batchSize, batchPause, now)
+        labels <- LabelSweep.run(this, batchPause)
+      yield
+        tombstones + labels
 
   /** Starts deleting the index tombstones once they are safe to delete (`TombstoneCleanupSettings`): those this
     * instance's commits write, `queueDelay` after each commit, and the rest by a sweep about every `sweepInterval`.

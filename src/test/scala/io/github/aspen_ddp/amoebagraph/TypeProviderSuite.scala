@@ -23,3 +23,9 @@ class TypeProviderSuite extends AnyFunSuite with Matchers:
 
   test("the types include the durable task that cleans up a removed vertex"):
     GraphDatabase.typeFactories should contain(VertexCleanupTask)
+
+  test("the cleanup task retries races quietly and reports any other failure"):
+    import io.github.aspen_ddp.amoebagraph.impl.commit.Collided
+    VertexCleanupTask.isRace(Collided("raced")) shouldBe true
+    VertexCleanupTask.isRace(IllegalArgumentException("a bug")) shouldBe false
+    VertexCleanupTask.isRace(java.util.NoSuchElementException("no database")) shouldBe false

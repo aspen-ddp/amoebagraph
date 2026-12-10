@@ -67,9 +67,9 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     * transaction too.
     *
     * A vertex whose removal would touch more objects than one transaction may (`CommitAttempt.MaxObjectsPerRemoval`),
-    * or write more than the byte budget (`DatabaseConfig.maxTransactionBytes`), is removed durably: the commit
-    * removes it from the indexes, and the edges this transaction names (they are removed with it), and an Aspen system
-    * task, run by the hosts, removes its other edges and its objects afterwards. Every read and commit treats those
+    * or write more than the byte budget (`DatabaseConfig.maxTransactionBytes`), is removed durably. The commit removes
+    * the vertex from the indexes and removes, inline, the edges of it this transaction names; an Aspen system task,
+    * run by the hosts, removes its other edges and its objects afterwards. Every read and commit treats those
     * edges as absent from the commit on. Hosts need AmoebaGraph's jar to run the task
     */
   def removeVertex(id: GraphId): Unit =

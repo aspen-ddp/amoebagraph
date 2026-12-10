@@ -274,9 +274,9 @@ On commit:
    transaction); when exhausted the commit fails `TooManyCollisions`
 
 Errors that a retry cannot fix fail the commit immediately: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`,
-size-limit errors. Because each attempt re-reads the indexes, an id taken by someone else
-shows up as `IdAlreadyInUse` on the next attempt rather than as an endless series of aborts (this covers the
-requirement that repeated failures check whether the id is already in use).
+size-limit errors, `TransactionTooLarge`, `TooManyRemovalsInProgress`. Because each attempt re-reads the indexes, an id
+taken by someone else shows up as `IdAlreadyInUse` on the next attempt rather than as an endless series of aborts
+(this covers the requirement that repeated failures check whether the id is already in use).
 
 ### Retries after an unknown outcome
 

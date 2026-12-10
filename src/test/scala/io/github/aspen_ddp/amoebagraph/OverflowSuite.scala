@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.{IndexWalks, ObjectReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 
@@ -445,3 +445,55 @@ class OverflowSuite extends GraphTestSuite:
       read.map(_.id).toSet should be(now.map(_.id).toSet)
       read.map(_.id) should contain(id("target"))
       read.map(_.id).toSet.intersect(removed) shouldBe empty
+
+  /** Reads counting each overflow node read */
+  private def counting(db: GraphDatabase, count: java.util.concurrent.atomic.AtomicInteger): ObjectReads =
+    new ObjectReads(db.client, db.indexes, db.removalRegister, _ => Future.successful(count.incrementAndGet()).map(_ => ())(using executionContext))
+
+  /** The copies `walkOutgoing` hands for h, in order, and how many batches it handed them in */
+  private def walkH(db: GraphDatabase, reads: ObjectReads, enough: Vector[EdgeCopy] => Boolean = _ => false)
+                   (using ExecutionContext): Future[(Vector[EdgeCopy], Int)] =
+    var copies = Vector.empty[EdgeCopy]
+    var batches = 0
+    for
+      rv <- db.reads.vertex(id("h")).map(_.get)
+      _ <- reads.walkOutgoing(rv, () => enough(copies)): (_, cs) =>
+        copies ++= cs
+        batches += 1
+        Future.unit
+    yield (copies, batches)
+
+  atest("walkOutgoing hands every outgoing copy once, a node at a time, reading each node once"):
+    given ExecutionContext = executionContext
+    val nodeReads = java.util.concurrent.atomic.AtomicInteger()
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      (copies, batches) <- walkH(db, counting(db, nodeReads))
+    yield
+      copies.map(_.edgeId) shouldBe list.flatMap(_._2.edges).map(_.edgeId)
+      batches shouldBe list.size
+      nodeReads.get shouldBe list.size
+
+  atest("walkOutgoing past a node unlinked under it hands each live copy once, the later nodes' included"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      (copies, _) <- walkH(db, unlinkingSecond(db, list))
+      now <- edges(db, id("h"), Direction.Out)
+    yield
+      val ids = copies.map(_.edgeId)
+      ids.distinct shouldBe ids
+      ids.toSet shouldBe now.map(_.id).toSet ++ list.head._2.edges.map(_.edgeId)
+      ids should contain(id("target"))
+
+  atest("walkOutgoing stops after the batch for which enough holds"):
+    given ExecutionContext = executionContext
+    val nodeReads = java.util.concurrent.atomic.AtomicInteger()
+    for
+      db <- newDatabase(config = smallLimits)
+      list <- targetBehindNodes(db)
+      _ <- walkH(db, counting(db, nodeReads), _.exists(_.edgeId == id("target")))
+    yield
+      nodeReads.get shouldBe (list.indexWhere(_._2.edges.exists(_.edgeId == id("target"))) + 1)

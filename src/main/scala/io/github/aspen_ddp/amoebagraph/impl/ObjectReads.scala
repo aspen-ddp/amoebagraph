@@ -10,6 +10,7 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValu
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NoStackTrace
 
 /** A vertex as read: its pointer, its object's state and its decoded record */
 final case class ReadVertex(pointer: DataObjectPointer, state: DataObjectState, record: VertexRecord)
@@ -224,6 +225,38 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
             listNodes(outHead, _.last.node.edges.exists(holds)).map(_.flatMap(_.node.edges))
         out.map(_.find(holds).map(ReadEdge(rv, _)))
 
+  /** Runs `fn` on the vertex's outgoing copies, a batch at a time: the embedded copies in one batch, or each overflow
+    * node's copies in list order, each node read only after `fn` on the previous batch completes. Stops after a batch
+    * once `enough()` holds. A node deleted under the read: the vertex is read again and its list walked from the head,
+    * passing over the copies (by edge id and token) already handed to `fn`, at most `MaxRereads` reads in all
+    * (`fromVertex`). `fn` receives the vertex as last read, and every copy, dangling ones included. A failure of `fn`
+    * ends the walk with that failure as is, never taken for a deleted node. Fails `InvalidObject` if the vertex itself
+    * is deleted
+    */
+  def walkOutgoing(vertex: ReadVertex, enough: () => Boolean = () => false)
+                  (fn: (ReadVertex, Vector[EdgeCopy]) => Future[Unit]): Future[Unit] =
+    // Read and written by one step at a time, each after the previous one's future completes
+    var handed = Set.empty[(GraphId, UUID)]
+    def hand(rv: ReadVertex, copies: Vector[EdgeCopy]): Future[Unit] =
+      val fresh = copies.filterNot(c => handed((c.edgeId, c.token)))
+      handed ++= fresh.map(c => (c.edgeId, c.token))
+      Future.delegate(fn(rv, fresh)).recoverWith { case e => Future.failed(ObjectReads.HandFailed(e)) }
+    def from(rv: ReadVertex, next: Option[DataObjectPointer]): Future[Unit] = next match
+      case None => Future.unit
+      case Some(ptr) =>
+        for
+          rn <- readNode(ptr)
+          _ <- afterNodeRead(rn)
+          _ <- hand(rv, rn.node.edges)
+          _ <- if enough() then Future.unit else from(rv, rn.node.next)
+        yield ()
+    fromVertex(vertex): rv =>
+      rv.record.edges match
+        case EdgeSet.Embedded(out, _) => hand(rv, out)
+        case EdgeSet.Overflow(outHead, _) => from(rv, outHead)
+    .recoverWith:
+      case e: ObjectReads.HandFailed => Future.failed(e.cause)
+
   /** Runs `read` on the vertex as read and, when an overflow node it reads was deleted, again on the vertex read
     * afresh, at most `ObjectReads.MaxRereads` times in all. A node is deleted when a removal empties it, its
     * predecessor (or the vertex) then linking past it: the vertex read afresh leads to the list as it is now. Fails
@@ -281,6 +314,9 @@ class ObjectReads(client: AspenClient, indexes: Indexes, removalRegister: KeyVal
 object ObjectReads:
   /** How many times a read that ran into a deleted object starts over from the index */
   val MaxRereads = 3
+
+  /** A failure of `walkOutgoing`'s function, apart from the walk's own reads */
+  private final class HandFailed(val cause: Throwable) extends Exception(cause) with NoStackTrace
 
   /** Runs `read`, again from the start when it fails because an object it read through the index was deleted: the
     * vertex or edge was removed meanwhile, and the index now says so

@@ -40,6 +40,25 @@ Stale label entries after id reuse
   - Cost: for each edge whose id was used again, telling the old copy from the new one reads the neighbour's whole
     list in that direction. A hub neighbour makes that a full scan of many 10 MiB nodes per such edge.
 
+Cleanup batches on busy neighbours
+  The durable removal's cleanup (impl/removal/CleanupBatch: add, readNeighbour, stageNeighbour, stageList), the
+  task's loop (VertexCleanupTask.nextBudget)
+  A batch locks, at its revision as read, every neighbour object and overflow node it reads and does not write
+  (sharedLockRevision). For an edge into the removed vertex V (V its in end) it reads the neighbour's whole outgoing
+  list (`whole = !vOut`) to decide `namesOld`: whether the edge's index and label entries, which hold the neighbour's
+  pointer, still name the old edge rather than a new one that used the id again. A batch filled to the budget so
+  spans many neighbours and locks many nodes, and any concurrent edge added to or removed from one of them aborts it.
+  The task halves its budget after each raced step, down to a batch of one edge, which bounds the damage, but a
+  neighbour hub busy enough that no single-edge batch reading its whole outgoing list can commit keeps V's cleanup,
+  and V's register entry, from finishing: a liveness risk, not a safety one (reads hide the dangling edges).
+  Notes:
+  - Store the creating token in IndexEntry.Live (and the label entry). `namesOld` then compares tokens with the copy
+    in V, and the neighbour's list need not be read past the node holding the copy, nor locked.
+  - Or read the edge's index and label entries before the neighbour, so that the entries' revisions, required by the
+    batch's writes of them, guard the decision; then drop the locks on neighbour nodes the batch does not write.
+  - Either way the batch still writes the node holding the neighbour's copy at its revision, so an edge change in
+    that very node still aborts it.
+
 Cleaning up empty label trees
   The label indexes (impl/Indexes), label host objects
   A label's host object and tree are created by the first transaction to use the label and kept forever, even when

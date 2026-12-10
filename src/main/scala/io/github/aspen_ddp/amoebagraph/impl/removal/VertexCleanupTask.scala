@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.removal
 
 import io.github.aspen_ddp.amoebagraph.GraphDatabase
+import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.amoebagraph.impl.commit.{Collided, CommitLoop}
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
@@ -64,6 +65,17 @@ object VertexCleanupTask extends DurableTaskFactory:
     case _: TransactionAborted | _: TransactionOutcomeUnknown | _: Collided => true
     case _ => false
 
+  /** The byte budget of the step after one that took `budget`: the full budget after a success (`failure` None); half
+    * of it, but not below `floor`, after a race (`isRace`); unchanged after any other failure. A batch filled to the
+    * budget spans many neighbours, and a concurrent edge added to any of them aborts it: a smaller batch is likelier
+    * to commit. `floor` is the smallest budget a batch of one edge fits (`Limits.minTransactionBytes`); a batch takes
+    * at least one edge whatever its budget
+    */
+  def nextBudget(budget: Long, full: Long, floor: Long, failure: Option[Throwable]): Long = failure match
+    case None => full
+    case Some(e) if isRace(e) => math.max(math.min(floor, full), budget / 2)
+    case Some(_) => budget
+
   /** The least time between two log lines of one task's unexpected failures */
   val UnexpectedFailureLogPeriod: FiniteDuration = Duration(1, TimeUnit.MINUTES)
 
@@ -78,9 +90,11 @@ object VertexCleanupTask extends DurableTaskFactory:
 /** Runs `VertexCleanup.step` on each vertex of `vertices` in turn until it is `Done`, loading the database `database`
   * through its own client first. A failed load or step (a batch that raced, an unreachable store) is tried again after
   * a random wait of up to a second (`CommitLoop.defaultBackoff`), with no limit on attempts: giving up would leave the
-  * removal's register entry forever. A race is logged at debug; any other failure at warn, at most once a minute
-  * (`UnexpectedFailureLogPeriod`), since one that persists (a bug, a host with an old jar) would otherwise keep the
-  * entry with no trace. Completes `completed` with None when done; fails it with `TaskStopped` when stopped.
+  * removal's register entry forever. A step that raced is tried again with half the byte budget, down to a floor, and
+  * the full budget is back after a step that commits (`nextBudget`). A race is logged at debug; any other failure at
+  * warn, at most once a minute (`UnexpectedFailureLogPeriod`), since one that persists (a bug, a host with an old jar)
+  * would otherwise keep the entry with no trace. Completes `completed` with None when done; fails it with
+  * `TaskStopped` when stopped.
   */
 class VertexCleanupTask(client: AspenClient, val taskPointer: DurableTaskPointer, database: UUID,
                         vertices: Vector[DataObjectPointer], token: UUID) extends DurableTask with Logging:
@@ -120,15 +134,19 @@ class VertexCleanupTask(client: AspenClient, val taskPointer: DurableTaskPointer
     else Future.delegate(GraphDatabase.loadByUuid(client, database)).recoverWith:
       case e => afterFailure(s"Loading database $database", e, failures).flatMap(_ => load(failures + 1))
 
-  /** Runs the steps of the vertex's cleanup until one is `Done` */
+  /** Runs the steps of the vertex's cleanup until one is `Done`, each with the byte budget `nextBudget` gives */
   private def clean(db: GraphDatabase, vertex: DataObjectPointer, budget: Long, failures: Int): Future[Unit] =
+    val full = db.limits.config.maxTransactionBytes.toLong
+    val floor = Limits.minTransactionBytes(db.limits.objectLimit, db.limits.indexNodeSize)
     if isStopped then
       Future.failed(TaskStopped())
     else
       Future.delegate(VertexCleanup.step(db, vertex, token, budget)).transformWith:
         case Success(CleanupProgress.Done) => Future.unit
-        case Success(CleanupProgress.Continuing) => clean(db, vertex, budget, 0)
-        case Failure(e) => afterFailure("A step", e, failures).flatMap(_ => clean(db, vertex, budget, failures + 1))
+        case Success(CleanupProgress.Continuing) => clean(db, vertex, full, 0)
+        case Failure(e) =>
+          afterFailure("A step", e, failures).flatMap: _ =>
+            clean(db, vertex, VertexCleanupTask.nextBudget(budget, full, floor, Some(e)), failures + 1)
 
   private def run(db: GraphDatabase): Future[Unit] =
     vertices.foldLeft(Future.unit): (done, vertex) =>

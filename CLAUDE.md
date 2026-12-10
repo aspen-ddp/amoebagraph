@@ -14,10 +14,15 @@ is `docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md`; open wo
 - Shared libraries (scaffeine, scribe, scopt, os-lib) come with Aspen, in its versions. `build.sbt` lists only what Aspen
   does not use
 
-- Every AspenClient used with a database must register `impl.StaticTypeRegistry.factories` (its `userTypeFactories`,
+- Every AspenClient used with a database must register `GraphDatabase.typeFactories` (its `userTypeFactories`,
   as AmoebaFS does). They hold AmoebaGraph's types that Aspen decodes by type UUID, such as `PropertyTreeRootManager`,
   carried by the finalization actions of property tree writes. A type UUID there never changes. Tests get them from
   `GraphTestSuite`
+- Aspen hosts run those finalization actions too, so every host needs AmoebaGraph's jar loaded: placed under
+  `<host-dir>/jars/<version>/` and the host started with `aspen host <host-dir> --load-jars=<version>` (Aspen's
+  UsageGuide, "Loading Your Types into Hosts"). The host finds `impl.AmoebaGraphTypes` through the ServiceLoader file
+  `src/main/resources/META-INF/services/io.github.aspen_ddp.aspen.client.AspenTypeProvider`. A new type goes into
+  `AmoebaGraphTypes`, which both lists come from
 
 ## Layout
 Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
@@ -25,10 +30,10 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 | Package | Holds |
 |---|---|
 | (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads` |
-| `impl` | `Limits`, `DatabaseRoot`, `Indexes`, `Allocation`, `ObjectReads` |
+| `impl` | `Limits`, `DatabaseRoot`, `Indexes`, `Allocation`, `ObjectReads` (every read of stored objects), `TransactionReads` (a transaction's remembered reads), `IndexWalks`, `PropertyTree` and its `PropertyTreeRootManager`, and the type registration: `AmoebaGraphTypes` (the `AspenTypeProvider`) and `StaticTypeRegistry` |
 | `impl/records` | The persisted records and their encoding |
-| `impl/plan` | Transaction planning |
-| `impl/commit` | Committing a planned transaction to Aspen |
+| `impl/plan` | The pure planners: `PropertyPlanner`, `EdgeListPlanner`, `ReservedPointer` |
+| `impl/commit` | Committing a transaction to Aspen: `CommitLoop`, `CommitAttempt`, `AttemptPlanner` (reads and plans an attempt with the pure planners), `Operation`, `ReadSet`/`ReadValidation`, `IndexStaging`, `Recognition` |
 | `cmdline` | The command line program |
 | `error` | The errors the database reports |
 

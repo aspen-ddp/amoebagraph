@@ -1,7 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.cmdline
 
 import io.github.aspen_ddp.amoebagraph.GraphDatabase
-import io.github.aspen_ddp.amoebagraph.impl.StaticTypeRegistry
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
 import io.github.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport.{awaitAndReport, configureLogging, list_entries}
@@ -61,7 +60,7 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
   def create_database(session: ClientSession, args: AmoebagraphArgs): Int =
     configureLogging()
 
-    val (client, network, _) = createAspenClient(session, userTypeFactories = StaticTypeRegistry.factories)
+    val (client, network, _) = createAspenClient(session, userTypeFactories = GraphDatabase.typeFactories)
 
     network.startIoThread(client)
 

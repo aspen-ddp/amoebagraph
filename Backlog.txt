@@ -68,6 +68,10 @@ Changing a database's limits after creation
   - Planners decide from the state they read, so raising a limit only changes future decisions. Lowering one leaves
     existing objects above it: planners must then accept a record over the new limit and only refuse growth.
   - Changing an allocator affects only objects allocated afterwards; existing ones stay where they are.
+  - GraphDatabase.load re-runs Limits.from against the allocators as they are now, so an allocator whose limits
+    shrank since creation (a pool's slice size lowered) makes load fail InvalidConfig, or caps the index node size
+    below what existing nodes hold. Decide whether load keeps the stored limits, refuses, or plans with the lower
+    ones as above.
   - The configuration lives in the database root object. A change is a write of it at its revision; running
     processes must notice (re-read on a timer, or Aspen gossip as AmoebaFS's SettingsGossip does, with an expiry).
 
@@ -80,3 +84,51 @@ An index into overflow lists
     move between nodes except when a node is unlinked, so the hint is usually right; on a miss, scan as today.
   - Alternative: a per-vertex KeyValue TKVL from edge id to overflow node, written with every edge insert. Costs one
     more object write per insert.
+
+Cheaper whole-graph edge walks
+  IndexWalks.edges and edgesWithLabel (impl)
+  Each edge the edge index or a label tree names is read through its outgoing vertex: the vertex, then its outgoing
+  overflow list as far as the node holding the copy. A walk of every edge therefore costs O(degree x out-vertex size)
+  per vertex, reading a high-degree vertex's list once per edge in it.
+  Notes:
+  - Walking the vertex index instead, and each vertex's outgoing copies in turn, reads every list once. It yields edges
+    in vertex order rather than edge id order, which the walks do not promise to keep.
+  - A label walk could do the same by grouping its entries by the outgoing vertex pointer they hold, at the cost of
+    holding a group in memory.
+
+Removal bounded by bytes, not objects
+  GraphTransaction.removeVertex, CommitAttempt.MaxObjectsPerRemoval, AttemptPlanner.removalSize (impl/commit)
+  The removal limit counts objects touched (1000). Each neighbour holding a copy is rewritten whole, up to the 10 MiB
+  object limit, so a removal under the limit can still build a transaction of gigabytes. A store drops a prepare too
+  large for it, which the client sees as TransactionOutcomeUnknown, and every attempt repeats it.
+  Notes:
+  - Sum the bytes the plan writes (rewritten vertices and nodes, index batches) and refuse above a byte budget as
+    VertexTooLargeToDelete, alongside the object count.
+  - Find the size Aspen's stores accept for one prepare (a message size limit) and set the budget well under it.
+  - Durable removal (above) removes the need for one large transaction altogether.
+
+A multi-node initial property tree
+  PropertyTree.newHost (impl), CommitAttempt.stageProperties
+  A vertex or edge whose properties move to a tree writes them all into a single initial node (Aspen's Root.create),
+  which may be over propertyTreeNodeSize: later inserts split it, but the first write of a large property set makes one
+  oversized node, possibly over the node allocator's object limit.
+  Notes:
+  - Build the initial tier-0 list as a chain of nodes each within the node size, as an allocateChain-like helper would
+    (allocate, write, link each to the next, all in the creating transaction), and a root over them.
+  - Aspen may be the right place for such a builder (Root.create taking a node size); check its tkvl package first.
+
+Concurrent creation of one database name
+  GraphDatabase.create
+  Two processes creating a database under the same name at once both pass the name check; the registry insert of the
+  loser fails at commit, and create reports Aspen's raw error rather than DatabaseNameInUse.
+  Notes:
+  - Map the losing commit's failure (an abort on the registry key) to DatabaseNameInUse after re-reading the registry:
+    the name now held by another UUID.
+  - Check what becomes of the losing transaction's allocations (the index hosts and the root object) once it aborts.
+
+Allocator name resolution in Aspen's toolkit
+  cmdline/CreateCommand.allocatorId
+  Resolving an allocator by storage pool or allocation group name or UUID was copied from AmoebaFS's command line. It
+  belongs in Aspen's cmdline toolkit (CommandSupport or ClientSession), so every program resolves names the same way.
+  Notes:
+  - Aspen's cmdline toolkit is unstable; move it there in an Aspen change, then use it here and in AmoebaFS.

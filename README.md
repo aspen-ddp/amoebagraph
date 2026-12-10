@@ -13,6 +13,88 @@ any Aspen change), then:
 
 The design is in `docs/superpowers/specs/2026-12-09-amoebagraph-foundation-design.md`; open work is in `Backlog.txt`.
 
+## Using the library
+
+### Registering AmoebaGraph's types
+
+Aspen decodes some of AmoebaGraph's types by UUID: the finalization actions of property tree writes carry
+AmoebaGraph's root manager. Both sides that run them must know the types:
+
+- **Clients.** Every `AspenClient` used with a database registers `GraphDatabase.typeFactories` as its
+  `userTypeFactories` (Aspen's `ClientSession.createAspenClient(session, userTypeFactories = ...)`, or the
+  `userTypeFactories` argument of `SimpleAspenClient`).
+- **Hosts.** Every Aspen host loads AmoebaGraph's jar: copy it (and any library it needs that Aspen does not include)
+  to `<host-dir>/jars/<version>/` and start the host with `aspen host <host-dir> --load-jars=<version>`. The jar names
+  its `AspenTypeProvider` in `META-INF/services`, which is how the host finds the types; see "Loading Your Types into
+  Hosts" in Aspen's `docs/UsageGuide.md`.
+
+### Creating and loading a database
+
+```scala
+import io.github.aspen_ddp.amoebagraph.{DatabaseConfig, GraphDatabase}
+
+// One allocator (a storage pool or allocation group) for the index trees and one for vertices, edges and properties
+val config = DatabaseConfig(indexAllocator = indexAllocatorId, nodeAllocator = nodeAllocatorId)
+
+val created: Future[GraphDatabase] = GraphDatabase.create(client, "social", config)
+val loaded: Future[GraphDatabase] = GraphDatabase.load(client, "social")
+val names: Future[List[String]] = GraphDatabase.list(client)
+```
+
+`create` fails `InvalidConfig` when the allocators cannot hold what the configuration asks for, and
+`DatabaseNameInUse` when the name is taken; `load` fails `NoSuchDatabase`. The configuration is fixed at creation.
+
+### Transactions
+
+Writes are buffered in a `GraphTransaction` and committed together as one Aspen transaction. Its reads see its own
+writes, and `commit` checks that everything the transaction read is still current. Ids are `GraphId`s (bytes; `TypedId`
+builds them from ints, longs, strings, UUIDs and the like), and property values are bytes.
+
+```scala
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.{Direction, TypedId}
+
+val alice = TypedId.StringId("alice").toGraphId
+val bob = TypedId.StringId("bob").toGraphId
+
+val tx = db.newTransaction()
+tx.addVertex(alice, "person", Map("name" -> ByteString.copyFromUtf8("Alice")))
+tx.addVertex(bob, "person")
+tx.addEdge(TypedId.LongId(1).toGraphId, "knows", alice, bob)
+tx.commit()   // a Future[Unit]; call it once per transaction
+
+db.foreachEdge(alice, Direction.Out)(edge => Future.successful(println(edge)))
+```
+
+The database and a transaction offer the same reads (`GraphReads`): vertices, edges and their properties by id, a
+vertex's edges by direction and label, and walks of every vertex or edge, or of those with a label.
+
+`commit` fails:
+
+- `ReadConflict` when something the transaction read changed before it committed. Nothing was committed; run the
+  transaction's logic again in a new transaction.
+- `TooManyCollisions` when every attempt collided with other transactions. Nothing was committed.
+- `CommitOutcomeUnknown` when Aspen could not tell whether an attempt committed and no later attempt settled it. The
+  transaction may have committed: check what is stored before doing its work again.
+- `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` or `VertexTooLargeToDelete` for writes the stored graph refuses.
+
+Writes over a size limit (`IdTooLarge`, `LabelTooLarge`, `PropertyKeyTooLarge`, `PropertyValueTooLarge`) fail the call
+that buffers them, at once.
+
+### Retrying conflicts
+
+`withRetries` runs a function on a new transaction and commits it, running it again on another new transaction when it
+or the commit fails `ReadConflict`, up to `maxAttempts` runs; then it fails `TooManyCollisions`. Any other failure,
+`CommitOutcomeUnknown` included, fails at once. The function must do its work through the transaction alone, as it may
+run more than once.
+
+```scala
+db.withRetries(): tx =>
+  tx.vertexProperty(alice, "visits").map: current =>
+    val n = current.fold(0)(_.toStringUtf8.toInt) + 1
+    tx.setVertexProperty(alice, "visits", ByteString.copyFromUtf8(n.toString))
+```
+
 ## Command line
 
 The `amoebagraph` program creates and lists databases. Both commands take the path of an Aspen client config file first

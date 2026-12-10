@@ -64,6 +64,42 @@ class CommitLoopSuite extends AsyncFunSuite with Matchers:
       err shouldBe a[VertexNotFound]
       s.calls.size should be(1)
 
+  /** Scripted attempts that advance a fake clock (milliseconds) by the given step as each one runs */
+  private class TimedScript(steps: (AttemptOutcome, FiniteDuration)*):
+    private var remaining = steps.toList
+    private var clock = 0L
+    var starts: Vector[Long] = Vector()
+
+    def now(): Long = synchronized(clock)
+
+    def attempt(mayHaveCommitted: Boolean): Future[AttemptOutcome] = synchronized:
+      starts :+= clock
+      val (outcome, step) = remaining.head
+      remaining = remaining.tail
+      clock += step.toMillis
+      Future.successful(outcome)
+
+  private def secs(n: Int): FiniteDuration = Duration(n, "seconds")
+
+  test("stops retrying past the deadline after an unknown outcome"):
+    // 50 s per attempt: attempts start at t0, t0 + 50 s and t0 + 100 s; a 4th would start at t0 + 150 s
+    val s = TimedScript((AttemptOutcome.Unknown +: Seq.fill(9)(AttemptOutcome.Collision)).map(_ -> secs(50))*)
+    CommitLoop.run(10, noDelay, s.attempt, now = s.now).failed.map: err =>
+      err shouldBe a[CommitOutcomeUnknown]
+      s.starts.size should be(3)
+
+  test("collisions alone have no deadline"):
+    val s = TimedScript((Seq.fill(4)(AttemptOutcome.Collision) :+ AttemptOutcome.Committed).map(_ -> secs(600))*)
+    CommitLoop.run(10, noDelay, s.attempt, now = s.now).map: _ =>
+      s.starts.size should be(5)
+
+  test("the deadline counts from the first unknown attempt's start"):
+    val s = TimedScript(
+      AttemptOutcome.Collision -> secs(600), AttemptOutcome.Collision -> secs(600),
+      AttemptOutcome.Unknown -> secs(30), AttemptOutcome.Committed -> secs(30))
+    CommitLoop.run(10, noDelay, s.attempt, now = s.now).map: _ =>
+      s.starts.size should be(4)
+
   test("the default backoff stays within its window and under one second"):
     for attempt <- 1 to 20 do
       val d = CommitLoop.defaultBackoff(attempt).toMillis

@@ -112,8 +112,9 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     *  - `ReadConflict` when something the transaction read changed: nothing was committed, and the transaction's logic
     *    can run again in a new transaction (`GraphDatabase.withRetries` does);
     *  - `TooManyCollisions` when every attempt collided with other transactions: nothing was committed;
-    *  - `CommitOutcomeUnknown` when an attempt's outcome was unknown and no later attempt settled it: the transaction
-    *    may have committed;
+    *  - `CommitOutcomeUnknown` when an attempt's outcome was unknown and no later attempt settled it, within
+    *    `CommitLoop.UnknownOutcomeDeadline` (2 minutes) of the first unknown attempt's start: the transaction may have
+    *    committed;
     *  - the domain errors of its writes: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound` and `TransactionTooLarge`
     *    (it would stage more than `DatabaseConfig.maxTransactionBytes`, even with every vertex it removes removed
     *    durably); nothing was committed;

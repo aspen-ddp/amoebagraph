@@ -24,32 +24,52 @@ object CommitLoop:
     val window = math.min(10L << math.min(attempt, 20), MaxBackoff.toMillis)
     Duration(ThreadLocalRandom.current().nextLong(window), TimeUnit.MILLISECONDS)
 
+  /** How long after the start of the first attempt that ended `Unknown` a further attempt may still begin.
+    *
+    * An attempt of unknown outcome may yet commit, so its writes can land late. Bounding the retries bounds how long
+    * a commit can be unsettled, which lets other code treat anything older than this as settled.
+    */
+  val UnknownOutcomeDeadline: FiniteDuration = Duration(2, TimeUnit.MINUTES)
+
   /** Runs `attempt` until one commits, at most `maxAttempts` times, waiting `backoff(n)` after the n-th.
     *
     * `attempt` is given `mayHaveCommitted`, true once an earlier attempt ended `Unknown`. A `Collision` or `Unknown`
     * is retried; a failed attempt fails the loop at once. Fails `TooManyCollisions` when no attempt commits, or
     * `CommitOutcomeUnknown` when one of them may have (an attempt ended `Unknown`, the last one included).
+    *
+    * Once an attempt has ended `Unknown`, no further attempt starts `deadline` or more after the start of the first
+    * such attempt (checked after the backoff wait); the loop then fails `CommitOutcomeUnknown`. Collisions alone have
+    * no deadline. `now` is the clock in milliseconds, a parameter so tests can control it.
     */
-  def run(maxAttempts: Int, backoff: Int => FiniteDuration, attempt: Boolean => Future[AttemptOutcome])
+  def run(maxAttempts: Int, backoff: Int => FiniteDuration, attempt: Boolean => Future[AttemptOutcome],
+          deadline: FiniteDuration = UnknownOutcomeDeadline, now: () => Long = () => System.currentTimeMillis())
          (using ExecutionContext): Future[Unit] =
-    def retry(n: Int, mayHaveCommitted: Boolean): Future[Unit] =
+    // firstUnknownStart is the start time of the first attempt that ended Unknown, once there is one
+    def retry(n: Int, firstUnknownStart: Option[Long]): Future[Unit] =
       if n >= maxAttempts then
         Future.failed:
-          if mayHaveCommitted then CommitOutcomeUnknown(s"no attempt of $maxAttempts settled an unknown outcome")
+          if firstUnknownStart.isDefined then
+            CommitOutcomeUnknown(s"no attempt of $maxAttempts settled an unknown outcome")
           else TooManyCollisions(maxAttempts)
       else
-        delay(backoff(n)).flatMap(_ => loop(n + 1, mayHaveCommitted))
+        delay(backoff(n)).flatMap: _ =>
+          firstUnknownStart match
+            case Some(t0) if now() - t0 >= deadline.toMillis =>
+              Future.failed(CommitOutcomeUnknown(s"no attempt settled an unknown outcome within $deadline"))
+            case _ =>
+              loop(n + 1, firstUnknownStart)
 
-    def loop(n: Int, mayHaveCommitted: Boolean): Future[Unit] =
-      Future.delegate(attempt(mayHaveCommitted)).flatMap:
+    def loop(n: Int, firstUnknownStart: Option[Long]): Future[Unit] =
+      val start = now()
+      Future.delegate(attempt(firstUnknownStart.isDefined)).flatMap:
         case AttemptOutcome.Committed => Future.unit
-        case AttemptOutcome.Collision => retry(n, mayHaveCommitted)
-        case AttemptOutcome.Unknown => retry(n, true)
+        case AttemptOutcome.Collision => retry(n, firstUnknownStart)
+        case AttemptOutcome.Unknown => retry(n, firstUnknownStart.orElse(Some(start)))
 
     if maxAttempts < 1 then
       Future.failed(IllegalArgumentException(s"maxAttempts must be positive, not $maxAttempts"))
     else
-      loop(1, false)
+      loop(1, None)
 
   /** Completes after `d` */
   private[amoebagraph] def delay(d: FiniteDuration): Future[Unit] =

@@ -172,9 +172,9 @@ indexes. Each command takes the path of an Aspen client config file first (as `a
     amoebagraph add-user <client-config> <database> <user>
     amoebagraph remove-user <client-config> <database> <user>
     amoebagraph list-users <client-config> <database>
-    amoebagraph declare-index <client-config> [--unique] <database> <label> <key>
+    amoebagraph declare-index <client-config> [--unique] [--edge] <database> <label> <key>
     amoebagraph list-indexes <client-config> <database>
-    amoebagraph drop-index <client-config> <database> <label> <key>
+    amoebagraph drop-index <client-config> [--edge] <database> <label> <key>
 
 `<allocator>` is the name or UUID of a storage pool or allocation group. It holds the database's index trees and its
 vertex, edge and property tree nodes, unless `--index <allocator>` or `--node <allocator>` names another for either.
@@ -197,6 +197,7 @@ terminal, asking twice without echo, or from one line of standard input when the
 shell history would show. A running server sees the user within 10 seconds. `remove-user` removes one, and fails with
 exit code 1 for a name that is not a user. `list-users` prints the names, one a line, or `No users`.
 
-`declare-index` declares an index on property `<key>` of the vertices of `<label>`, and `drop-index` drops one.
-`list-indexes` prints one index a line: label, key, `unique` or `non-unique`, and state (`Building` with the vertices
+`declare-index` declares an index on property `<key>` of the vertices of `<label>`, or with `--edge` of the edges of
+`<label>`, and `drop-index` drops one (`--edge` for an edge index; a vertex and an edge index may share a label and
+key). `list-indexes` prints one index a line: its kind (`vertex` or `edge`), label, key, `unique` or `non-unique`, and state (`Building` with the vertices
 indexed so far, `Ready`, or `Failed` with the reason), separated by tabs.

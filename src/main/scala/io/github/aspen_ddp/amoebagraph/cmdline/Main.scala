@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.cmdline
 
-import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState, PropertyIndex, TombstoneCleanupSettings}
+import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState, IndexedElement, PropertyIndex, TombstoneCleanupSettings}
 import io.github.aspen_ddp.aspen.common.transaction.TransactionHorizon
 import io.github.aspen_ddp.aspen.cmdline.{ClientSession, Command, CommandLineProgram}
 import io.github.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
@@ -93,12 +93,19 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
 
   private def labelKeyArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
     List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p),
-      p.arg[String]("<label>").text("Label of the vertices indexed").action((x, c) => c.copy(label = x)),
+      p.arg[String]("<label>").text("Label of the vertices (or, with --edge, the edges) indexed").action((x, c) => c.copy(label = x)),
       p.arg[String]("<key>").text("Property key indexed").action((x, c) => c.copy(key = x)))
 
+  private def edgeOption(p: ArgParser): OptionDef[?, AmoebagraphArgs] =
+    p.opt[Unit]("edge").text("Act on an edge index (of an edge label), not a vertex index").
+      action((_, c) => c.copy(edge = true))
+
+  private def dropIndexArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
+    edgeOption(p) :: labelKeyArgs(p)
+
   private def declareIndexArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
-    p.opt[Unit]("unique").text("Allow at most one vertex of the label per value of the key").
-      action((_, c) => c.copy(unique = true)) :: labelKeyArgs(p)
+    p.opt[Unit]("unique").text("Allow at most one vertex (or edge) of the label per value of the key").
+      action((_, c) => c.copy(unique = true)) :: edgeOption(p) :: labelKeyArgs(p)
 
   private def listIndexesArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
     List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p))
@@ -113,11 +120,11 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
       c => add_user(c.session, c)),
     Command("remove-user", "Removes a user from a database", removeUserArgs, c => remove_user(c.session, c)),
     Command("list-users", "Lists the users of a database", listUsersArgs, c => list_users(c.session, c)),
-    Command("declare-index", "Declares a property index, built in the background", declareIndexArgs,
+    Command("declare-index", "Declares a vertex property index, or with --edge an edge one, built in the background", declareIndexArgs,
       c => declare_index(c.session, c)),
-    Command("list-indexes", "Lists the property indexes of a database, with their states", listIndexesArgs,
+    Command("list-indexes", "Lists the property indexes of a database, with their kinds and states", listIndexesArgs,
       c => list_indexes(c.session, c)),
-    Command("drop-index", "Drops a property index", labelKeyArgs, c => drop_index(c.session, c)),
+    Command("drop-index", "Drops a property index", dropIndexArgs, c => drop_index(c.session, c)),
   )
 
   def create_database(session: ClientSession, args: AmoebagraphArgs): Int =
@@ -199,24 +206,30 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
         if names.isEmpty then println("No users") else names.foreach(println)
       case Failure(err) => println(s"Error: ${err.getMessage}")
 
+  private def element(args: AmoebagraphArgs): IndexedElement =
+    if args.edge then IndexedElement.Edge else IndexedElement.Vertex
+
   def declare_index(session: ClientSession, args: AmoebagraphArgs): Int =
-    awaitAndReport(withDatabase(session, args)(_.declareIndex(args.label, args.key, args.unique))):
+    awaitAndReport(withDatabase(session, args)(_.declareIndex(args.label, args.key, args.unique, element(args)))):
       case Success(_) => ()
       case Failure(err) => println(s"Error: ${err.getMessage}")
 
   def drop_index(session: ClientSession, args: AmoebagraphArgs): Int =
-    awaitAndReport(withDatabase(session, args)(_.dropIndex(args.label, args.key))):
+    awaitAndReport(withDatabase(session, args)(_.dropIndex(args.label, args.key, element(args)))):
       case Success(_) => ()
       case Failure(err) => println(s"Error: ${err.getMessage}")
 
-  /** An index as `list-indexes` prints it: label, key, uniqueness and state, separated by tabs */
+  /** An index as `list-indexes` prints it: kind (`vertex` or `edge`), label, key, uniqueness and state, separated by tabs */
   def indexLine(index: PropertyIndex): String =
     val state = index.state match
       case IndexState.Building => s"Building (${index.indexed.getOrElse(0L)} indexed)"
       case IndexState.Ready => "Ready"
       case IndexState.Failed(reason) => s"Failed: $reason"
     val uniqueness = if index.unique then "unique" else "non-unique"
-    s"${index.label}\t${index.key}\t$uniqueness\t$state"
+    val kind = index.element match
+      case IndexedElement.Vertex => "vertex"
+      case IndexedElement.Edge => "edge"
+    s"$kind\t${index.label}\t${index.key}\t$uniqueness\t$state"
 
   def list_indexes(session: ClientSession, args: AmoebagraphArgs): Int =
     awaitAndReport(withDatabase(session, args)(_.listIndexes())):

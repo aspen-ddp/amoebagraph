@@ -10,6 +10,7 @@ import scala.concurrent.duration.*
   * @param user the user `add-user` and `remove-user` act on
   * @param label the label `declare-index` and `drop-index` act on
   * @param key the property key `declare-index` and `drop-index` act on
+  * @param edge whether `declare-index` and `drop-index` act on an edge index, not a vertex index
   * @param unique whether `declare-index` declares a unique index
   * @param minAge the youngest a tombstone may be for `sweep-tombstones` to delete it
   */
@@ -19,6 +20,7 @@ case class AmoebagraphArgs(mode: String = "",
                            user: String = "",
                            label: String = "",
                            key: String = "",
+                           edge: Boolean = false,
                            unique: Boolean = false,
                            allocator: String = "",
                            indexAllocator: Option[String] = None,

@@ -24,6 +24,10 @@ class MainSuite extends CommandLineProgramTests:
     plain.unique shouldBe false
     parseClientCommand(Main, "declare-index", "--unique", "g", "Person", "email")
       .getOrElse(fail("--unique did not parse")).unique shouldBe true
+    plain.edge shouldBe false
+    val edge = parseClientCommand(Main, "declare-index", "--edge", "--unique", "g", "KNOWS", "since")
+      .getOrElse(fail("--edge did not parse"))
+    (edge.edge, edge.unique, edge.label, edge.key) shouldBe (true, true, "KNOWS", "since")
     parseClientCommand(Main, "declare-index", "g", "Person").isEmpty shouldBe true
     parseClientCommand(Main, "declare-index", "g", "Person", "email", "x").isEmpty shouldBe true
 
@@ -31,6 +35,9 @@ class MainSuite extends CommandLineProgramTests:
     val parsed = parseClientCommand(Main, "drop-index", "g", "Person", "email")
       .getOrElse(fail("drop-index did not parse"))
     (parsed.name, parsed.label, parsed.key) shouldBe ("g", "Person", "email")
+    parsed.edge shouldBe false
+    parseClientCommand(Main, "drop-index", "--edge", "g", "KNOWS", "since")
+      .getOrElse(fail("--edge did not parse")).edge shouldBe true
     parseClientCommand(Main, "drop-index", "g", "Person").isEmpty shouldBe true
     parseClientCommand(Main, "drop-index", "--unique", "g", "Person", "email").isEmpty shouldBe true
 
@@ -38,15 +45,17 @@ class MainSuite extends CommandLineProgramTests:
     parseClientCommand(Main, "list-indexes", "g").getOrElse(fail("list-indexes did not parse")).name shouldBe "g"
     parseClientCommand(Main, "list-indexes").isEmpty shouldBe true
 
-  test("an index is listed as label, key, uniqueness and state, tab separated"):
+  test("an index is listed as kind, label, key, uniqueness and state, tab separated"):
     Main.indexLine(PropertyIndex(IndexedElement.Vertex, "Person", "email", true, IndexState.Ready, None)) shouldBe
-      "Person\temail\tunique\tReady"
+      "vertex\tPerson\temail\tunique\tReady"
+    Main.indexLine(PropertyIndex(IndexedElement.Edge, "KNOWS", "since", false, IndexState.Ready, None)) shouldBe
+      "edge\tKNOWS\tsince\tnon-unique\tReady"
     Main.indexLine(PropertyIndex(IndexedElement.Vertex, "Päge", "ключ", false, IndexState.Building, Some(42L))) shouldBe
-      "Päge\tключ\tnon-unique\tBuilding (42 indexed)"
-    Main.indexLine(PropertyIndex(IndexedElement.Vertex, "A", "b", false, IndexState.Building, None)) shouldBe
-      "A\tb\tnon-unique\tBuilding (0 indexed)"
+      "vertex\tPäge\tключ\tnon-unique\tBuilding (42 indexed)"
+    Main.indexLine(PropertyIndex(IndexedElement.Edge, "A", "b", false, IndexState.Building, None)) shouldBe
+      "edge\tA\tb\tnon-unique\tBuilding (0 indexed)"
     Main.indexLine(PropertyIndex(IndexedElement.Vertex, "A", "b", false, IndexState.Failed("duplicate value"), None)) shouldBe
-      "A\tb\tnon-unique\tFailed: duplicate value"
+      "vertex\tA\tb\tnon-unique\tFailed: duplicate value"
 
   test("add-user and remove-user take a database and a user, and no password"):
     for command <- List("add-user", "remove-user") do

@@ -6,7 +6,7 @@ import io.github.aspen_ddp.amoebagraph.impl.{LabelHost, ReadEdge, ReadIndexEntry
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{PropertyPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, StoredValue}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRefcount}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRefcount, ObjectRevision}
 
 import scala.util.control.NoStackTrace
 
@@ -144,13 +144,18 @@ final case class IndexChange(definition: IndexDefinition, label: String, id: Gra
   *                changes, as read; the commit guards each at its revision as read, or absent
   * @param indexChanges each vertex's change in each index of its label that commits maintain (Building or Ready),
   *                     only those whose old and new values differ
+  * @param vertexIndexGuards the revision of the vertex index key, as read, of each vertex that exists, is not removed
+  *                          and has index changes: the commit guards it there, shared, so a durable removal of the
+  *                          vertex, which tombstones the key and writes nothing else a property change writes,
+  *                          collides with the change rather than leave an entry of a removed vertex
   */
 final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePlan],
                              vertexLabelHosts: Map[String, Option[LabelHost]],
                              edgeLabelHosts: Map[String, Option[LabelHost]],
                              register: Option[RemovalRegister] = None,
                              catalog: Map[String, LabelIndexes] = Map(),
-                             indexChanges: Vector[IndexChange] = Vector()):
+                             indexChanges: Vector[IndexChange] = Vector(),
+                             vertexIndexGuards: Map[GraphId, ObjectRevision] = Map()):
   /** Whether any object that exists is written. Exact: the commit's pin depends on it */
   def writesExisting: Boolean = vertices.exists(_.writesExisting) || edges.exists(_.writesExisting)
 

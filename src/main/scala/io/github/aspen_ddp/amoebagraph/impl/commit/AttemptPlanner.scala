@@ -7,7 +7,7 @@ import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, ReadEdge, Rea
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
-import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
@@ -129,8 +129,10 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
               IndexCatalog.read(db.client, db.indexCatalog, label).map(label -> _)).map(_.toMap)
             indexChanges <- Future.sequence(vertices.map(v => indexChanges(v, catalog))).map(_.flatten)
             _ <- Future.fromTry(Try(checkIndexedValues(indexChanges)))
+            vertexIndexGuards <- vertexIndexGuards(vertices, indexChanges)
           yield
-            AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register, catalog, indexChanges)
+            AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register, catalog, indexChanges,
+              vertexIndexGuards)
     yield
       plan
 
@@ -431,6 +433,23 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
         val now = v.change.properties(d.propertyKey)
         Option.when(old != now)(IndexChange(d, label, id, old, now))
     removed.map(_ ++ created ++ changed)
+
+  /** The vertex index key's revision as read of each vertex that exists, is not removed, and has index changes
+    * (`AttemptPlan.vertexIndexGuards`). A vertex read through the vertex index has it already; one `readEdges` read
+    * through an edge has its key read now, and a key that no longer holds the vertex as read is a collision
+    */
+  private def vertexIndexGuards(vertices: Vector[VertexPlan],
+                                changes: Vector[IndexChange]): Future[Map[GraphId, ObjectRevision]] =
+    val changed = changes.map(_.id).toSet
+    Future.sequence(vertices.filter(v => changed(v.change.id)).flatMap(v => v.existing.map(v -> _)).map: (v, rv) =>
+      val id = v.change.id
+      v.index match
+        case Some(read) => Future.successful(id -> read.revision)
+        case None =>
+          reads.indexEntry(IndexKind.Vertex, id).flatMap:
+            case Some(read) if read.entry.live.exists(_.id == rv.pointer.id) => Future.successful(id -> read.revision)
+            case _ => Future.failed(Collided("the vertex index changed after the vertex was read"))
+    ).map(_.toMap)
 
   /** Refuses a new indexed value over `indexedValueLimit`: no retry can commit it */
   private def checkIndexedValues(changes: Vector[IndexChange]): Unit =

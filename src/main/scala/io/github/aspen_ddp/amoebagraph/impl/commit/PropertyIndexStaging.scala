@@ -22,9 +22,10 @@ import scala.concurrent.{ExecutionContext, Future}
   *
   * Each index tree gets one batch. A non-unique index deletes the key of the old value (no requirement: the key holds
   * the vertex's id, and the vertex's property changes are serialised by the object holding the property, written at
-  * its revision as read) and inserts that of the new value, its entry the vertex's pointer and creating token. A
-  * vertex removed and created again under one label with one value deletes nothing: the insert overwrites its entry.
-  * Unique indexes are staged as non-unique ones for now. An index tree is created with its first node, so a batch
+  * its revision as read; a durable removal, which writes neither, is met by the shared guard of the vertex's key in
+  * the vertex index, `AttemptPlan.vertexIndexGuards`) and inserts that of the new value, its entry the vertex's
+  * pointer and creating token. A vertex removed and created again under one label with one value deletes nothing:
+  * the insert overwrites its entry. Unique indexes are staged as non-unique ones for now. An index tree is created with its first node, so a batch
   * never rewrites the tree's host.
   */
 private[commit] class PropertyIndexStaging(db: GraphDatabase, bytes: StagedBytes):

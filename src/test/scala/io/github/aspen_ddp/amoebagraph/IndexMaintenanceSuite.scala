@@ -1,9 +1,9 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.IndexedValueTooLarge
+import io.github.aspen_ddp.amoebagraph.error.{IndexedValueTooLarge, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexKeys, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexKeys, IndexTrees}
 import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, PropertySet, RecordCodec}
 import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectRevision}
 
@@ -65,6 +65,13 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       nodeReads <- Future.sequence(nodes.keys.toVector.sortBy(_.id.toString).map(client.read(_)))
     yield
       hostRead.revision +: nodeReads.map(_.revision)
+
+  /** Removes the vertex durably, the cleanup task held: no task runner runs it */
+  private def removeDurably(db: GraphDatabase, name: String)(using ExecutionContext): Future[Unit] =
+    new CommitAttempt(db, Vector(Operation.RemoveVertex(id(name))), UUID.randomUUID(), false,
+      maxObjectsPerRemoval = 0).run().flatMap: outcome =>
+        outcome shouldBe AttemptOutcome.Committed
+        waitForTransactionsToComplete()
 
   // ---- Tests ----
 
@@ -291,3 +298,73 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
     yield
       attempts.get shouldBe 1
       edge shouldBe Some(Edge(id("e"), "knows", id("a"), id("b")))
+
+  atest("a property set planned before a durable removal of its vertex commits collides, and its retry finds the " +
+    "vertex removed"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    for
+      db <- indexed()
+      _ <- commit(db)(_.addVertex(id("a"), "person", Map("email" -> bytes("a@x"))))
+      tx = db.newTransaction()
+      err <- commitRacing(db, tx, Vector(Operation.SetVertexProperty(id("a"), "email", bytes("a@y"))), attempts)(
+        removeDurably(db, "a")).failed
+      _ <- waitForTransactionsToComplete()
+      found <- entries(db)
+    yield
+      err shouldBe a[VertexNotFound]
+      attempts.get shouldBe 2
+      found shouldBe Set()
+
+  atest("a build step that read a vertex before its durable removal committed aborts, and its retry indexes " +
+    "nothing for it"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x")))
+        tx.addVertex(id("b"), "person", Map("email" -> bytes("b@x")))
+      _ <- db.declareIndex("person", "email")
+      d <- definition(db, "person", "email")
+      // The first step takes the label's tree; the next reads both vertices, and a is removed before it commits
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit,
+        () => removeDurably(db, "a")).failed
+      _ <- {
+        def loop(): Future[Unit] = IndexBuild.step(db, "person", "email", d.uuid, 100).flatMap:
+          case BuildOutcome.Finished => Future.unit
+          case BuildOutcome.Continue => loop()
+        loop()
+      }
+      listed <- db.listIndexes()
+      found <- entries(db)
+    yield
+      IndexBuildTask.isRace(raced) shouldBe true
+      listed.map(_.state) shouldBe Vector(IndexState.Ready)
+      found shouldBe Set(("b@x", "b"))
+
+  atest("two setters of different indexed properties of one vertex both commit at their first attempt"):
+    given ExecutionContext = executionContext
+    for
+      db <- indexed(smallLimits)
+      _ <- db.declareIndex("person", "phone")
+      _ <- withTaskRunner(awaitState(db, "person", "phone", IndexState.Ready, _))
+      // The fillers sort between email and phone, so the two keys are in different nodes of the property tree
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x"), "phone" -> bytes("1")))
+        (0 until 20).foreach(n => tx.setVertexProperty(id("a"), f"f$n%02d", filled(400, n)))
+      inTree <- db.reads.vertex(id("a"))
+      (attempts, together) <- commitTogether(db, Vector(
+        db.newTransaction() -> Vector(Operation.SetVertexProperty(id("a"), "email", bytes("a@y"))),
+        db.newTransaction() -> Vector(Operation.SetVertexProperty(id("a"), "phone", bytes("2")))))
+      _ <- waitForTransactionsToComplete()
+      emails <- entries(db)
+      email <- db.vertexProperty(id("a"), "email")
+      phone <- db.vertexProperty(id("a"), "phone")
+    yield
+      inTree.get.record.properties shouldBe a[PropertySet.Tree]
+      attempts shouldBe Vector(1, 1)
+      together shouldBe true
+      emails shouldBe Set(("a@y", "a"))
+      email shouldBe Some(bytes("a@y"))
+      phone shouldBe Some(bytes("2"))

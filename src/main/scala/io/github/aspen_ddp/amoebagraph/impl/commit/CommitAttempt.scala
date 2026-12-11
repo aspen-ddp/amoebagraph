@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, IndexedValueTooLarge, ReadConflict, TooManyRemovalsInProgress, TransactionTooLarge, VertexNotFound}
-import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, PropertyTree, ReadIndexEntry, ReadNode, RemovalEntry, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, ObjectReads, PropertyTree, ReadIndexEntry, ReadNode, RemovalEntry, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, LabelEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
@@ -307,7 +307,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       _ <- indexes.stageIdIndex(IndexKind.Vertex, plan.vertices.filter(_.writesIndex).map: v =>
         indexWrite(v.change.id, v.index,
           if v.change.created.isDefined then IndexEntry.Live(pointers(v.change.id), token)
-          else IndexEntry.Removed(token)))
+          else IndexEntry.Removed(token)),
+        plan.vertexIndexGuards.toList.map((id, revision) => ObjectReads.idKey(id) -> revision))
       _ <- indexes.stageIdIndex(IndexKind.Edge, plan.edges.filter(_.writesIndex).map: e =>
         indexWrite(e.change.id, e.index,
           e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId), token))))

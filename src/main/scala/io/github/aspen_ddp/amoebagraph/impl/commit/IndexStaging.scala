@@ -42,17 +42,19 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
 
   /** Writes ids' entries in the vertex or edge index: a new id's under `DoesNotExist`, an id whose key the attempt
     * read (live or tombstone) at the key's revision as read. An id taken since it was read fails `IdAlreadyInUse`; a
-    * key otherwise changed since, a new id's key made a tombstone included, is a collision
+    * key otherwise changed since, a new id's key made a tombstone included, is a collision, as is a key of `guards`,
+    * guarded shared at its revision, changed since
     */
-  def stageIdIndex(kind: IndexKind, writes: Vector[IndexWrite])(using Transaction): Future[Unit] =
+  def stageIdIndex(kind: IndexKind, writes: Vector[IndexWrite], guards: List[(Key, ObjectRevision)] = Nil)
+                  (using Transaction): Future[Unit] =
     val ref = IndexRef.Index(kind)
-    if writes.isEmpty && !validation.trees.contains(ref) then
+    if writes.isEmpty && guards.isEmpty && !validation.trees.contains(ref) then
       Future.unit
     else
       val inserts = writes.toList.map: w =>
         TKVLInsert(ObjectReads.idKey(w.id), Value(RecordCodec.encode(w.entry)),
           requireDoesNotExist = w.revision.isEmpty, requiredRevision = w.revision)
-      db.indexes.tree(kind).flatMap(batch(ref, _, inserts, Nil)).recoverWith:
+      db.indexes.tree(kind).flatMap(batch(ref, _, inserts, Nil, guards)).recoverWith:
         case e: KeyAlreadyExists =>
           // The key was absent when read. A live entry now is another transaction's id; a tombstone, an id created
           // and removed since, which the next attempt overwrites at its revision

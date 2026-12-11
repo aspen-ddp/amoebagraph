@@ -37,46 +37,6 @@ class ConcurrencySuite extends GraphTestSuite:
   private def revision(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[ObjectRevision] =
     db.reads.vertex(v).map(_.get.state.revision)
 
-  /** Commits each transaction's operations with the commit loop, all at once. Every first attempt waits, staged and
-    * validated, until all of them are, so they commit together, and their Accepts are held (`AcceptHold`) until every
-    * first attempt has settled. Later attempts neither wait nor find anything held.
-    *
-    * Yields each commit's attempt count, and whether every first attempt settled while the Accepts were held: false
-    * when a commit had to wait for another to finish
-    */
-  private def commitTogether(db: GraphDatabase, commits: Vector[(GraphTransaction, Vector[Operation])])
-                            (using ExecutionContext): Future[(Vector[Int], Boolean)] =
-    val hold = AcceptHold()
-    val staged = AtomicInteger()
-    val allStaged = Promise[Unit]()
-    val settled = AtomicInteger()
-    val together = AtomicBoolean(false)
-    def arrive(): Unit =
-      if staged.incrementAndGet() == commits.size then
-        hold.start()
-        allStaged.success(())
-    val loops = commits.map: (tx, ops) =>
-      val attempts = AtomicInteger()
-      CommitLoop.run(10, _ => Duration.Zero, may =>
-        val first = attempts.incrementAndGet() == 1
-        val reached = AtomicBoolean(false)
-        val barrier = () =>
-          if first then
-            reached.set(true)
-            arrive()
-            allStaged.future
-          else Future.unit
-        val attempt = new CommitAttempt(db, ops, tx.token, may.isDefined, readSet = tx.readSet,
-          beforeCommit = barrier).run()
-        if first then
-          attempt.onComplete: _ =>
-            // A first attempt that failed before the barrier still counts, so the others do not wait for it forever
-            if !reached.get then arrive()
-            if settled.incrementAndGet() == commits.size then together.set(hold.release())
-        attempt)
-      .map(_ => attempts.get)
-    Future.sequence(loops).map(_ -> together.get)
-
   atest("concurrent commits adding vertices to one existing label all commit at their first attempt"):
     given ExecutionContext = executionContext
     for

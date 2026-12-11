@@ -10,6 +10,8 @@ import scala.concurrent.{ExecutionContext, Future}
 /** Committed lookups of edge indexes. Each test creates its edges first, then declares and builds the index */
 class EdgeIndexLookupSuite extends SystemTaskSuite:
 
+  private given GraphTestSuite = this
+
   private val Kind = IndexedElement.Edge
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
@@ -127,12 +129,23 @@ class EdgeIndexLookupSuite extends SystemTaskSuite:
       _ <- waitForTransactionsToComplete()
       exactAfter <- exact(db, "t", bytes("v"))
       rangeAfter <- range(db, "t", None, None)
+      // Both cleanups run: the entries are deleted
+      register <- db.reads.removals()
+      _ <- register.entries.values.foldLeft(Future.successful(0)): (done, e) =>
+        done.flatMap(_ => RemovalTestSupport.cleanUp(db, e.vertex, e.token))
+      exactCleaned <- exact(db, "t", bytes("v"))
+      rangeCleaned <- range(db, "t", None, None)
+      entries <- edgeIndexEntries(db, "t", "k")
     yield
       before.map(_.id) shouldBe Vector(id("e1"), id("e2"), id("e3"))
       o1 shouldBe AttemptOutcome.Committed
       o2 shouldBe AttemptOutcome.Committed
       exactAfter shouldBe Vector(Edge(id("e3"), "t", id("x"), id("y")))
       rangeAfter shouldBe Vector("e3")
+      register.entries.size shouldBe 2
+      exactCleaned shouldBe Vector(Edge(id("e3"), "t", id("x"), id("y")))
+      rangeCleaned shouldBe Vector("e3")
+      entries.values.map(_.id).toSet shouldBe Set(id("e3"))
 
   atest("an edge lookup and a vertex lookup of one label name are separate"):
     given ExecutionContext = executionContext

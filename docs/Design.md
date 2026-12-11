@@ -198,9 +198,17 @@ all the vertices the commit removes durably. The task id comes from the token an
 retry after an unknown outcome never enrolls twice. Hosts run the task (`VertexCleanupTask`): in budgeted batches it
 removes each edge's copy from the neighbour, the edge's entries and tree, then rewrites the vertex so its lists record
 the progress. An entry is removed only while it holds the creating token of the vertex's copy: an id used again for a
-new edge meanwhile keeps that edge's entries. A neighbour is read only as far as the node holding its copy, and a
-neighbour itself being removed durably is not read at all: its own task deletes its copy. The last batch deletes the
-vertex's objects and its register entry. Every batch writes the vertex, and each neighbour object it changes, at their
+new edge meanwhile keeps that edge's entries. The edge's entries include those of the property indexes of its label
+that commits maintain: a batch reads the edge catalog key of each label among the copies it may take (one read of the
+catalog) and guards that of each label it takes, shared, at its revision as read or absent, so a definition change
+makes it race. For each such index it reads the key of the edge's value (from the vertex's copy, or the property tree
+it reads whole to delete) and deletes it at its revision as read when the entry names the edge (id and creating
+token); any other key it read is guarded as read, absent or at its revision, as a commit binds an old value's key,
+so a build step entering the edge after the batch's read fails the batch. A unique value a commit claimed from the
+dangling edge meanwhile names another edge, and stays. The deletes and guards count in the batch's byte estimate.
+A neighbour is read only as far as the node holding its copy, and a neighbour itself being removed durably is not read
+at all: its own task deletes its copy. The last batch deletes the vertex's objects and its register entry.
+Every batch writes the vertex, and each neighbour object it changes, at their
 revisions as read, so two runners cannot double-apply. What it only reads of a neighbour is not locked, so changes to a
 busy neighbour abort it only when they touch an object it writes: the node holding the copy, or a node it unlinks and
 that node's predecessor. A batch that races halves its budget, down to one edge, and grows back after a success.
@@ -414,9 +422,9 @@ The commit then stages, beside its other writes:
   whichever commits first: the removal's lock fails if the change committed first, the change's id-key guard fails
   if the removal did. An inline removal needs no locks: it deletes the objects the values were read from, at their
   revisions as read. A durable removal plans no change of its edges' entries: those edges dangle, hidden from
-  lookups, and their entries are left to the cleanup task (open work of the edge property indexes plan: it does not
-  delete them yet). The edges the operations name, which the commit removes
-  inline beside the durable removal, have their entries deleted in the commit, as it tombstones their id-index keys.
+  lookups, and the cleanup task deletes their entries with their other entries ("Removing a vertex"). The edges the
+  operations name, which the commit removes inline beside the durable removal, have their entries deleted in the
+  commit, as it tombstones their id-index keys.
 
 A replay after an unknown outcome reads afresh and computes the same deletes and inserts, which are idempotent, but for
 a unique insert, below.
@@ -529,9 +537,11 @@ node it leaves. It guards each edge's id-index key at its revision as read, shar
 updates the `build` key, its pin. In a unique index a key held by a dangling edge is overwritten at its revision as
 read, as a commit claims it; a key held by a live edge that, read afresh with the register read afresh, holds the value
 fails the index. Commits maintain edge indexes, unique ones included, while they build (above, "Commits"), so an
-entry the build meets names an edge that holds its value or one that dangles, and a step does not keep racing on it;
-but for an entry of an edge whose vertex's cleanup has ended, which that cleanup does not delete yet (open work of the
-edge property indexes plan, above).
+entry the build meets names an edge that holds its value or one that dangles, and a step does not keep racing on it.
+A step racing a durable cleanup of an edge it enters never leaves the edge's entry behind: a cleanup batch committing
+inside the step's window tombstones the edge's id-index key (and rewrites the object holding its out copy), so the
+step fails; a step committing inside the batch's window writes a key the batch bound as read, so the batch fails and
+its next run deletes the entry; a step committing before the batch reads is read and deleted.
 
 `listIndexes()` yields each definition's element kind, label, key, unique flag and state, vertex indexes first, and for
 a `Building` index the vertices or edges indexed so far, read from its host (none if the host was deleted under the

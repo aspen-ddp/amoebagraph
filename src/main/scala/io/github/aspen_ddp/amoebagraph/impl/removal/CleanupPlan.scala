@@ -3,11 +3,12 @@ package io.github.aspen_ddp.amoebagraph.impl.removal
 import io.github.aspen_ddp.amoebagraph.{Direction, GraphId}
 import io.github.aspen_ddp.amoebagraph.impl.{Limits, ObjectReads, ReadIndexEntry, ReadNode, ReadVertex}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{OwnedObjects, StagedBytes}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, LabelEntry}
+import io.github.aspen_ddp.amoebagraph.impl.index.{HeldEntry, IndexDefinition}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, LabelEntry, PropertySet, StoredValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectId, ObjectRevision}
 
 /** What a `CleanupBatch` reads and decides before it stages anything, and its estimate of the bytes it writes */
-private[removal] object CleanupPlan:
+private[amoebagraph] object CleanupPlan:
 
   /** Where a batch takes V's copies from */
   enum Place:
@@ -34,15 +35,36 @@ private[removal] object CleanupPlan:
   /** An edge's entry in its label's tree as read: the tree's host, the key, the entry and its revision */
   final case class LabelRead(host: KeyValueObjectPointer, key: Key, entry: LabelEntry, revision: ObjectRevision)
 
+  /** The key of an edge's value in a property index of its label, as read: the entry it held and its revision, None
+    * when absent
+    */
+  final case class EdgeIndexKeyRead(definition: IndexDefinition, key: Key, held: Option[(HeldEntry, ObjectRevision)])
+
   /** An edge a batch removes: V's copy, the edge's index and label entries when they still name it (hold its creating
-    * token), and what its properties hold that still exists
+    * token), what its properties hold that still exists, and the key of each value it holds in a property index of its
+    * label that commits maintain, as read
     */
   final case class EdgeWork(copy: EdgeCopy, index: Option[ReadIndexEntry], label: Option[LabelRead],
-                            owned: OwnedObjects):
+                            owned: OwnedObjects, indexKeys: Vector[EdgeIndexKeyRead]):
+    /** Whether the key read holds an entry of this edge: its id and creating token. The batch deletes it */
+    def names(r: EdgeIndexKeyRead): Boolean =
+      r.held.exists((h, _) => h.id == copy.edgeId && h.token == copy.token)
+
+    /** The property index trees it deletes a key of */
+    def indexHosts: Set[ObjectId] = indexKeys.filter(names).map(_.definition.host.id).toSet
+
+    /** Its tombstone, label entry delete, the deletes and guards of its property index keys, and its objects deleted */
     def bytes: Long =
       val key = ObjectReads.idKey(copy.edgeId).bytes.length.toLong
       index.fold(0L)(_ => key + Limits.IndexValueAllowance + Limits.PairOverhead) + label.fold(0L)(_ => key) +
+        indexKeys.map(_.key.bytes.length.toLong + Limits.PairOverhead).sum +
         owned.count.toLong * StagedBytes.DeletionAllowance
+
+  object EdgeWork:
+    /** Every property an edge holds, as read: embedded in its copy, or in its property tree, read whole */
+    def held(copy: EdgeCopy, owned: OwnedObjects): Map[String, StoredValue] = copy.properties match
+      case PropertySet.Embedded(entries) => entries
+      case PropertySet.Tree(_) => owned.tree.fold(Map())(_.values)
 
   /** Bytes estimated with the neighbours' emptied nodes unlinked, and without */
   final case class Bytes(unlinking: Long, keeping: Long):
@@ -59,7 +81,8 @@ private[removal] object CleanupPlan:
     * @param removals the edges whose old copies each neighbour loses, by neighbour and direction
     * @param neighbourBytes the estimate of each neighbour's writes, and `neighbourTotal` their sum
     * @param edgeBytes the estimate of the edges' index and label writes and deletions
-    * @param trees the index and label trees the batch writes: each batch may split or join a node or two
+    * @param trees the index, label and property index trees the batch writes: each batch may split or join a node or
+    *              two
     */
   final case class Plan(works: Vector[EdgeWork], neighbours: Map[ObjectId, NeighbourRead],
                         removals: Map[ObjectId, Map[Direction, Set[GraphId]]], neighbourBytes: Map[ObjectId, Bytes],
@@ -81,7 +104,8 @@ private[removal] object CleanupPlan:
       val (bytesNow, totalNow) = neighbour.fold((neighbourBytes, neighbourTotal)): (id, n) =>
         val now = Plan.neighbourBytes(n, withRemoval.getOrElse(id, Map()), vertex)
         (neighbourBytes + (id -> now), neighbourTotal - neighbourBytes.getOrElse(id, Bytes.zero) + now)
-      val touched = work.index.map(_ => TreeRef.EdgeIndex).toSet ++ work.label.map(l => TreeRef.LabelTree(l.host.id))
+      val touched = work.index.map(_ => TreeRef.EdgeIndex).toSet ++ work.label.map(l => TreeRef.LabelTree(l.host.id)) ++
+        work.indexHosts.map(TreeRef.PropertyIndex(_))
       Plan(works :+ work, withNeighbour, withRemoval, bytesNow, totalNow, edgeBytes + work.bytes, trees ++ touched)
 
   object Plan:
@@ -128,3 +152,4 @@ private[removal] object CleanupPlan:
   enum TreeRef:
     case EdgeIndex
     case LabelTree(host: ObjectId)
+    case PropertyIndex(host: ObjectId)

@@ -441,11 +441,16 @@ class EdgeIndexMaintenanceSuite extends SystemTaskSuite:
       // The durable removal's edges are left to its cleanup task, which no runner runs here: they dangle, hidden
       left <- entries(db)
       looked <- db.foreachEdgeWithValue("e", "k", bytes("x0"))(_ => fail("a dangling edge was looked up"))
+      // The cleanup task deletes them
+      _ <- cleanUp(db)
+      cleaned <- entries(db)
+      _ <- assertExactEdges(db, "e", "k")
     yield
       (wOutcome, wDurable) shouldBe (AttemptOutcome.Committed, false)
       (vOutcome, vDurable) shouldBe (AttemptOutcome.Committed, true)
       register.entries should not be empty
       left.size shouldBe 6
+      cleaned shouldBe empty
 
   // ---- Unique edge indexes ----
 

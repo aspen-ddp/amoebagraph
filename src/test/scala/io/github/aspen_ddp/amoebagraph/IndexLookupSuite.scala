@@ -318,3 +318,76 @@ class IndexLookupSuite extends SystemTaskSuite:
       all shouldBe Vector("a", "b")
       recorded shouldBe true
       after shouldBe v("t", "a")
+
+  atest("a transaction's lookup expands its buffered removals without recording them"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, vertices("t", ("a", bytes("x")), ("b", bytes("x")), ("c", bytes("x"))) ++ Vector(
+        _.addEdge(id("e1"), "l", id("a"), id("b")), _.addEdge(id("e2"), "l", id("b"), id("c"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.removeVertex(id("a"))
+      _ = tx.removeEdge(id("e2"))
+      x <- txExact(tx, "t", bytes("x"))
+      range <- txRange(tx, "t", None, None)
+    yield
+      x shouldBe Vector("b", "c")
+      range shouldBe Vector("b", "c")
+      tx.readSet.isEmpty shouldBe true
+
+  atest("a transaction's lookup of vertices removed and recreated, or with the key removed"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, vertices("t", ("a", bytes("x")), ("b", bytes("x")), ("c", bytes("x")), ("d", bytes("x"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.removeVertex(id("a"))
+      _ = tx.addVertex(id("a"), "t", Map("k" -> bytes("y")))
+      _ = tx.removeVertex(id("b"))
+      _ = tx.addVertex(id("b"), "o", Map("k" -> bytes("x")))
+      _ = tx.removeVertexProperty(id("c"), "k")
+      // Recreated with its old value
+      _ = tx.removeVertex(id("d"))
+      _ = tx.addVertex(id("d"), "t", Map("k" -> bytes("x")))
+      x <- txExact(tx, "t", bytes("x"))
+      y <- txExact(tx, "t", bytes("y"))
+      all <- txRange(tx, "t", None, None)
+    yield
+      x shouldBe Vector("d")
+      y shouldBe Vector("a")
+      all shouldBe Vector("d", "a")
+
+  atest("a transaction's vertex moved later in key order is visited once, at its new place"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, vertices("t", ("a1", bytes("b")), ("a2", bytes("c")), ("a3", bytes("e"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.setVertexProperty(id("a1"), "k", bytes("d"))
+      all <- txRange(tx, "t", None, None)
+      bounded <- txRange(tx, "t", Some(Bound(bytes("b"), true)), Some(Bound(bytes("d"), true)))
+    yield
+      all shouldBe Vector("a2", "a1", "a3")
+      bounded shouldBe Vector("a2", "a1")
+
+  atest("a transaction's lookup of a unique index with a moved and a removed vertex"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, vertices("u", ("u1", bytes("a")), ("u2", bytes("b")), ("u3", bytes("c"))))
+      _ <- declareReady(db, "u", unique = true)
+      tx = db.newTransaction()
+      _ = tx.setVertexProperty(id("u1"), "k", bytes("d"))
+      _ = tx.removeVertex(id("u2"))
+      all <- txRange(tx, "u", None, None)
+      a <- txExact(tx, "u", bytes("a"))
+      b <- txExact(tx, "u", bytes("b"))
+      d <- txExact(tx, "u", bytes("d"))
+    yield
+      all shouldBe Vector("u3", "u1")
+      a shouldBe Vector()
+      b shouldBe Vector()
+      d shouldBe Vector("u1")

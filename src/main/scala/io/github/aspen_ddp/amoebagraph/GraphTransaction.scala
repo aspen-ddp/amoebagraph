@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IdTooLarge, LabelTooLarge, PropertyKeyTooLarge, PropertyValueTooLarge, VertexNotFound}
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, TransactionReads}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, ReadEdge, ReadVertex, TransactionReads}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, CommitLoop, EdgeChange, Operation, ReadSet, VertexChange}
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, IndexKeys, IndexLookups}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, VertexRecord}
@@ -237,21 +237,23 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     */
   private def lookup(label: String, key: String, from: Option[Bound], to: Option[Bound])
                     (fn: Vertex => Future[Unit]): Future[Unit] =
-    expanded.flatMap: expansion =>
+    // Expanded afresh with committed reads: the cached expansion reads, and records, what the removals remove
+    ObjectReads.rereadOnRemoval(expand(buffered, committedReads)).flatMap: expansion =>
       // Edge operations change neither a vertex's label nor its properties: the committed lookup stands for those
       val own = expansion.ops.flatMap:
         case op @ (_: Operation.AddVertex | _: Operation.SetVertexProperty | _: Operation.RemoveVertexProperty |
                    _: Operation.RemoveVertex) => op.vertexIds
         case _ => Nil
       .toSet
-      // The transaction's vertices in the lookup not yet visited, in order
+      // The transaction's vertices in the lookup not yet visited, in order. Read and set between callbacks only: the
+      // tree walk (Aspen's `TierEngine.walk`) runs each callback once the previous one's future has completed
       val pending = AtomicReference(Vector.empty[(LookupPlace, Vertex)])
       def visitBefore(limit: Option[LookupPlace]): Future[Unit] =
         val (due, rest) = pending.get.span((place, _) => limit.forall(place.before))
         pending.set(rest)
         due.foldLeft(Future.unit)((acc, entry) => acc.flatMap(_ => fn(entry._2)))
       def place(d: IndexDefinition, id: GraphId): Future[Option[(LookupPlace, Vertex)]] =
-        lookupView(id, key).map:
+        lookupView(id, key, expansion.ops).map:
           case Some((`label`, Some(value))) if IndexLookups.within(value, from, to) =>
             val k = if d.unique then IndexKeys.uniqueKey(value) else IndexKeys.entryKey(value, id)
             Some((LookupPlace(k, ObjectReads.idKey(id)), Vertex(id, label)))
@@ -359,14 +361,15 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
             VertexView(rv.record.label, Some(rv.record.properties), change.properties, Some(rv.record),
               change.addOut, change.addIn, change.removeOut, change.removeIn)
 
-  /** The label and the value of property `key` of vertex `id` as this transaction leaves it, as `view` gives them,
-    * but from a read of the committed vertex outside the transaction: neither the read nor what it sees is
-    * remembered or recorded. None for a vertex the transaction's writes would fail `VertexNotFound` on
+  /** The label and the value of property `key` of vertex `id` as this transaction leaves it, as `view` gives them
+    * from `ops`, the buffered operations expanded; but from a read of the committed vertex outside the transaction:
+    * neither the read nor what it sees is remembered or recorded. None for a vertex the transaction's writes would
+    * fail `VertexNotFound` on
     */
-  private def lookupView(id: GraphId, key: String): Future[Option[(String, Option[ByteString])]] =
+  private def lookupView(id: GraphId, key: String,
+                         ops: Vector[Operation]): Future[Option[(String, Option[ByteString])]] =
     val committed = ObjectReads.rereadOnRemoval:
       for
-        ops <- expanded.map(_.ops)
         read <- db.reads.vertex(id)
         change <- Future.fromTry(VertexChange(id, read.isDefined, ops.filter(_.vertexIds.contains(id))).toTry)
         value <- change.properties.get(key) match
@@ -428,14 +431,30 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
       expansion match
         case Some((n, result)) if n == ops.size => (result, false)
         case _ =>
-          val result = expand(ops)
+          val result = expand(ops, transactionReads)
           expansion = Some((ops.size, result))
           (result, true)
     if fresh then
       result.failed.foreach(_ => synchronized { if expansion.exists(_._2 eq result) then expansion = None })
     result
 
-  private def expand(ops: Vector[Operation]): Future[Expansion] =
+  /** Where an expansion reads the vertices and edges that buffered removals remove */
+  private final case class ExpansionReads(vertex: GraphId => Future[Option[ReadVertex]],
+                                          edge: GraphId => Future[Option[ReadEdge]],
+                                          edgeCopies: VertexRecord => Future[(Vector[EdgeCopy], Vector[EdgeCopy])])
+
+  /** The transaction's own reads: remembered, and recorded in the read set */
+  private val transactionReads = ExpansionReads(reads.vertex, reads.edge, reads.edgeCopies(_))
+
+  /** Reads of what is committed, outside the transaction: neither remembered nor recorded. The copies are filtered
+    * by the removal register as `TransactionReads.edgeCopies` filters them. An expansion with these is run under
+    * `ObjectReads.rereadOnRemoval`, as a vertex read may lead to lists deleted since
+    */
+  private val committedReads = ExpansionReads(db.reads.vertex, db.reads.edge, record =>
+    db.reads.removals().zip(db.reads.edgeCopies(record)).map:
+      case (r, (out, in)) => (out.filterNot(r.dangling), in.filterNot(r.dangling)))
+
+  private def expand(ops: Vector[Operation], reads: ExpansionReads): Future[Expansion] =
     val edgeIds = ops.collect { case Operation.RemoveEdge(id) => id }.distinct
     val vertexIds = ops.collect { case Operation.RemoveVertex(id) => id }.distinct
     if edgeIds.isEmpty && vertexIds.isEmpty then

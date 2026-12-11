@@ -65,9 +65,10 @@ deleted once they are safe to delete (see "Deleting tombstones").
 
 A label's host and tree are created by the first commit to use the label. A label tree left empty is deleted by the
 sweep, with its host and its label index entry ("Deleting empty label trees"); a label emptied, deleted and used again
-gets a new host. So a commit writing into an existing label tree requires the label's index key at the revision it
-read: requirements do not conflict with one another, so writers of one label do not collide, and a requirement that
-fails (the label was deleted) is a collision, whose next attempt finds the label absent and creates a new host. A label
+gets a new host. So a commit writing into an existing label tree guards the label's index key at the revision it
+read, with an Aspen shared key guard: guards do not collide with one another, so writers of one label do not collide
+over its key (an exclusive requirement, used before, made them take turns on it), and a guard that fails (the label
+was deleted) is a collision, whose next attempt finds the label absent and creates a new host. A label
 host found deleted when read is an empty label: label walks yield nothing, and a commit's label write collides.
 
 ### Walks
@@ -141,7 +142,10 @@ read set). `commit`:
 2. Plans each object's single new state with pure planners (`impl/plan`): property spills, overflow moves, new list
    heads, unlinking emptied nodes.
 3. Stages one Aspen transaction: one update per object at the revision read, allocations with their pointers stored,
-   one batch per index or tree, deletions. It always contains a pin, and is held to the byte budget.
+   one batch per index or tree, deletions. It always contains a pin, and is held to the byte budget. The read set is
+   checked in it: each object read and not written gets a shared lock at its revision as read, and each index or
+   label tree key read and not written a shared key guard, at its revision or absent; so transactions that read the
+   same vertex do not collide over it.
 4. On a collision, re-reads and replays the buffered operations (up to 10 attempts, randomized backoff), unless a
    read-set object changed, which fails `ReadConflict` so the caller reruns its logic (`withRetries` does that).
    A collision is an attempt that lost a race on what it only writes: its Aspen transaction aborted at commit; an
@@ -253,7 +257,7 @@ value names the tree's host H; R is the key's revision) it walks the tree's entr
 is kept, at the cost of a node read or so. A tree that looks empty has its nodes read (at most 1000 objects with the
 host; a larger one is skipped, logged at info, on every sweep until it is smaller), then one Aspen transaction:
 
-- deletes the label key at its revision R, so no commit that read the label before it, and requires the key, commits
+- deletes the label key at its revision R, so no commit that read the label before it, and guards the key, commits
   after it;
 - requires the tree empty (`prepareRequireEmpty`: an empty `FullContentLock` on every tier-0 node, read afresh), which
   an insert committed or in flight fails. An entry that arrived since the read keeps the label: nothing is deleted;
@@ -286,7 +290,7 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
 | Optimistic validation with replay of blind writes | No locks; writes to unread objects retry automatically | Hot objects collide; bounded attempts end in `TooManyCollisions` |
 | Tombstones in the id indexes | Create-only commits stay replay-safe without pins | A tombstone lives until the queue or a sweep deletes it, and a process that does not run the cleanup leaves its own to the sweeps of others |
 | Durable removal of large vertices through a host task | Any vertex can be removed; the commit stays small | Cleanup is asynchronous; hosts need the jar; any transaction that read edges conflicts while a removal starts or ends |
-| Commits into an existing label tree require its label key | A label's empty tree can be deleted (by the sweep) without losing a racing insert | Every commit adding or removing a labelled vertex or edge in an existing label tree also stages a requirement on the label index node holding the label key; requirements are per key, so writers of one label do not collide |
+| Commits into an existing label tree guard its label key | A label's empty tree can be deleted (by the sweep) without losing a racing insert | Every commit adding or removing a labelled vertex or edge in an existing label tree also stages a shared guard on the label index node holding the label key; guards do not collide with one another, so writers of one label do not collide over it, though the sweep's deletion of the key collides with them |
 | One register object for removals in progress | One small extra read per edge scan | Bounded capacity; register changes conflict with every edge-reading transaction |
 | Configuration fixed at creation | Stored objects always match the limits | Limits can't be tuned later |
 

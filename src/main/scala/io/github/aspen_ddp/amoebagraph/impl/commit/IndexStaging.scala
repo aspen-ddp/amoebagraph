@@ -25,16 +25,16 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
   private var staged = Set.empty[IndexRef]
 
   private def batch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key],
-                    requireAtRevision: List[(Key, ObjectRevision)] = Nil)(using Transaction): Future[Unit] =
+                    guardAtRevision: List[(Key, ObjectRevision)] = Nil)(using Transaction): Future[Unit] =
     staged += ref
     inserts.foreach(i => bytes.add(pairBytes(i.key, i.value)))
     deletes.foreach(k => bytes.add(k.bytes.length))
-    validation.stageBatch(ref, tree, inserts, deletes, bytes, requireAtRevision)
+    validation.stageBatch(ref, tree, inserts, deletes, bytes, guardAtRevision = guardAtRevision)
 
   private def pairBytes(key: Key, value: Value): Long =
     key.bytes.length.toLong + value.bytes.length + Limits.PairOverhead
 
-  /** Checks the keys read in every tree no write of the attempt touched, in a batch of requirements alone */
+  /** Checks the keys read in every tree no write of the attempt touched, in a batch of guards alone */
   def stageReadsElsewhere()(using Transaction): Future[Unit] =
     sequentially((validation.trees -- staged).toVector): ref =>
       ReadValidation.tree(db, ref).flatMap(tree => batch(ref, tree, Nil, Nil))
@@ -68,10 +68,10 @@ private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation
     * replaces its entry. A label another transaction used first since it was read is a collision: the next attempt
     * finds its tree.
     *
-    * Every existing tree written requires its label's key in the label index at the revision read, which changes only
-    * when the empty tree is deleted (`LabelDeletion`): no write lands in a deleted tree. A tree deleted since it was
-    * read, its host or a node found deleted or its key changed, is a collision: the next attempt finds the label
-    * absent, and creates a new tree
+    * Every existing tree written guards its label's key in the label index at the revision read, which changes only
+    * when the empty tree is deleted (`LabelDeletion`): no write lands in a deleted tree. The guard is shared, so the
+    * writers of one label do not collide over its key. A tree deleted since it was read, its host or a node found
+    * deleted or its key changed, is a collision: the next attempt finds the label absent, and creates a new tree
     *
     * @param kind the vertex or edge label index
     * @param hosts each label's host and key revision as read, None for a label not used yet

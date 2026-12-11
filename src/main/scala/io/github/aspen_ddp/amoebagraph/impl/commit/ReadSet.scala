@@ -54,9 +54,10 @@ final class ReadSet:
 /** How a commit attempt validates a transaction's read set.
   *
   * Index keys are checked in the `prepareUpdates` batch of their tree, with the batch's own writes: a key the batch
-  * does not write gets `requireAtRevision` or `requireAbsent`; a key it deletes, `deletesAtRevision`; a key it writes
-  * at the revision the attempt read, or under `requireDoesNotExist`, is held by that requirement, once the attempt's
-  * read is found to equal the caller's.
+  * does not write gets `guardAtRevision` or `guardAbsent`, a shared guard, so transactions that read one key do not
+  * collide over it; a key it deletes, `deletesAtRevision`; a key read absent that it deletes, `requireAbsent`, since a
+  * guard may not name a key its batch writes; a key it writes at the revision the attempt read, or under
+  * `requireDoesNotExist`, is held by that requirement, once the attempt's read is found to equal the caller's.
   *
   * Objects are checked after staging (`validateObjects`): every object read is read again, for its metadata. Revisions
   * never repeat, so an object found at the revision the caller read held it throughout, at the attempt's own read of
@@ -89,9 +90,13 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
     * @param requireAtRevision keys the caller requires at a revision, alongside those the read set adds; one the read
     *                          set or the batch's writes already cover is left to them. A `KeyNotAtRevision` on such a
     *                          key is left to the caller
+    * @param guardAtRevision keys the caller guards at a revision, shared, alongside those the read set adds; one the
+    *                        read set, the batch's writes or `requireAtRevision` already cover is left to them. A
+    *                        `KeyNotAtRevision` on such a key is left to the caller
     */
   def stageBatch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key],
-                 bytes: StagedBytes, requireAtRevision: List[(Key, ObjectRevision)] = Nil)
+                 bytes: StagedBytes, requireAtRevision: List[(Key, ObjectRevision)] = Nil,
+                 guardAtRevision: List[(Key, ObjectRevision)] = Nil)
                 (using Transaction): Future[Unit] =
     val read = keys.getOrElse(ref, Map())
     def mismatch = throw ReadConflict()
@@ -115,16 +120,22 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
         case _ => Right(k)
     // Deleting a key read absent is a requirement that it stays absent: there is nothing to delete
     val absentDeletes = plainDeletes.filter(k => read.get(k).contains(None)).toSet
+    // A guard may not name a key the batch writes or requires: each key read and unwritten is guarded, and the
+    // caller's keys go to whichever of them does not cover them already
     val unwritten = read.filter((k, _) => !written.contains(k) && !deletes.contains(k))
-    val required = requireAtRevision.filter((k, _) => !read.contains(k) && !written.contains(k) && !deletes.contains(k))
-    val atRevision = unwritten.collect { case (k, Some(rev)) => k -> rev }.toList ++ required
-    val requireAbsent = unwritten.collect { case (k, None) => k }.toList ++ absentDeletes
-    if checkedInserts.isEmpty && deletes.isEmpty && atRevision.isEmpty && requireAbsent.isEmpty then
+    def uncovered(k: Key) = !read.contains(k) && !written.contains(k) && !deletes.contains(k)
+    val required = requireAtRevision.filter((k, _) => uncovered(k))
+    val requireAbsent = absentDeletes.toList
+    val guarded = guardAtRevision.filter((k, _) => uncovered(k) && !required.exists(_._1 == k))
+    val guardAt = unwritten.collect { case (k, Some(rev)) => k -> rev }.toList ++ guarded
+    val guardAbsent = unwritten.collect { case (k, None) => k }.toList
+    if checkedInserts.isEmpty && deletes.isEmpty && required.isEmpty && guardAt.isEmpty && guardAbsent.isEmpty then
       Future.unit
     else
-      bytes.add(atRevision.map(_._1.bytes.length.toLong).sum + requireAbsent.map(_.bytes.length.toLong).sum)
+      bytes.add((required ++ guardAt).map(_._1.bytes.length.toLong).sum +
+        (requireAbsent ++ guardAbsent).map(_.bytes.length.toLong).sum)
       tree.prepareUpdates(checkedInserts, plainDeletes.filterNot(absentDeletes.contains), deletesAtRevision,
-        atRevision, requireAbsent)
+        required, requireAbsent, guardAt, guardAbsent)
       .recoverWith:
         case _: KeyNotAbsent => Future.failed(ReadConflict())
         case e: KeyNotAtRevision if read.contains(e.key) => Future.failed(ReadConflict())

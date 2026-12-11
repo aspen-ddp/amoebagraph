@@ -4,9 +4,10 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelTreeRootManager}
 import io.github.aspen_ddp.amoebagraph.impl.tombstones.LabelDeletion
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{SplitFinalizationAction, TailRemovalFinalizationAction, TreeKind}
+import io.github.aspen_ddp.aspen.client.tkvl.{SplitFinalizationAction, TKVLInsert, TailRemovalFinalizationAction,
+  TreeKind}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, Value}
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -107,6 +108,40 @@ class LabelTreeRootManagerSuite extends GraphTestSuite:
       val decoded = LabelTreeRootManager.createRootManager(client, mgr.encode())
       decoded.host should be (host(state))
       decoded.typeId should be (mgr.typeId)
+
+  atest("prepareGuardEmpty guards an empty label tree without excluding another guard"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person")
+        tx.addVertex(id("b"), "person")
+      // A label whose tree has no node yet
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("a label key inserted under DoesNotExist")
+        for
+          host <- db.indexes.newLabelHost(Map())
+          index <- db.indexes.tree(IndexKind.VertexLabel)
+          _ <- index.prepareUpdates(List(TKVLInsert(Key("empty"), Value(host.toArray), requireDoesNotExist = true)),
+            Nil)
+        yield ()
+      _ <- waitForTransactionsToComplete()
+      mgr <- stateOf(db, "empty").map(s => new LabelTreeRootManager(client, host(s)))
+      vertices <- Future.sequence(Seq("a", "b").map(v => db.reads.vertex(id(v)).map(_.get)))
+      // Each guards the empty tree, its pin a version bump of a vertex of its own; both commit together
+      staged <- Future.sequence(vertices.map: rv =>
+        val tx = client.newTransaction()
+        given Transaction = tx
+        mgr.prepareGuardEmpty().map: guarded =>
+          tx.bumpVersion(rv.pointer, rv.state.revision)
+          tx -> guarded)
+      _ <- Future.sequence(staged.map(_._1.commit()))
+      _ <- waitForTransactionsToComplete()
+      after <- Future.sequence(vertices.map(rv => client.readMetadata(rv.pointer).map(_.revision)))
+    yield
+      staged.map(_._2) should be (Seq(true, true))
+      after.zip(vertices.map(_.state.revision)).count(_ == _) should be (0)
 
   atest("label trees are opened and created with the label tree root manager"):
     given ExecutionContext = executionContext

@@ -1,9 +1,10 @@
 package io.github.aspen_ddp.amoebagraph.impl
 
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectAllocator, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, ConflictingRequirements, InvalidObject, KeyValueObjectState,
+  ObjectAllocator, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, InvalidRoot, ListNode, NodeAllocator, NodeEncoding, Root, RootManager, RootState, SplitFinalizationAction, TierCache, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer, ObjectRevision, Value}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -16,7 +17,8 @@ import scala.concurrent.{ExecutionContext, Future}
   * The difference: the actions decode this root manager, and a host read that proves the host deleted
   * (`InvalidObject.provesDeletion`) reads, on their read paths (`getRoot`, `getRootNode`, `getFreshRootNode`), as an
   * empty tree of `kind` and `ordering`: they then complete instead of retrying forever. Write paths
-  * (`prepareRootUpdate`, `createInitialNode`, `prepareRequireEmpty`) and `readStoredRoot` still fail on a deleted host.
+  * (`prepareRootUpdate`, `createInitialNode`, `prepareRequireEmpty`, `prepareGuardEmpty`) and `readStoredRoot` still
+  * fail on a deleted host.
   *
   * @param description names the tree in read descriptions, as in "AmoebaGraph property tree"
   */
@@ -61,6 +63,20 @@ abstract class DeletableTreeRootManager(val client: AspenClient,
       else
         RootManager.updateInitialRoot(host, tx):
           tx.update(host, None, None, KeyValueUpdate.KeyRevision(treeKey, rd.revision) :: Nil, Nil)
+        true
+
+  /** As `KVObjectRootManager.prepareGuardEmpty`: a shared guard on the root key at its revision as read fresh, so any
+    * number of transactions may guard one empty tree at once, and only the first node's creation collides with them.
+    * A deleted host fails, as on the other write paths
+    */
+  override def prepareGuardEmpty()(using tx: Transaction): Future[Boolean] =
+    readState(fresh = true, tolerateDeletion = false).map: rd =>
+      if rd.node.isDefined then
+        false
+      else
+        // Aborts if refused (another guard of the host by this transaction contradicts it), as Aspen's does
+        try tx.guardKeys(host, None, List(SharedKeyGuard.Item.Present(treeKey, rd.revision)))
+        catch case err: ConflictingRequirements => tx.abortAndThrow(err)
         true
 
   /** As `KVObjectRootManager.createInitialNode`: commits only while the tree is still empty */

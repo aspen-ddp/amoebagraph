@@ -205,8 +205,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // attempt of unknown outcome read (`Recognition`, `firstUnknownReads`). Tombstones are deleted only past the
         // floor (`TombstoneCleanupSettings.floor`: the commit retry deadline plus the transaction horizon, which no
         // replay or retry of a create outlives): see `impl/tombstones`. The checks of the read set (shared locks, key
-        // requirements) are no pin, and write nothing: one whose operations write nothing, a transaction that only
-        // read included, replays harmlessly
+        // guards and requirements) are no pin, and write nothing: one whose operations write nothing, a transaction
+        // that only read included, replays harmlessly
         if ops.isEmpty then
           tx.replaySafe("a transaction that only read: the checks of its reads alone, which write nothing")
         else if !plan.writesExisting then

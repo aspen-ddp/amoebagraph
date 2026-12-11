@@ -207,36 +207,37 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
   def foreachEdgeWithLabel(label: String)(fn: Edge => Future[Unit]): Future[Unit] =
     walkEdges(db.foreachEdgeWithLabel(label), _ == label)(fn)
 
-  /** As `GraphDatabase.foreachVertexWithValue`, with the transaction's own writes merged in (`lookup`) */
+  /** As `GraphDatabase.foreachVertexWithValue`, with the transaction's own writes merged in (`vertexLookup`) */
   def foreachVertexWithValue(label: String, key: String, value: ByteString)(fn: Vertex => Future[Unit]): Future[Unit] =
-    lookup(label, key, Some(Bound(value, true)), Some(Bound(value, true)))(fn)
+    vertexLookup(label, key, Some(Bound(value, true)), Some(Bound(value, true)))(fn)
 
-  /** As `GraphDatabase.foreachVertexInRange`, with the transaction's own writes merged in (`lookup`) */
+  /** As `GraphDatabase.foreachVertexInRange`, with the transaction's own writes merged in (`vertexLookup`) */
   def foreachVertexInRange(label: String, key: String, from: Option[Bound], to: Option[Bound])
                           (fn: Vertex => Future[Unit]): Future[Unit] =
-    lookup(label, key, from, to)(fn)
+    vertexLookup(label, key, from, to)(fn)
 
-  /** Where a vertex is in a lookup: its key in the index tree, then its id. The id orders the vertices of one value
-    * of a unique index, of which the transaction may, until its commit fails, hold several
+  /** As `GraphDatabase.foreachEdgeWithValue`, with the transaction's own writes merged in (`edgeLookup`) */
+  def foreachEdgeWithValue(label: String, key: String, value: ByteString)(fn: Edge => Future[Unit]): Future[Unit] =
+    edgeLookup(label, key, Some(Bound(value, true)), Some(Bound(value, true)))(fn)
+
+  /** As `GraphDatabase.foreachEdgeInRange`, with the transaction's own writes merged in (`edgeLookup`) */
+  def foreachEdgeInRange(label: String, key: String, from: Option[Bound], to: Option[Bound])
+                        (fn: Edge => Future[Unit]): Future[Unit] =
+    edgeLookup(label, key, from, to)(fn)
+
+  /** Where a vertex or edge is in a lookup: its key in the index tree, then its id. The id orders the elements of one
+    * value of a unique index, of which the transaction may, until its commit fails, hold several
     */
   private final case class LookupPlace(key: Key, id: Key):
     def before(other: LookupPlace): Boolean =
       val c = IndexLookups.compare(key, other.key)
       c < 0 || (c == 0 && IndexLookups.compare(id, other.id) < 0)
 
-  /** Runs `fn` on each vertex of the committed lookup between the bounds, and each the transaction's operations bring
-    * into it, in the index's order, as the transaction leaves them. A vertex whose label or properties the transaction
-    * changes is shown only if, as it leaves it, it has the label and a value within the bounds, wherever the committed
-    * lookup had it: so a vertex it creates or moves into the bounds is merged in at its place, and one it removes or
-    * moves out is hidden.
-    *
-    * Records nothing in the read set, as walks do: the committed lookup reads outside the transaction, and so does
-    * each of those vertices' state (`lookupView`), so a lookup adds no reason for the commit to fail `ReadConflict`.
-    * As the transaction's other reads do, a vertex whose operations would fail `commit` fails the lookup; one they
-    * would fail as not found is absent.
+  /** The committed lookup of a vertex index with the transaction's vertices merged in (`lookup`), each as
+    * `vertexLookupView` gives it
     */
-  private def lookup(label: String, key: String, from: Option[Bound], to: Option[Bound])
-                    (fn: Vertex => Future[Unit]): Future[Unit] =
+  private def vertexLookup(label: String, key: String, from: Option[Bound], to: Option[Bound])
+                          (fn: Vertex => Future[Unit]): Future[Unit] =
     // Expanded afresh with committed reads: the cached expansion reads, and records, what the removals remove
     ObjectReads.rereadOnRemoval(expand(buffered, committedReads)).flatMap: expansion =>
       // Edge operations change neither a vertex's label nor its properties: the committed lookup stands for those
@@ -245,26 +246,64 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
                    _: Operation.RemoveVertex) => op.vertexIds
         case _ => Nil
       .toSet
-      // The transaction's vertices in the lookup not yet visited, in order. Read and set between callbacks only: the
-      // tree walk (Aspen's `TierEngine.walk`) runs each callback once the previous one's future has completed
-      val pending = AtomicReference(Vector.empty[(LookupPlace, Vertex)])
-      def visitBefore(limit: Option[LookupPlace]): Future[Unit] =
-        val (due, rest) = pending.get.span((place, _) => limit.forall(place.before))
-        pending.set(rest)
-        due.foldLeft(Future.unit)((acc, entry) => acc.flatMap(_ => fn(entry._2)))
-      def place(d: IndexDefinition, id: GraphId): Future[Option[(LookupPlace, Vertex)]] =
-        lookupView(id, label, key, expansion.ops).map:
-          case Some((`label`, Some(value))) if IndexLookups.within(value, from, to) =>
-            val k = if d.unique then IndexKeys.uniqueKey(value) else IndexKeys.entryKey(value, id)
-            Some((LookupPlace(k, ObjectReads.idKey(id)), Vertex(id, label)))
+      val leaves = (id: GraphId) =>
+        vertexLookupView(id, label, key, expansion.ops).map:
+          case Some((`label`, Some(value))) => Some((Vertex(id, label), value))
           case _ => None
-      IndexLookups.entries(db, label, key, from, to): d =>
-        Future.sequence(own.toVector.map(place(d, _))).map: places =>
-          pending.set(places.flatten.sortWith((a, b) => a._1.before(b._1)))
-          (k, vertex) =>
-            visitBefore(Some(LookupPlace(k, ObjectReads.idKey(vertex.id)))).flatMap: _ =>
-              if own.contains(vertex.id) then Future.unit else fn(vertex)
-      .flatMap(_ => visitBefore(None))
+      lookup[Vertex](from, to, own, _.id, IndexLookups.entries(db, label, key, from, to), leaves)(fn)
+
+  /** The committed lookup of an edge index with the transaction's edges merged in (`lookup`), each as
+    * `edgeLookupView` gives it. The edges a vertex removal removes are among them, by the expansion
+    */
+  private def edgeLookup(label: String, key: String, from: Option[Bound], to: Option[Bound])
+                        (fn: Edge => Future[Unit]): Future[Unit] =
+    ObjectReads.rereadOnRemoval(expand(buffered, committedReads)).flatMap: expansion =>
+      val own = expansion.ops.flatMap(_.edgeId).toSet
+      val leaves = (id: GraphId) =>
+        edgeLookupView(id, label, key, expansion.ops).map:
+          case Some((edge, Some(value))) if edge.label == label => Some((edge, value))
+          case _ => None
+      lookup[Edge](from, to, own, _.id, IndexLookups.edgeEntries(db, label, key, from, to), leaves)(fn)
+
+  /** Runs `fn` on each element of the committed lookup between the bounds, and each the transaction's operations
+    * bring into it, in the index's order, as the transaction leaves them. An element among `own`, those whose label or
+    * properties the transaction changes (or that it creates or removes), is shown only if, as it leaves it, it has the
+    * label and a value within the bounds, wherever the committed lookup had it: so an element it creates or moves
+    * into the bounds is merged in at its place, and one it removes or moves out is hidden.
+    *
+    * Records nothing in the read set, as walks do: the committed lookup reads outside the transaction, and so does
+    * each of those elements' state (`leaves`), so a lookup adds no reason for the commit to fail `ReadConflict`.
+    * As the transaction's other reads do, an element whose operations would fail `commit` fails the lookup; one they
+    * would fail as not found is absent.
+    *
+    * @param committed the committed lookup (`IndexLookups.entries` or `edgeEntries`) between the bounds
+    * @param leaves an element of `own` as the transaction leaves it, with its value, when it has the lookup's label and
+    *               a value
+    */
+  private def lookup[A](from: Option[Bound], to: Option[Bound], own: Set[GraphId], idOf: A => GraphId,
+                        committed: (IndexDefinition => Future[(Key, A) => Future[Unit]]) => Future[IndexDefinition],
+                        leaves: GraphId => Future[Option[(A, ByteString)]])
+                       (fn: A => Future[Unit]): Future[Unit] =
+    // The transaction's elements in the lookup not yet visited, in order. Read and set between callbacks only: the
+    // tree walk (Aspen's `TierEngine.walk`) runs each callback once the previous one's future has completed
+    val pending = AtomicReference(Vector.empty[(LookupPlace, A)])
+    def visitBefore(limit: Option[LookupPlace]): Future[Unit] =
+      val (due, rest) = pending.get.span((place, _) => limit.forall(place.before))
+      pending.set(rest)
+      due.foldLeft(Future.unit)((acc, entry) => acc.flatMap(_ => fn(entry._2)))
+    def place(d: IndexDefinition, id: GraphId): Future[Option[(LookupPlace, A)]] =
+      leaves(id).map:
+        case Some((element, value)) if IndexLookups.within(value, from, to) =>
+          val k = if d.unique then IndexKeys.uniqueKey(value) else IndexKeys.entryKey(value, id)
+          Some((LookupPlace(k, ObjectReads.idKey(id)), element))
+        case _ => None
+    committed: d =>
+      Future.sequence(own.toVector.map(place(d, _))).map: places =>
+        pending.set(places.flatten.sortWith((a, b) => a._1.before(b._1)))
+        (k, element) =>
+          visitBefore(Some(LookupPlace(k, ObjectReads.idKey(idOf(element))))).flatMap: _ =>
+            if own.contains(idOf(element)) then Future.unit else fn(element)
+    .flatMap(_ => visitBefore(None))
 
   private def walkVertices(committed: (Vertex => Future[Unit]) => Future[Unit], wanted: String => Boolean)
                           (fn: Vertex => Future[Unit]): Future[Unit] =
@@ -370,8 +409,8 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     * `indexedValueLimit`, is none; a value the transaction gives the key over that limit, on a vertex it leaves with
     * `label`, fails `IndexedValueTooLarge`, as the commit then would, the index on `label` being Ready
     */
-  private def lookupView(id: GraphId, label: String, key: String,
-                         ops: Vector[Operation]): Future[Option[(String, Option[ByteString])]] =
+  private def vertexLookupView(id: GraphId, label: String, key: String,
+                               ops: Vector[Operation]): Future[Option[(String, Option[ByteString])]] =
     val limit = db.config.indexedValueLimit
     val committed = ObjectReads.rereadOnRemoval:
       for
@@ -392,6 +431,35 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
         left.map(_ -> value)
     committed.recover:
       case e: VertexNotFound if e.id == id => None
+
+  /** The edge `id` as this transaction leaves it, with the value of its property `key`, as `edgeView` gives them from
+    * `ops`, the buffered operations expanded; but from a read of the committed edge outside the transaction, as
+    * `vertexLookupView` reads. None for an edge the operations remove (directly or with a vertex), one they would
+    * fail `EdgeNotFound` on, and one whose out or in vertex the removal register names, which reads as absent.
+    * The value is the one the commit indexes, as in `vertexLookupView`, the edge's label in place of the vertex's
+    */
+  private def edgeLookupView(id: GraphId, label: String, key: String,
+                             ops: Vector[Operation]): Future[Option[(Edge, Option[ByteString])]] =
+    val limit = db.config.indexedValueLimit
+    val committed = ObjectReads.rereadOnRemoval:
+      for
+        read <- db.reads.edge(id)
+        change <- Future.fromTry(EdgeChange(id, read.isDefined, ops.filter(_.edgeId.contains(id))).toTry)
+        left = change.created.orElse(if change.removesExisting then None else read.map(_.edge))
+        value <- change.properties.get(key) match
+          case Some(changed) =>
+            Future.fromTry(Try:
+              if left.exists(_.label == label) then changed.foreach(IndexKeys.checkIndexed(label, key, _, limit))
+              changed)
+          case None if change.created.isDefined => Future.successful(None)
+          case None =>
+            read.fold(Future.successful(None)): re =>
+              db.reads.storedValues(re.copy.properties, Set(key))
+                .map(_.get(key).flatMap(IndexKeys.indexable(_, limit)))
+      yield
+        left.map(_ -> value)
+    committed.recover:
+      case e: EdgeNotFound if e.id == id => None
 
   private def existingView(id: GraphId): Future[VertexView] =
     view(id).flatMap:

@@ -1,13 +1,15 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady}
+import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady, IndexedValueTooLarge}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
-/** Committed lookups of edge indexes. Each test creates its edges first, then declares and builds the index */
+/** Lookups of edge indexes, committed and in a transaction. Each test creates its edges first, then declares and
+  * builds the index
+  */
 class EdgeIndexLookupSuite extends SystemTaskSuite:
 
   private given GraphTestSuite = this
@@ -32,9 +34,9 @@ class EdgeIndexLookupSuite extends SystemTaskSuite:
       entries.toVector.map[GraphTransaction => Unit]: (name, value) =>
         _.addEdge(id(name), label, id("o"), id("i"), Map("k" -> value))
 
-  private def declareReady(db: GraphDatabase, label: String)
+  private def declareReady(db: GraphDatabase, label: String, unique: Boolean = false)
                           (using ExecutionContext): Future[Unit] =
-    db.declareIndex(label, "k", element = Kind)
+    db.declareIndex(label, "k", unique, element = Kind)
       .flatMap(_ => withTaskRunner(awaitState(db, label, "k", IndexState.Ready, _, Kind))).map(_ => ())
 
   private def exact(db: GraphDatabase, label: String, value: ByteString)
@@ -165,3 +167,162 @@ class EdgeIndexLookupSuite extends SystemTaskSuite:
     yield
       edge shouldBe Vector(Edge(id("e1"), "same", id("p"), id("q")))
       vertexMissing shouldBe a[IndexNotFound]
+
+  // In a transaction: its buffered writes overlaid on the committed lookup
+
+  private def txExact(tx: GraphTransaction, label: String, value: ByteString)
+                     (using ExecutionContext): Future[Vector[Edge]] =
+    var found = Vector.empty[Edge]
+    tx.foreachEdgeWithValue(label, "k", value)(e => Future.successful { found :+= e }).map(_ => found)
+
+  private def txRange(tx: GraphTransaction, label: String, from: Option[Bound], to: Option[Bound])
+                     (using ExecutionContext): Future[Vector[Edge]] =
+    var found = Vector.empty[Edge]
+    tx.foreachEdgeInRange(label, "k", from, to)(e => Future.successful { found :+= e }).map(_ => found)
+
+  private def names(edges: Vector[Edge]): Vector[String] = edges.map(_.id.bytes.toStringUtf8)
+
+  atest("a transaction's edge lookup shows its added edges, hides removed ones and moves changed values"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, edges("t", ("a", bytes("x")), ("b", bytes("x")), ("c", bytes("y")), ("e", bytes("x")),
+        ("h", bytes("x"))) ++ Vector[GraphTransaction => Unit](tx =>
+        tx.addEdge(id("u1"), "u", id("o"), id("i"), Map("k" -> bytes("a")))
+        tx.addEdge(id("u2"), "u", id("o"), id("i"), Map("k" -> bytes("b")))))
+      _ <- declareReady(db, "t")
+      _ <- declareReady(db, "u", unique = true)
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("p"), "v")
+      _ = tx.addVertex(id("q"), "v")
+      // Added: one between new vertices, one between committed ones, one of another label
+      _ = tx.addEdge(id("g"), "t", id("q"), id("p"), Map("k" -> bytes("x")))
+      _ = tx.addEdge(id("d"), "t", id("o"), id("i"), Map("k" -> bytes("x")))
+      _ = tx.addEdge(id("f"), "other", id("o"), id("i"), Map("k" -> bytes("x")))
+      _ = tx.removeEdge(id("b"))
+      _ = tx.setEdgeProperty(id("c"), "k", bytes("x"))
+      _ = tx.setEdgeProperty(id("a"), "k", bytes("z"))
+      _ = tx.removeEdgeProperty(id("h"), "k")
+      // An unchanged value with another property set stays where it is
+      _ = tx.setEdgeProperty(id("e"), "other", bytes("1"))
+      // Removed and added again under its id, between other vertices
+      _ = tx.removeEdge(id("u1"))
+      _ = tx.addEdge(id("u1"), "u", id("p"), id("q"), Map("k" -> bytes("c")))
+      _ = tx.addEdge(id("u0"), "u", id("q"), id("o"), Map("k" -> bytes("a")))
+      x <- txExact(tx, "t", bytes("x"))
+      y <- txExact(tx, "t", bytes("y"))
+      z <- txExact(tx, "t", bytes("z"))
+      all <- txRange(tx, "t", None, None)
+      bounded <- txRange(tx, "t", Some(Bound(bytes("x"), false)), None)
+      unique <- txRange(tx, "u", None, None)
+      uniqueA <- txExact(tx, "u", bytes("a"))
+      committed <- exact(db, "t", bytes("x"))
+    yield
+      x shouldBe Vector(e("t", "c"), e("t", "d"), e("t", "e"), Edge(id("g"), "t", id("q"), id("p")))
+      y shouldBe Vector()
+      z shouldBe Vector(e("t", "a"))
+      names(all) shouldBe Vector("c", "d", "e", "g", "a")
+      names(bounded) shouldBe Vector("a")
+      unique shouldBe Vector(Edge(id("u0"), "u", id("q"), id("o")), e("u", "u2"), Edge(id("u1"), "u", id("p"), id("q")))
+      names(uniqueA) shouldBe Vector("u0")
+      names(committed) shouldBe Vector("a", "b", "e", "h")
+      tx.readSet.isEmpty shouldBe true
+
+  atest("removing a vertex in the transaction hides its edges from edge lookups"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, Vector(tx =>
+        Seq("a", "b", "c", "d").foreach(v => tx.addVertex(id(v), "v"))
+        tx.addEdge(id("e1"), "t", id("a"), id("b"), Map("k" -> bytes("v")))
+        tx.addEdge(id("e2"), "t", id("c"), id("a"), Map("k" -> bytes("v")))
+        tx.addEdge(id("e3"), "t", id("c"), id("d"), Map("k" -> bytes("v")))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.addEdge(id("e4"), "t", id("b"), id("d"), Map("k" -> bytes("v")))
+      _ = tx.addEdge(id("e5"), "t", id("b"), id("c"), Map("k" -> bytes("v")))
+      // a is e1's out end and e2's in end; d is e3's in end and the added e4's
+      _ = tx.removeVertex(id("a"))
+      _ = tx.removeVertex(id("d"))
+      // Added after the removal: shown
+      _ = tx.addVertex(id("d"), "v")
+      _ = tx.addEdge(id("e6"), "t", id("c"), id("d"), Map("k" -> bytes("v")))
+      exactIn <- txExact(tx, "t", bytes("v"))
+      rangeIn <- txRange(tx, "t", None, None)
+      recorded = tx.readSet.isEmpty
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      after <- exact(db, "t", bytes("v"))
+    yield
+      exactIn shouldBe Vector(Edge(id("e5"), "t", id("b"), id("c")), Edge(id("e6"), "t", id("c"), id("d")))
+      rangeIn shouldBe exactIn
+      recorded shouldBe true
+      after shouldBe exactIn
+
+  atest("an edge whose endpoint is being removed durably stays hidden from a transaction's edge lookup"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, Vector(tx =>
+        Seq("a", "b", "c").foreach(v => tx.addVertex(id(v), "v"))
+        tx.addEdge(id("e1"), "t", id("a"), id("b"), Map("k" -> bytes("v")))
+        tx.addEdge(id("e2"), "t", id("b"), id("c"), Map("k" -> bytes("v")))))
+      _ <- declareReady(db, "t")
+      // a's removal commits durably, its cleanup not run: e1 dangles, its entry still in the tree
+      _ <- new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), UUID.randomUUID(), false,
+        maxObjectsPerRemoval = 0).run()
+      _ <- waitForTransactionsToComplete()
+      tx = db.newTransaction()
+      _ = tx.setEdgeProperty(id("e1"), "k", bytes("v"))
+      _ = tx.setEdgeProperty(id("e2"), "other", bytes("1"))
+      found <- txExact(tx, "t", bytes("v"))
+    yield
+      found shouldBe Vector(Edge(id("e2"), "t", id("b"), id("c")))
+
+  atest("an edge lookup in a transaction records nothing in the read set"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, edges("t", ("a", bytes("x")), ("b", bytes("x"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.setEdgeProperty(id("a"), "other", bytes("1"))
+      x <- txExact(tx, "t", bytes("x"))
+      all <- txRange(tx, "t", None, None)
+      recorded = tx.readSet.isEmpty
+      // Concurrent changes to both looked-up edges, the one the transaction writes included
+      _ <- commitAll(db, Vector(_.setEdgeProperty(id("b"), "k", bytes("y")),
+        _.setEdgeProperty(id("a"), "k", bytes("w"))))
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+      after <- exact(db, "t", bytes("w"))
+      other <- db.edgeProperty(id("a"), "other")
+    yield
+      names(x) shouldBe Vector("a", "b")
+      names(all) shouldBe Vector("a", "b")
+      recorded shouldBe true
+      after shouldBe Vector(e("t", "a"))
+      other shouldBe Some(bytes("1"))
+
+  atest("a value over indexedValueLimit set in the transaction fails the lookup IndexedValueTooLarge"):
+    given ExecutionContext = executionContext
+    val big = ByteString.copyFrom(Array.fill[Byte](65)('b'.toByte))
+    for
+      db <- newDatabase(config = _.copy(indexedValueLimit = 64, propertyKeyLimit = 64))
+      _ <- commitAll(db, edges("t", ("a", bytes("x")), ("b", bytes("y"))) :+ (tx =>
+        tx.addEdge(id("c"), "o", id("o"), id("i"), Map("k" -> bytes("z")))))
+      _ <- declareReady(db, "t")
+      // A value over the limit on an edge of another label does not fail the lookup
+      other = db.newTransaction()
+      _ = other.setEdgeProperty(id("c"), "k", big)
+      fine <- txRange(other, "t", None, None)
+      tx = db.newTransaction()
+      _ = tx.setEdgeProperty(id("a"), "k", big)
+      lookup <- txRange(tx, "t", None, None).failed
+      exactLookup <- txExact(tx, "t", bytes("y")).failed
+      commit <- tx.commit().failed
+    yield
+      names(fine) shouldBe Vector("a", "b")
+      lookup shouldBe an[IndexedValueTooLarge]
+      exactLookup shouldBe an[IndexedValueTooLarge]
+      commit shouldBe an[IndexedValueTooLarge]

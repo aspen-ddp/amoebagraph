@@ -601,6 +601,12 @@ large or over `indexedValueLimit`, is no value, and a value the transaction give
 vertex of the lookup's label, fails the lookup `IndexedValueTooLarge`, as the commit would. Until its
 commit fails, a transaction may show two vertices with one value of a unique index.
 
+Edge lookups in a transaction (`foreachEdgeWithValue`, `foreachEdgeInRange`) overlay its writes the same way, with one
+merge shared with vertex lookups: each edge it adds, removes (directly, or with a vertex it removes, whose edges the
+expansion lists), or whose properties it changes is shown, with its out and in ids, only if, as the transaction leaves
+it, it has the label and a value within the bounds. Such an edge is read outside the transaction as every edge read is,
+so one whose out or in vertex the removal register names reads as absent and stays hidden.
+
 ### Errors and commands
 
 The new errors are `IndexedValueTooLarge` and `UniqueValueInUse` from commits, both failing at once as no retry can

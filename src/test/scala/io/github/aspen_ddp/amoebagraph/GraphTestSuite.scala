@@ -2,7 +2,6 @@ package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{PoolObjectAllocatorId, RegisteredTypeFactory}
-
 import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
@@ -36,19 +35,22 @@ class GraphTestSuite extends IntegrationTestSuite:
   /** Holds back every Accept from `start` until `release`: no store learns a transaction's outcome, so each commit
     * vote keeps its locks, while each client still completes its commit from the votes alone. A commit whose locks
     * collide with a held one's cannot take its turn behind it, and waits; so 10 seconds after `start` the Accepts are
-    * delivered regardless. Created before the commits it holds
+    * delivered regardless. Created before the commits it holds; the network's other drop rule is kept, and restored
+    * on release
     */
   final class AcceptHold(using ec: ExecutionContext):
+    private val network = net
+    private val previous = network.dropTxMessage
     private val lock = new Object
     private var holding = false
     private var held = List.empty[TxMessage]
     private val released = AtomicBoolean(false)
-    net.dropTxMessage = m => lock.synchronized:
+    network.dropTxMessage = m => lock.synchronized:
       m match
         case a: TxAccept if holding =>
           held = held :+ a
           true
-        case _ => false
+        case _ => previous(m)
 
     def start(): Unit =
       lock.synchronized { holding = true }
@@ -60,9 +62,9 @@ class GraphTestSuite extends IntegrationTestSuite:
       if released.compareAndSet(false, true) then
         val toDeliver = lock.synchronized:
           holding = false
-          net.dropTxMessage = _ => false
+          network.dropTxMessage = previous
           held
-        toDeliver.foreach(net.deliverTransactionMessage)
+        toDeliver.foreach(network.deliverTransactionMessage)
         true
       else
         false

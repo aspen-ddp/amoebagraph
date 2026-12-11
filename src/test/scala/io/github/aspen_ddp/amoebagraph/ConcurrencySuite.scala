@@ -66,21 +66,27 @@ class ConcurrencySuite extends GraphTestSuite:
     val allStaged = Promise[Unit]()
     val settled = AtomicInteger()
     val together = AtomicBoolean(false)
+    def arrive(): Unit =
+      if staged.incrementAndGet() == commits.size then
+        hold.start()
+        allStaged.success(())
     val loops = commits.map: (tx, ops) =>
       val attempts = AtomicInteger()
       CommitLoop.run(10, _ => Duration.Zero, may =>
         val first = attempts.incrementAndGet() == 1
+        val reached = AtomicBoolean(false)
         val barrier = () =>
           if first then
-            if staged.incrementAndGet() == commits.size then
-              hold.start()
-              allStaged.success(())
+            reached.set(true)
+            arrive()
             allStaged.future
           else Future.unit
         val attempt = new CommitAttempt(db, ops, tx.token, may.isDefined, readSet = tx.readSet,
           beforeCommit = barrier).run()
         if first then
           attempt.onComplete: _ =>
+            // A first attempt that failed before the barrier still counts, so the others do not wait for it forever
+            if !reached.get then arrive()
             if settled.incrementAndGet() == commits.size then together.set(hold.release())
         attempt)
       .map(_ => attempts.get)
@@ -731,7 +737,7 @@ class ConcurrencySuite extends GraphTestSuite:
       walked should be(Set(id("b")))
       labelHost(now) should not be (labelHost(deleted.get.get))
 
-  atest("a commit whose label key is deleted after staging, its tree kept, fails the key requirement and retries"):
+  atest("a commit whose label key is deleted after staging, its tree kept, fails the key guard and retries"):
     given ExecutionContext = executionContext
     val attempts = AtomicInteger()
     for

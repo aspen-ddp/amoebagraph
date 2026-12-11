@@ -127,9 +127,10 @@ users, unchanged; `DatabaseRoot.decode` treats it as optional, and absent and em
   racing a remove ends as whichever committed last. User writes are not part of any graph transaction.
 - **Commands.** `add-user`, `remove-user` and `list-users` (one word each, as Aspen's toolkit has single-word
   commands) call the API above. `add-user` never takes the password as an argument, where `ps` and the shell history
-  show it: it asks twice at a terminal, without echo, or reads one line of standard input when there is none. It
-  replaces the password of an existing user. `remove-user` of a name that is not a user fails with exit code 1.
-  `list-users` prints every stored name, a corrupt entry included.
+  show it: it asks twice at a terminal, without echo, or reads one line of standard input when there is none (on JDK
+  22 to 24, whose `System.console()` is present without a terminal, `Console.isTerminal` decides). It replaces the
+  password of an existing user. `remove-user` of a name that is not a user fails with exit code 1. `list-users`
+  prints every stored name, a corrupt entry included.
 
 ## Transactions
 

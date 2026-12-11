@@ -30,3 +30,9 @@ class PasswordInputSuite extends AnyFunSuite with Matchers:
 
   test("empty matching console entries give no password"):
     PasswordInput.read(console(Some(""), Some("")), () => fail("read a line")) shouldBe Left("no password given")
+
+  test("no console is no terminal"):
+    PasswordInput.terminal(None) shouldBe None
+
+  test("Console.isTerminal is found from JDK 22, where a console may be present without a terminal"):
+    PasswordInput.isTerminal.isDefined shouldBe (Runtime.version().feature() >= 22)

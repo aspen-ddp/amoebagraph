@@ -154,7 +154,7 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
     GraphDatabase.load(client, args.name).flatMap(use)
 
   def add_user(session: ClientSession, args: AmoebagraphArgs): Int =
-    val console = Option(System.console()).map(c => (p: String) => Option(c.readPassword(p)))
+    val console = PasswordInput.terminal(Option(System.console())).map(c => (p: String) => Option(c.readPassword(p)))
 
     PasswordInput.read(console, () => Option(scala.io.StdIn.readLine())) match
       case Left(err) =>

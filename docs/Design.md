@@ -435,15 +435,18 @@ declared.
 
 ### Declaring and building
 
-`declareIndex(label, key, unique)` refuses a label or key over `propertyKeyLimit` before any I/O, then is one Aspen
-transaction: it allocates the index tree's host, writes the label's catalog key with the definition added as
-`Building` (the generation pin, above), and enrols an `IndexBuildTask` whose task id is the index's UUID. It fails
+`declareIndex(label, key, unique, element)` declares an index on a vertex label (`element` `Vertex`, the default) or an
+edge label (`Edge`); the two namespaces are apart, so a vertex label and an edge label of one name are unrelated. It
+refuses a label or key over `propertyKeyLimit` before any I/O, then is one Aspen transaction: it allocates the index
+tree's host, writes the label's catalog key with the definition added as `Building` (the generation pin, above), and
+enrols an `IndexBuildTask` whose task id is the index's UUID. It fails
 `IndexAlreadyExists` if the label has an index on the key, and `IndexCatalogFull` as above. An aborted attempt is tried
 again, reading afresh, up to 5 times; one of unknown outcome fails `CommitOutcomeUnknown`.
 
 `IndexBuildTask` is an Aspen system durable task, run by the hosts. Its state, fixed at enrolment, names the database,
-the label, the key and the index. Its progress is a `BuildProgress` record under the index host's `build` key: whether
-the build started, the host of the label's tree, the last label tree key done, and the number of vertices indexed. The
+the label, the key, the index and the element kind. Its progress is a `BuildProgress` record under the index host's
+`build` key: whether the build started, the host of the label's tree, the last label tree key done, and the number of
+vertices or edges indexed. The
 catalog key is never written for progress, as that would bounce the label's writers. The first step reads the label's
 tree host as it is then and stores it in the progress (a label with no tree has nothing to index: the index becomes
 `Ready`). Each later step reads the catalog key (a definition gone, `Ready` or `Failed` ends the task), the progress,
@@ -495,13 +498,29 @@ the declaration: every vertex in a newer tree of the label was added since, and 
 one commit, such as a hub whose edges are still embedded, can delay it, the liveness risk the durable removal's cleanup
 has too.
 
-`listIndexes()` yields each definition's label, key, unique flag and state, and for a `Building` index the vertices
-indexed so far, read from its host (none if the host was deleted under the read: the index was dropped).
+**Building an edge index** (`EdgeBuildStep`) walks the edge label's tree the same way, and reads the removal register
+after the progress. For each entry it reads the outgoing vertex the entry names and finds the edge's out copy of the
+entry's creating token, embedded or along the out overflow list from its head as far as the node holding it. An edge
+with no such copy, whose edge id-index key no longer names it (live, of that vertex and token), with an end the
+register names (dangling: lookups hide it, and its cleanup may already have passed), or without the key is skipped.
+The entry is an `EdgeIndexEntry` (edge id, out id and pointer, in id and pointer, token). The step's transaction
+shared-locks the object holding each out copy (the vertex or the overflow node; once each, a step that read one at two
+revisions raced) and each property tree node holding a value: every change of an edge's embedded properties, and its
+removal, rewrites both copies; a change in its tree rewrites the node; a copy moved between overflow nodes rewrites the
+node it leaves. It guards each edge's id-index key at its revision as read, shared, and the edge catalog key, and
+updates the `build` key, its pin. In a unique index a key held by a dangling edge is overwritten at its revision as
+read, as a commit claims it; a key held by a live edge that, read afresh with the register read afresh, holds the value
+fails the index. Commits do not maintain edge indexes yet (open work of the edge property indexes plan), so an edge
+index is exact only over edges unchanged since its declaration.
+
+`listIndexes()` yields each definition's element kind, label, key, unique flag and state, vertex indexes first, and for
+a `Building` index the vertices or edges indexed so far, read from its host (none if the host was deleted under the
+read: the index was dropped).
 
 ### Dropping
 
-`dropIndex(label, key)` is one Aspen transaction, retried as a declaration is: it removes the definition from the
-label's catalog key at its revision (deleting the key if it was the last), with the generation pin, and enrols an
+`dropIndex(label, key, element)` is one Aspen transaction, retried as a declaration is: it removes the definition from
+the label's catalog key at its revision (deleting the key if it was the last), with the generation pin, and enrols an
 `IndexDropTask` whose task id is derived from the index's UUID (not the UUID itself, as the build's task may still
 exist). It fails `IndexNotFound` if the label has no index on the key. A running build finds the definition gone at
 its next step, or its catalog guard fails, and ends; commits in flight collide on their guards, and their next attempt

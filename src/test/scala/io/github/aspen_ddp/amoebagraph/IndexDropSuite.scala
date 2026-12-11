@@ -49,7 +49,7 @@ class IndexDropSuite extends SystemTaskSuite:
     loop()
 
   private def buildUntilIndexing(db: GraphDatabase, index: UUID, steps: Int)(using ExecutionContext): Future[Unit] =
-    IndexBuild.step(db, "person", "email", index, 100).flatMap: _ =>
+    IndexBuild.step(db, IndexedElement.Vertex, "person", "email", index, 100).flatMap: _ =>
       db.listIndexes().flatMap: all =>
         if all.exists(_.indexed.exists(_ > 0)) then Future.unit
         else if steps > 1 then buildUntilIndexing(db, index, steps - 1)

@@ -185,23 +185,28 @@ class GraphDatabase(val client: AspenClient,
                           (fn: Vertex => Future[Unit]): Future[Unit] =
     IndexLookups.inRange(this, label, key, from, to)(fn)
 
-  /** Declares an index on property `key` of the vertices of label `label`, unique or not. Completes once declared:
-    * the index is then `Building`, and a system task run by Aspen's hosts (`impl.index.IndexBuildTask`) enters the
-    * label's existing vertices, after which it is `Ready`, or `Failed` with the reason (a value over
-    * `DatabaseConfig.indexedValueLimit`, or, for a unique index, a value two vertices hold). Fails `LabelTooLarge` or
-    * `PropertyKeyTooLarge` before any I/O, `IndexAlreadyExists` if the label has an index on the key, and
-    * `IndexCatalogFull` if the label has 64 indexes or the catalog is full
+  /** Declares an index on property `key` of the vertices of label `label`, or with `element` `Edge` of the edges of
+    * edge label `label`, unique or not. A vertex label and an edge label of one name are unrelated. Completes once
+    * declared: the index is then `Building`, and a system task run by Aspen's hosts (`impl.index.IndexBuildTask`)
+    * enters the label's existing vertices or edges, after which it is `Ready`, or `Failed` with the reason (a value
+    * over `DatabaseConfig.indexedValueLimit`, or, for a unique index, a value two vertices or edges hold). Fails
+    * `LabelTooLarge` or `PropertyKeyTooLarge` before any I/O, `IndexAlreadyExists` if the label has an index on the
+    * key, and `IndexCatalogFull` if the label has 64 indexes or the catalog is full
     */
-  def declareIndex(label: String, key: String, unique: Boolean = false): Future[Unit] =
-    IndexAdmin.declare(this, label, key, unique)
+  def declareIndex(label: String, key: String, unique: Boolean = false,
+                   element: IndexedElement = IndexedElement.Vertex): Future[Unit] =
+    IndexAdmin.declare(this, label, key, unique, element)
 
-  /** Drops the index on property `key` of label `label`. Completes once its definition is removed; a system task run
-    * by Aspen's hosts (`impl.index.IndexDropTask`) then deletes its tree, and a build still running ends. Fails
-    * `IndexNotFound` if the label has no index on the key
+  /** Drops the index on property `key` of label `label`'s vertices, or edges with `element` `Edge`. Completes once
+    * its definition is removed; a system task run by Aspen's hosts (`impl.index.IndexDropTask`) then deletes its
+    * tree, and a build still running ends. Fails `IndexNotFound` if the label has no index on the key
     */
-  def dropIndex(label: String, key: String): Future[Unit] = IndexAdmin.drop(this, label, key)
+  def dropIndex(label: String, key: String, element: IndexedElement = IndexedElement.Vertex): Future[Unit] =
+    IndexAdmin.drop(this, label, key, element)
 
-  /** Every property index, sorted by label and key; a `Building` one with the vertices its build has indexed */
+  /** Every property index, vertex indexes then edge indexes, each sorted by label and key; a `Building` one with the
+    * vertices or edges its build has indexed
+    */
   def listIndexes(): Future[Vector[PropertyIndex]] = IndexAdmin.list(this)
 
   /** Queues the index keys the committed transaction `token` wrote as tombstones, when the cleanup runs */

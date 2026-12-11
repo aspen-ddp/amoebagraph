@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
-import io.github.aspen_ddp.amoebagraph.GraphDatabase
+import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{Collided, CommitLoop}
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.KeyNotAtRevision
@@ -18,7 +18,8 @@ import scala.util.{Failure, Success}
 
 /** The system durable task that builds a declared property index (`IndexBuild`), enrolled by the declaration
   * (`IndexAdmin.declare`) under the index's UUID as its task id. Aspen hosts run it: they load this type from
-  * AmoebaGraph's jar. Its state names the database, the label, the property key and the index, and never changes;
+  * AmoebaGraph's jar. Its state names the database, the label, the property key, the index and whether the label is
+  * a vertex or an edge label, and never changes;
   * the build's progress is in the index's host. A type UUID never changes once used.
   */
 object IndexBuildTask extends DurableTaskFactory:
@@ -29,13 +30,16 @@ object IndexBuildTask extends DurableTaskFactory:
   val LabelKey: Key = Key(2)
   val PropertyKey: Key = Key(3)
   val IndexKey: Key = Key(4)
+  /** The element kind's name (`IndexedElement`) */
+  val ElementKey: Key = Key(5)
 
   /** The batch of a step after a success */
   val FullBatch: Int = 100
 
-  def initialState(database: UUID, label: String, key: String, index: UUID): Map[Key, Array[Byte]] =
+  def initialState(database: UUID, label: String, key: String, index: UUID,
+                   element: IndexedElement): Map[Key, Array[Byte]] =
     Map(DatabaseKey -> uuid2byte(database), LabelKey -> label.getBytes(UTF_8), PropertyKey -> key.getBytes(UTF_8),
-      IndexKey -> uuid2byte(index))
+      IndexKey -> uuid2byte(index), ElementKey -> element.toString.getBytes(UTF_8))
 
   /** The task id of an index's build: the index's UUID, so an attempt after one of unknown outcome does not enrol it
     * again
@@ -68,7 +72,7 @@ object IndexBuildTask extends DurableTaskFactory:
                  taskExecutor: TaskExecutor): DurableTask =
     new IndexBuildTask(client, pointer, byte2uuid(state(DatabaseKey).value.bytes),
       String(state(LabelKey).value.bytes, UTF_8), String(state(PropertyKey).value.bytes, UTF_8),
-      byte2uuid(state(IndexKey).value.bytes))
+      byte2uuid(state(IndexKey).value.bytes), IndexedElement.valueOf(String(state(ElementKey).value.bytes, UTF_8)))
 
 /** Runs `IndexBuild.step` until one is `Finished`, loading the database `database` through its own client first. A
   * failed load or step is tried again after a random wait of up to a second (`CommitLoop.defaultBackoff`), with no
@@ -77,7 +81,7 @@ object IndexBuildTask extends DurableTaskFactory:
   * `completed` with None when done; fails it with `TaskStopped` when stopped.
   */
 class IndexBuildTask(client: AspenClient, val taskPointer: DurableTaskPointer, database: UUID, label: String,
-                     key: String, index: UUID) extends DurableTask with Logging:
+                     key: String, index: UUID, element: IndexedElement) extends DurableTask with Logging:
 
   private given ExecutionContext = client.clientContext
 
@@ -91,7 +95,8 @@ class IndexBuildTask(client: AspenClient, val taskPointer: DurableTaskPointer, d
   private val unexpectedLog = LogRateLimit(IndexBuildTask.UnexpectedFailureLogPeriod.toMillis)
 
   private def describe =
-    s"the build task ${taskPointer.kvPointer.id} of index $index on property '$key' of label '$label'"
+    s"the build task ${taskPointer.kvPointer.id} of index $index on property '$key' of " +
+      s"${element.toString.toLowerCase} label '$label'"
 
   private def report(what: String, e: Throwable): Unit =
     if IndexBuildTask.isRace(e) then
@@ -117,7 +122,7 @@ class IndexBuildTask(client: AspenClient, val taskPointer: DurableTaskPointer, d
     if isStopped then
       Future.failed(TaskStopped())
     else
-      Future.delegate(IndexBuild.step(db, label, key, index, batch)).transformWith:
+      Future.delegate(IndexBuild.step(db, element, label, key, index, batch)).transformWith:
         case Success(BuildOutcome.Finished) => Future.unit
         case Success(BuildOutcome.Continue) => build(db, IndexBuildTask.nextBatch(batch, None), 0)
         case Failure(e) =>

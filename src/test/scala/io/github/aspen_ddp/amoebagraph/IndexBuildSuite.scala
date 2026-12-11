@@ -44,7 +44,7 @@ class IndexBuildSuite extends SystemTaskSuite:
                       (using ExecutionContext): Future[Int] =
     definition(db, label, key).flatMap: d =>
       def loop(n: Int): Future[Int] =
-        IndexBuild.step(db, label, key, d.uuid, batch).flatMap:
+        IndexBuild.step(db, IndexedElement.Vertex, label, key, d.uuid, batch).flatMap:
           case BuildOutcome.Finished => Future.successful(n + 1)
           case BuildOutcome.Continue => loop(n + 1)
       loop(0)
@@ -54,7 +54,7 @@ class IndexBuildSuite extends SystemTaskSuite:
                         (using ExecutionContext): Future[Unit] =
     definition(db, label, key).flatMap: d =>
       def loop(): Future[Unit] =
-        IndexBuild.step(db, label, key, d.uuid, batch).transformWith:
+        IndexBuild.step(db, IndexedElement.Vertex, label, key, d.uuid, batch).transformWith:
           case Success(BuildOutcome.Finished) => Future.unit
           case Success(BuildOutcome.Continue) => loop()
           case Failure(e) if IndexBuildTask.isRace(e) => loop()
@@ -206,9 +206,9 @@ class IndexBuildSuite extends SystemTaskSuite:
         tx.setVertexProperty(id("d"), "body", filled(300, 1))))
       _ <- db.declareIndex("doc", "body")
       d <- definition(db, "doc", "body")
-      start <- IndexBuild.step(db, "doc", "body", d.uuid, 100)
+      start <- IndexBuild.step(db, IndexedElement.Vertex, "doc", "body", d.uuid, 100)
       // The step reads the 300 bytes; a commit makes the value small before the step writes Failed
-      raced <- IndexBuild.runStep(db, "doc", "body", d.uuid, 100, () =>
+      raced <- IndexBuild.runStep(db, IndexedElement.Vertex, "doc", "body", d.uuid, 100, () =>
         commitAll(db, Vector(tx => tx.setVertexProperty(id("d"), "body", bytes("small"))))).failed
       building <- db.listIndexes()
       _ <- runSteps(db, "doc", "body", 100)
@@ -236,11 +236,11 @@ class IndexBuildSuite extends SystemTaskSuite:
       d <- definition(db, "user", "login")
       // The start, then u0 to u6 one at a time: u2's entry is in the tree
       _ <- (0 until 8).foldLeft(Future.unit)((done, _) =>
-        done.flatMap(_ => IndexBuild.step(db, "user", "login", d.uuid, 1).map(_ => ())))
+        done.flatMap(_ => IndexBuild.step(db, IndexedElement.Vertex, "user", "login", d.uuid, 1).map(_ => ())))
       // u7's step finds u2's entry and u2 holding the value; u2 changes before the Failed write
-      raced <- IndexBuild.runStep(db, "user", "login", d.uuid, 1, () => changeU2(db)).failed
+      raced <- IndexBuild.runStep(db, IndexedElement.Vertex, "user", "login", d.uuid, 1, () => changeU2(db)).failed
       // u2's change moved its entry to its new value: the next step indexes u7
-      _ <- IndexBuild.step(db, "user", "login", d.uuid, 1)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "user", "login", d.uuid, 1)
       listed <- db.listIndexes()
       found <- treeEntries(d.host)
     yield
@@ -280,7 +280,8 @@ class IndexBuildSuite extends SystemTaskSuite:
       tx =>
         tx.addVertex(id(f"v$i%02d"), "item")
         tx.setVertexProperty(id(f"v$i%02d"), "sku", bytes(s"sku$i"))
-    def step(db: GraphDatabase, uuid: java.util.UUID) = IndexBuild.step(db, "item", "sku", uuid, 10)
+    def step(db: GraphDatabase, uuid: java.util.UUID) =
+      IndexBuild.step(db, IndexedElement.Vertex, "item", "sku", uuid, 10)
     for
       db <- newDatabase()
       _ <- commitAll(db, ops)
@@ -312,9 +313,9 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- people(db)
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100)
       // The step reads p3's value, then p3's value changes before the step commits
-      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () =>
+      raced <- IndexBuild.runStep(db, IndexedElement.Vertex, "person", "email", d.uuid, 100, () => Future.unit, () =>
         commitAll(db, Vector(tx => tx.setVertexProperty(id("p3"), "email", bytes("changed@x"))))).failed
       progress <- db.listIndexes()
       _ <- buildToEnd(db, "person", "email", 100)
@@ -335,11 +336,11 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- people(db, _ == 3)
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100)
       before <- db.reads.vertex(id("p3"))
       // p3's value is in its property tree: the change writes the tree's node, and the step's lock on that node, as
       // read, aborts it
-      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () =>
+      raced <- IndexBuild.runStep(db, IndexedElement.Vertex, "person", "email", d.uuid, 100, () => Future.unit, () =>
         commitAll(db, Vector(tx => tx.setVertexProperty(id("p3"), "email", bytes("changed@x"))))).failed
       after <- db.reads.vertex(id("p3"))
       _ <- buildToEnd(db, "person", "email", 100)
@@ -364,10 +365,10 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- people(db)
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 3)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 3)
       // Between a step's read and its commit, one vertex is added behind the walk and one ahead of it, which the walk
       // reaches and enters again
-      hooked <- IndexBuild.runStep(db, "person", "email", d.uuid, 3, () => Future.unit, () =>
+      hooked <- IndexBuild.runStep(db, IndexedElement.Vertex, "person", "email", d.uuid, 3, () => Future.unit, () =>
         add(db, "a-new").flatMap(_ => add(db, "q-new")))
       before <- indexed(db, "person", "email")
       _ <- buildToEnd(db, "person", "email", 3)
@@ -391,9 +392,10 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- people(db)
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100)
       // p3 is removed between the step's read and its commit; p7 after the aborted step, before the next reads it
-      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () => remove(db, "p3")).failed
+      raced <- IndexBuild.runStep(db, IndexedElement.Vertex, "person", "email", d.uuid, 100, () => Future.unit,
+        () => remove(db, "p3")).failed
       _ <- remove(db, "p7")
       _ <- buildToEnd(db, "person", "email", 100)
       found <- indexed(db, "person", "email")
@@ -412,8 +414,8 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
       // The start takes the label's tree; a step enters p0 to p2
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 3)
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 3)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 3)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 3)
       oldTree <- db.reads.labelHostRead(IndexKind.VertexLabel, "person")
       // 1. Every vertex is removed, deleting the entries the build made
       _ <- commitAll(db, (0 until 10).toVector.map[GraphTransaction => Unit](i => _.removeVertex(id(s"p$i"))))
@@ -445,11 +447,11 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- people(db)
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100)
       // The index is dropped between the step's read and its commit; its drop task is never run here
-      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () =>
+      raced <- IndexBuild.runStep(db, IndexedElement.Vertex, "person", "email", d.uuid, 100, () => Future.unit, () =>
         db.dropIndex("person", "email").flatMap(_ => waitForTransactionsToComplete())).failed
-      next <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      next <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100)
       listed <- db.listIndexes()
       entries <- treeEntries(d.host)
     yield
@@ -476,10 +478,10 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- db.declareIndex("person", "email", unique)
       d <- definition(db, "person", "email")
       // The first step takes the label's tree and enters nothing
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100)
       _ <- commitRacing(db, db.newTransaction(), Vector(op), attempts,
         maxObjectsPerRemoval = if durable then 0 else CommitAttempt.MaxObjectsPerRemoval, atCommit = atCommit)(
-        IndexBuild.step(db, "person", "email", d.uuid, 100).map(o => stepped.set(Some(o))))
+        IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100).map(o => stepped.set(Some(o))))
       _ <- waitForTransactionsToComplete()
       _ <- buildToEnd(db, "person", "email", 100)
       _ <- assertExact(db, "person", "email")

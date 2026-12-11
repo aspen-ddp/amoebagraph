@@ -19,10 +19,11 @@ enum BuildOutcome:
   /** The definition is Ready or Failed, or gone */
   case Finished
 
-/** The build of a property index over the vertices its label had when it was declared. Each step walks the next batch
-  * of the label's tree from the progress kept under the index host's `build` key (`IndexTrees`), and enters the
-  * vertices that hold the key in one transaction. That transaction shared-locks each such vertex, and the property tree
-  * node holding the value, at its revision as read, so it commits only if the values are still those read; guards each
+/** The build of a property index over the vertices its label had when it was declared (an edge index's: the edges,
+  * `EdgeBuildStep`). Each step walks the next batch of the label's tree from the progress kept under the index host's
+  * `build` key (`IndexTrees`), and enters the vertices that hold the key in one transaction. That
+  * transaction shared-locks each such vertex, and the property tree node holding the value, at its revision as read,
+  * so it commits only if the values are still those read; guards each
   * such vertex's key in the vertex index at its revision as read, shared, so a durable removal of the vertex (which
   * tombstones the key and leaves the vertex as it is) aborts it; guards the label's catalog key, so a drop or a failure
   * of the index stops it; and updates the `build` key at its revision as read, its pin, so two runners never apply one
@@ -35,29 +36,45 @@ enum BuildOutcome:
   */
 object IndexBuild:
 
-  /** One step of the build of index `uuid` of (label, key) in database `db`, indexing at most `batch` vertices */
-  def step(db: GraphDatabase, label: String, key: String, uuid: UUID, batch: Int): Future[BuildOutcome] =
-    runStep(db, label, key, uuid, batch, () => Future.unit)
+  /** One step of the build of index `uuid` of (label, key) of `element`s in database `db`, indexing at most `batch`
+    * vertices or edges
+    */
+  def step(db: GraphDatabase, element: IndexedElement, label: String, key: String, uuid: UUID,
+           batch: Int): Future[BuildOutcome] =
+    runStep(db, element, label, key, uuid, batch, () => Future.unit)
 
   /** `step`, running `beforeFailure` before the transaction that writes the index Failed is staged, and
     * `beforeCommit` before the transaction that enters a batch is: tests change a value, or remove a vertex, there
     */
-  private[amoebagraph] def runStep(db: GraphDatabase, label: String, key: String, uuid: UUID, batch: Int,
-                                   beforeFailure: () => Future[Unit],
+  private[amoebagraph] def runStep(db: GraphDatabase, element: IndexedElement, label: String, key: String, uuid: UUID,
+                                   batch: Int, beforeFailure: () => Future[Unit],
                                    beforeCommit: () => Future[Unit] = () => Future.unit): Future[BuildOutcome] =
     given ExecutionContext = db.client.clientContext
-    IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: catalog =>
+    IndexCatalog.read(db.client, db.indexCatalog, element, label).flatMap: catalog =>
       catalog.definitions.find(_.uuid == uuid) match
         case Some(d) if d.state == IndexState.Building =>
           IndexTrees.readProgress(db.client, d.host).flatMap: read =>
-            if read.progress.started then new BuildStep(db, catalog, d, read, batch, beforeFailure, beforeCommit).run()
-            else start(db, catalog, d, read)
+            if !read.progress.started then
+              start(db, catalog, d, read)
+            else
+              element match
+                case IndexedElement.Vertex =>
+                  new BuildStep(db, catalog, d, read, batch, beforeFailure, beforeCommit).run()
+                case IndexedElement.Edge =>
+                  // Read after the progress: an edge dangling by then is skipped, as its cleanup may have passed
+                  db.reads.removals().flatMap: register =>
+                    new EdgeBuildStep(db, catalog, d, read, register, batch, beforeFailure, beforeCommit).run()
         case _ => Future.successful(BuildOutcome.Finished)
 
-  /** The first step: takes the host of the label's tree as it is now. A label with no tree has no vertices to index */
+  /** The label index of `element`s' labels */
+  private def labelKind(element: IndexedElement): IndexKind = element match
+    case IndexedElement.Vertex => IndexKind.VertexLabel
+    case IndexedElement.Edge => IndexKind.EdgeLabel
+
+  /** The first step: takes the host of the label's tree as it is now. A label with no tree has nothing to index */
   private def start(db: GraphDatabase, catalog: LabelIndexes, d: IndexDefinition, read: ReadProgress)
                    (using ExecutionContext): Future[BuildOutcome] =
-    db.reads.labelHostRead(IndexKind.VertexLabel, catalog.label).flatMap:
+    db.reads.labelHostRead(labelKind(catalog.element), catalog.label).flatMap:
       case None => setState(db, catalog, d, IndexState.Ready)
       case Some(lh) =>
         db.client.transact: tx =>
@@ -67,6 +84,61 @@ object IndexBuild:
           Future.unit
         .map(_ => BuildOutcome.Continue)
 
+  /** The next entries of the label's tree after the last one done (`read`), at most `batch`. A label tree found
+    * deleted has none: the sweep deletes only an empty tree, and a newer tree of the label holds only vertices or
+    * edges added since the declaration, whose commits maintain the index
+    */
+  private[index] def walk(db: GraphDatabase, d: IndexDefinition, read: ReadProgress, batch: Int)
+                         (using ExecutionContext): Future[Vector[(Key, LabelEntry)]] =
+    val labelHost = read.progress.labelHost.getOrElse(
+      throw IllegalStateException(s"the build of index ${d.uuid} started without a label tree"))
+    val last = read.progress.lastKey.map(b => Key(b.toByteArray))
+    val taken = AtomicReference(Vector.empty[(Key, LabelEntry)])
+    db.indexes.labelTree(labelHost).flatMap: tree =>
+      tree.foreachFrom(last.getOrElse(Key.AbsoluteMinimum), (_, k, vs) =>
+        if !last.contains(k) && taken.get.size < batch then
+          taken.updateAndGet(_ :+ (k -> ObjectReads.labelEntry(vs.value)))
+        Future.unit,
+        () => taken.get.size >= batch)
+    .map(_ => taken.get)
+    .recoverWith:
+      case e: InvalidObject if e.provesDeletion =>
+        db.client.readMetadataOptional(labelHost).flatMap:
+          case None => Future.successful(Vector())
+          case Some(_) => Future.failed(e)
+
+  /** The progress after a batch whose last label tree key is `last`, `entered` of whose entries hold the key */
+  private[index] def advanced(read: ReadProgress, last: Key, entered: Int): BuildProgress =
+    read.progress.copy(lastKey = Some(ByteString.copyFrom(last.bytes)), indexed = read.progress.indexed + entered)
+
+  /** A value's size in bytes */
+  private[index] def size(v: StoredValue): Int = v match
+    case StoredValue.Inline(bytes) => bytes.size
+    case StoredValue.Large(_, size) => size
+
+  /** Whether the value is over the limit of indexed values: a large value always is */
+  private[index] def tooLarge(v: StoredValue, limit: Int): Boolean = v match
+    case StoredValue.Inline(bytes) => bytes.size > limit
+    case StoredValue.Large(_, _) => true
+
+  /** The bytes of a value that is not too large */
+  private[index] def bytes(v: StoredValue): ByteString = v match
+    case StoredValue.Inline(bytes) => bytes
+    case StoredValue.Large(_, _) => throw IllegalStateException("a large value is never indexed")
+
+  /** The value of property `key` in `props`, with the property tree node holding it, at its revision as read, when
+    * the properties are in a tree: the value is read from the node a step locks, so the lock covers the value as read
+    */
+  private[index] def lockedValue(db: GraphDatabase, props: PropertySet, key: String)(using ExecutionContext)
+      : Future[Option[(StoredValue, Option[(ObjectPointer, ObjectRevision)])]] = props match
+    case PropertySet.Embedded(entries) =>
+      Future.successful(entries.get(key).map(_ -> None))
+    case PropertySet.Tree(host) =>
+      val propertyKey = PropertyTree.key(key)
+      db.reads.propertyTree(host).flatMap(_.getContainingNode(propertyKey)).map: onode =>
+        onode.flatMap: node =>
+          node.get(propertyKey).map(v => PropertyTree.storedValue(v) -> Some(node.pointer -> node.revision))
+
   /** Writes the definition's state at the catalog key's revision as read, in a transaction of its own, which also
     * shared-locks each of `locks` at its revision: the objects holding what the state was decided from
     */
@@ -75,7 +147,7 @@ object IndexBuild:
                              (using ExecutionContext): Future[BuildOutcome] =
     db.client.transact: tx =>
       given Transaction = tx
-      locks.foreach((p, r) => tx.sharedLockRevision(p, r))
+      locks.distinct.foreach((p, r) => tx.sharedLockRevision(p, r))
       IndexCatalog.stageWrite(db.indexCatalog, catalog,
         catalog.definitions.map(x => if x.uuid == d.uuid then x.copy(state = state) else x))
       Future.unit
@@ -94,12 +166,15 @@ private final class BuildStep(db: GraphDatabase, catalog: LabelIndexes, d: Index
                               batch: Int, beforeFailure: () => Future[Unit], beforeCommit: () => Future[Unit])
                              (using ExecutionContext):
 
+  import IndexBuild.{bytes, size}
+
   private val client = db.client
   private val limit = db.config.indexedValueLimit
-  private val propertyKey = PropertyTree.key(d.propertyKey)
+
+  private def tooLarge(v: StoredValue) = IndexBuild.tooLarge(v, limit)
 
   def run(): Future[BuildOutcome] =
-    walk().flatMap: taken =>
+    IndexBuild.walk(db, d, read, batch).flatMap: taken =>
       if taken.isEmpty then
         IndexBuild.setState(db, catalog, d, IndexState.Ready)
       else
@@ -109,35 +184,12 @@ private final class BuildStep(db: GraphDatabase, catalog: LabelIndexes, d: Index
             case Some(f) =>
               fail(s"value of ${size(f.value)} bytes over the limit of $limit bytes", f.locks)
             case None =>
-              val progress = read.progress.copy(lastKey = Some(ByteString.copyFrom(taken.last._1.bytes)),
-                indexed = read.progress.indexed + fs.size)
+              val progress = IndexBuild.advanced(read, taken.last._1, fs.size)
               IndexTrees.tree(client, d.host).flatMap(tree => enter(tree, fs, progress))
 
   /** Writes the index Failed, locking `locks`, the objects holding the values that failed it, as read */
   private def fail(reason: String, locks: Seq[(ObjectPointer, ObjectRevision)]): Future[BuildOutcome] =
     beforeFailure().flatMap(_ => IndexBuild.setState(db, catalog, d, IndexState.Failed(reason), locks))
-
-  /** The next entries of the label's tree after the last one done, at most `batch`. A label tree found deleted has
-    * none: the sweep deletes only an empty tree, and a newer tree of the label holds only vertices added since the
-    * declaration, whose commits maintain the index
-    */
-  private def walk(): Future[Vector[(Key, LabelEntry)]] =
-    val labelHost = read.progress.labelHost.getOrElse(
-      throw IllegalStateException(s"the build of index ${d.uuid} started without a label tree"))
-    val last = read.progress.lastKey.map(b => Key(b.toByteArray))
-    val taken = AtomicReference(Vector.empty[(Key, LabelEntry)])
-    db.indexes.labelTree(labelHost).flatMap: tree =>
-      tree.foreachFrom(last.getOrElse(Key.AbsoluteMinimum), (_, k, vs) =>
-        if !last.contains(k) && taken.get.size < batch then
-          taken.updateAndGet(_ :+ (k -> ObjectReads.labelEntry(vs.value)))
-        Future.unit,
-        () => taken.get.size >= batch)
-    .map(_ => taken.get)
-    .recoverWith:
-      case e: InvalidObject if e.provesDeletion =>
-        client.readMetadataOptional(labelHost).flatMap:
-          case None => Future.successful(Vector())
-          case Some(_) => Future.failed(e)
 
   /** The vertex of the label tree entry, if it still exists as that entry's and holds the key */
   private def found(entry: LabelEntry): Future[Option[Found]] =
@@ -148,30 +200,10 @@ private final class BuildStep(db: GraphDatabase, catalog: LabelIndexes, d: Index
           // Read after the vertex: a key no longer holding it is of a vertex removed since, which is not entered
           db.reads.indexEntry(IndexKind.Vertex, rv.record.id).flatMap:
             case Some(index) if index.entry.live.exists(_.id == rv.pointer.id) =>
-              rv.record.properties match
-                case PropertySet.Embedded(entries) =>
-                  Future.successful(entries.get(d.propertyKey).map(v => Found(rv, entry, v, None, index.revision)))
-                case PropertySet.Tree(host) =>
-                  // The value is read from the node that is locked, so the lock covers the value as read
-                  db.reads.propertyTree(host).flatMap(_.getContainingNode(propertyKey)).map: onode =>
-                    onode.flatMap: node =>
-                      node.get(propertyKey).map: v =>
-                        Found(rv, entry, PropertyTree.storedValue(v), Some(node.pointer -> node.revision),
-                          index.revision)
+              IndexBuild.lockedValue(db, rv.record.properties, d.propertyKey).map(_.map: (v, node) =>
+                Found(rv, entry, v, node, index.revision))
             case _ => Future.successful(None)
         case _ => Future.successful(None)
-
-  private def size(v: StoredValue): Int = v match
-    case StoredValue.Inline(bytes) => bytes.size
-    case StoredValue.Large(_, size) => size
-
-  private def tooLarge(v: StoredValue): Boolean = v match
-    case StoredValue.Inline(bytes) => bytes.size > limit
-    case StoredValue.Large(_, _) => true
-
-  private def bytes(v: StoredValue): ByteString = v match
-    case StoredValue.Inline(bytes) => bytes
-    case StoredValue.Large(_, _) => throw IllegalStateException("a large value is never indexed")
 
   /** Enters the batch's vertices into the index, as the index is unique or not */
   private def enter(tree: TieredKeyValueList, fs: Vector[Found], progress: BuildProgress)

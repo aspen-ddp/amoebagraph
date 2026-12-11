@@ -340,11 +340,11 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
       // The first step takes the label's tree; the next reads both vertices, and a is removed before it commits
-      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
-      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit,
+      _ <- IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100)
+      raced <- IndexBuild.runStep(db, IndexedElement.Vertex, "person", "email", d.uuid, 100, () => Future.unit,
         () => removeDurably(db, "a")).failed
       _ <- {
-        def loop(): Future[Unit] = IndexBuild.step(db, "person", "email", d.uuid, 100).flatMap:
+        def loop(): Future[Unit] = IndexBuild.step(db, IndexedElement.Vertex, "person", "email", d.uuid, 100).flatMap:
           case BuildOutcome.Finished => Future.unit
           case BuildOutcome.Continue => loop()
         loop()

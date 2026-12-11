@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexDefinition, IndexKeys, IndexTrees}
-import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, RecordCodec, UniqueEntry}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeIndexEntry, LabelEntry, RecordCodec, UniqueEntry}
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.common.metadata.HostId
 import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
@@ -63,16 +63,17 @@ abstract class SystemTaskSuite extends GraphTestSuite:
       case m: ExecuteSystemTask => runner.receive(m)
       case _ => ()
 
-  /** Polls `listIndexes`, handing the runner the tasks the service dispatches, until the index of (label, key) has a
-    * state `matches` holds for, for at most 120 s. Yields the index as then listed
+  /** Polls `listIndexes`, handing the runner the tasks the service dispatches, until the index of (label, key) of
+    * `element`s has a state `matches` holds for, for at most 120 s. Yields the index as then listed
     */
-  protected def awaitState(db: GraphDatabase, label: String, key: String, runner: SystemTaskRunner)
-                        (matches: IndexState => Boolean)(using ExecutionContext): Future[PropertyIndex] =
+  protected def awaitState(db: GraphDatabase, label: String, key: String, runner: SystemTaskRunner,
+                           element: IndexedElement = IndexedElement.Vertex)
+                          (matches: IndexState => Boolean)(using ExecutionContext): Future[PropertyIndex] =
     val deadline = System.nanoTime() + Duration(120, "s").toNanos
     def loop(): Future[PropertyIndex] =
       deliverTasks(runner)
       db.listIndexes().flatMap: all =>
-        val found = all.find(i => i.label == label && i.key == key)
+        val found = all.find(i => i.element == element && i.label == label && i.key == key)
         found match
           case Some(i) if matches(i.state) => Future.successful(i)
           case _ if System.nanoTime() > deadline =>
@@ -84,10 +85,16 @@ abstract class SystemTaskSuite extends GraphTestSuite:
                         (using ExecutionContext): Future[PropertyIndex] =
     awaitState(db, label, key, runner)(_ == state)
 
-  /** The definition of the index on (label, key), as the catalog holds it */
-  protected def definition(db: GraphDatabase, label: String, key: String)
+  protected def awaitState(db: GraphDatabase, label: String, key: String, state: IndexState, runner: SystemTaskRunner,
+                           element: IndexedElement)(using ExecutionContext): Future[PropertyIndex] =
+    awaitState(db, label, key, runner, element)(_ == state)
+
+  /** The definition of the index on (label, key) of `element`s, as the catalog holds it */
+  protected def definition(db: GraphDatabase, label: String, key: String,
+                           element: IndexedElement = IndexedElement.Vertex)
                           (using ExecutionContext): Future[IndexDefinition] =
-    IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, label).map(_.find(key).getOrElse(fail(s"no index on $label.$key")))
+    IndexCatalog.read(client, db.indexCatalog, element, label)
+      .map(_.find(key).getOrElse(fail(s"no $element index on $label.$key")))
 
   /** Every entry of the index tree hosted at `host` */
   protected def treeEntries(host: KeyValueObjectPointer)(using ExecutionContext): Future[Map[Key, Array[Byte]]] =
@@ -119,24 +126,73 @@ abstract class SystemTaskSuite extends GraphTestSuite:
     yield
       found.flatten.toMap
 
-  /** The entries of the index on (label, key), decoded, each as a unique entry holds it: a non-unique entry's id is
-    * its key's
+  /** The entries of the index on (label, key) of `element`s, decoded, each as a unique entry holds it: a non-unique
+    * vertex entry's id is its key's; an edge entry's pointer is its outgoing vertex's
     */
-  protected def indexEntries(db: GraphDatabase, label: String, key: String)
+  protected def indexEntries(db: GraphDatabase, label: String, key: String,
+                             element: IndexedElement = IndexedElement.Vertex)
                             (using ExecutionContext): Future[Map[Key, UniqueEntry]] =
-    definition(db, label, key).flatMap: d =>
+    definition(db, label, key, element).flatMap: d =>
       treeEntries(d.host).map(_.map: (k, v) =>
-        if d.unique then k -> RecordCodec.decodeUniqueEntry(v)
+        if element == IndexedElement.Edge then
+          val e = RecordCodec.decodeEdgeIndexEntry(v)
+          k -> UniqueEntry(e.id, e.out, e.token)
+        else if d.unique then k -> RecordCodec.decodeUniqueEntry(v)
         else
           val e = RecordCodec.decodeLabelEntry(v)
           k -> UniqueEntry(IndexKeys.idOf(k), e.pointer, e.token))
 
-  /** Asserts that the index on (label, key) is Ready and exact: it holds the entries a scan of the label finds */
-  protected def assertExact(db: GraphDatabase, label: String, key: String)(using ExecutionContext): Future[Unit] =
+  /** Asserts that the index on (label, key) of `element`s is Ready and exact: it holds the entries a scan of the label
+    * finds
+    */
+  protected def assertExact(db: GraphDatabase, label: String, key: String,
+                            element: IndexedElement = IndexedElement.Vertex)(using ExecutionContext): Future[Unit] =
+    if element == IndexedElement.Edge then
+      assertExactEdges(db, label, key)
+    else
+      for
+        listed <- db.listIndexes()
+        found <- indexEntries(db, label, key)
+        expected <- scanned(db, label, key)
+      yield
+        listed.filter(i => i.element == element && i.label == label && i.key == key).map(_.state) shouldBe
+          Vector(IndexState.Ready)
+        found shouldBe expected
+
+  /** The entries of the edge index on (label, key), decoded */
+  protected def edgeIndexEntries(db: GraphDatabase, label: String, key: String)
+                                (using ExecutionContext): Future[Map[Key, EdgeIndexEntry]] =
+    definition(db, label, key, IndexedElement.Edge).flatMap: d =>
+      treeEntries(d.host).map(_.map((k, v) => k -> RecordCodec.decodeEdgeIndexEntry(v)))
+
+  /** The entries the edge index on (label, key) should hold: one for each edge of the label holding the key, found by
+    * walking the label's edges (dangling ones are not walked) and reading each one's value
+    */
+  protected def scannedEdges(db: GraphDatabase, label: String, key: String)
+                            (using ExecutionContext): Future[Map[Key, EdgeIndexEntry]] =
+    val edges = java.util.concurrent.ConcurrentLinkedQueue[impl.ReadEdge]()
+    for
+      d <- definition(db, label, key, IndexedElement.Edge)
+      _ <- db.walks.edgesWithLabel(label)(e => Future.successful(edges.add(e)))
+      found <- Future.sequence(edges.toArray(Array.empty[impl.ReadEdge]).toVector.map: re =>
+        db.edgeProperty(re.copy.edgeId, key).map(_.map: value =>
+          val id = re.copy.edgeId
+          val k = if d.unique then IndexKeys.uniqueKey(value) else IndexKeys.entryKey(value, id)
+          k -> EdgeIndexEntry(id, re.outVertex.record.id, re.outVertex.pointer, re.copy.otherId, re.copy.other,
+            re.copy.token)))
+    yield
+      found.flatten.toMap
+
+  /** Asserts that the edge index on (label, key) is Ready and exact: it holds the entries a scan of the label's edges
+    * finds, dangling edges excluded
+    */
+  protected def assertExactEdges(db: GraphDatabase, label: String, key: String)
+                                (using ExecutionContext): Future[Unit] =
     for
       listed <- db.listIndexes()
-      found <- indexEntries(db, label, key)
-      expected <- scanned(db, label, key)
+      found <- edgeIndexEntries(db, label, key)
+      expected <- scannedEdges(db, label, key)
     yield
-      listed.filter(i => i.label == label && i.key == key).map(_.state) shouldBe Vector(IndexState.Ready)
+      listed.filter(i => i.element == IndexedElement.Edge && i.label == label && i.key == key).map(_.state) shouldBe
+        Vector(IndexState.Ready)
       found shouldBe expected

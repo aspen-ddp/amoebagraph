@@ -99,9 +99,14 @@ users, unchanged; `DatabaseRoot.decode` treats it as optional, and absent and em
   name, its iteration count, the salt and the hash, so the algorithm and cost can change later without breaking
   stored entries.
 - **Hashing.** PBKDF2-HMAC-SHA256 from the JDK, 600 000 iterations, a random 16-byte salt per user and a 32-byte hash,
-  compared in constant time (`MessageDigest.isEqual`). One hash takes about 0.3 s of CPU, so `putUser` and
-  `checkUser` hash on a fixed daemon pool of their own, one thread per processor (`UserStore`), never on the Aspen
-  client's context.
+  compared in constant time (`MessageDigest.isEqual`). One hash takes about 0.1 s on a recent desktop CPU (measured
+  ~95 ms on an i9-12900K), so `putUser` and `checkUser` hash on a fixed daemon pool of their own, one thread per
+  processor (`UserStore`), never on the Aspen client's context.
+- **No name enumeration by timing.** A check of a name that is not a user's, or one `Credential.nameKey` refuses,
+  hashes the password against a dummy credential (`Credential.verifyAbsent`: a random password at the default 600 000
+  iterations, created once, when first needed) and then answers false, so it takes as long as a real user's check and
+  its time does not tell which names are users. Only an empty or over-long password is refused before hashing, which
+  says nothing about names. Both `UserSnapshot.check` and `checkUser` follow this rule.
 - **Names and passwords.** A name is 1 to `min(256, propertyKeyLimit)` bytes of UTF-8 with no control characters,
   compared case-sensitively; within the key limit, the users tree's nodes split as the index trees' do. A password is
   1 to 1024 bytes of UTF-8, not normalised. `putUser` refuses others with `InvalidUser` before any I/O.

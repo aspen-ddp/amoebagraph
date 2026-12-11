@@ -2,12 +2,29 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.InvalidUser
-import io.github.aspen_ddp.amoebagraph.impl.DatabaseRoot
+import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, Indexes}
 import io.github.aspen_ddp.amoebagraph.impl.users.Credential
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, PutRequirement}
+import io.github.aspen_ddp.aspen.common.objects.{Key, Value}
+
+import java.nio.charset.StandardCharsets.UTF_8
 
 import scala.concurrent.{ExecutionContext, Future}
 
 class UserStoreSuite extends GraphTestSuite:
+
+  /** The median, over 3 runs after one to warm up, of the nanoseconds `check` takes */
+  private def medianNanos(check: () => Boolean): Long =
+    check()
+    val times = (1 to 3).map: _ =>
+      val start = System.nanoTime()
+      check()
+      System.nanoTime() - start
+    times.sorted.apply(1)
+
+  /** Whether an unknown name's check takes at least half the time of a known name's wrong-password check */
+  private def comparable(unknown: Long, known: Long): Boolean = unknown * 2 >= known
 
   /** Whether the database's root holds the `users` key, read afresh */
   private def rootHasUsers(db: GraphDatabase): Future[Boolean] =
@@ -137,3 +154,54 @@ class UserStoreSuite extends GraphTestSuite:
     snapshot.check("good", "") should be(false)
     snapshot.check("absent", "pw") should be(false)
     snapshot.check("", "pw") should be(false)
+
+  test("a snapshot's check of an absent or refused name takes as long as a real check"):
+    val snapshot = new UserSnapshot(Map("alice" -> Credential.create("pw")))
+    val known = medianNanos(() => snapshot.check("alice", "wrong"))
+    val unknown = medianNanos(() => snapshot.check("bob", "wrong"))
+    val refused = medianNanos(() => snapshot.check("", "wrong"))
+    info(s"median ms: known ${known / 1_000_000}, unknown ${unknown / 1_000_000}, refused ${refused / 1_000_000}")
+    withClue(s"known $known ns, unknown $unknown ns, refused $refused ns: "):
+      comparable(unknown, known) should be(true)
+      comparable(refused, known) should be(true)
+
+  atest("checkUser of an absent name takes as long as a real check"):
+    given ExecutionContext = executionContext
+    def once(db: GraphDatabase, name: String): Future[Long] =
+      val start = System.nanoTime()
+      db.checkUser(name, "wrong").map(_ => System.nanoTime() - start)
+    // One to warm up, then the median of 3, run one after another
+    def median(db: GraphDatabase, name: String): Future[Long] =
+      (1 to 4).foldLeft(Future.successful(Vector.empty[Long])): (acc, _) =>
+        acc.flatMap(times => once(db, name).map(times :+ _))
+      .map(_.drop(1).sorted.apply(1))
+    for
+      db <- newDatabase()
+      _ <- db.putUser("alice", "pw")
+      _ <- waitForTransactionsToComplete()
+      known <- median(db, "alice")
+      unknown <- median(db, "bob")
+    yield
+      info(s"median ms: known ${known / 1_000_000}, unknown ${unknown / 1_000_000}")
+      withClue(s"known $known ns, unknown $unknown ns: "):
+        comparable(unknown, known) should be(true)
+
+  atest("an entry whose credential cannot be decoded is listed but left out of users()"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- db.putUser("alice", "pw")
+      _ <- waitForTransactionsToComplete()
+      kvos <- client.read(db.rootPointer)
+      tree <- new KVObjectRootManager(client, Indexes.RootKey, DatabaseRoot.decode(kvos).users.get).getTree()
+      _ <- client.transact: t =>
+        given Transaction = t
+        // 0xFF is a field tag of wire type 7, which no protobuf decodes
+        tree.prepareSetPinned(Key("corrupt".getBytes(UTF_8)), Value(Array(0xFF.toByte)), PutRequirement.Checked)
+      _ <- waitForTransactionsToComplete()
+      names <- db.listUsers()
+      snapshot <- db.users()
+    yield
+      names should be(List("alice", "corrupt"))
+      snapshot.names should be(List("alice"))
+      snapshot.check("corrupt", "pw") should be(false)

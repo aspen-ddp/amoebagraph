@@ -44,6 +44,16 @@ object Credential:
     random.nextBytes(salt)
     Credential(Algorithm, iterations, ByteString.copyFrom(salt), ByteString.copyFrom(derive(password, salt, iterations)))
 
+  /** A credential of a random password, created when first needed, that nothing checked against it can match */
+  private lazy val absent: Credential = create(java.util.UUID.randomUUID().toString)
+
+  /** False, after hashing `password` as a check of a real user's would. A check of a name that is not a user's takes
+    * the time a real check does, so the time a check takes does not tell which names are users
+    */
+  def verifyAbsent(password: String): Boolean =
+    absent.verify(password)
+    false
+
   def decode(bytes: Array[Byte]): Credential =
     val pb = PbUserCredential.parseFrom(bytes)
     Credential(pb.algorithm, pb.iterations, pb.salt, pb.hash)

@@ -13,9 +13,15 @@ final class UserSnapshot private[amoebagraph](credentials: Map[String, Credentia
   def isEmpty: Boolean = credentials.isEmpty
 
   /** Whether `name` is a user whose password is `password`. Hashes on the calling thread, with no I/O. False for an
-    * absent name, a name or password `Credential` would refuse, and a credential that cannot be checked (corrupt)
+    * absent name, a name or password `Credential` would refuse, and a credential that cannot be checked (corrupt). An
+    * absent or refused name is checked against a dummy credential (`Credential.verifyAbsent`), taking a real check's
+    * time; only a refused password is answered without hashing
     */
   def check(name: String, password: String): Boolean =
-    Credential.nameKey(name, Credential.MaxNameBytes).isRight &&
-      Credential.checkPassword(password).isRight &&
-      credentials.get(name).exists(c => Try(c.verify(password)).getOrElse(false))
+    if Credential.checkPassword(password).isLeft then
+      false
+    else
+      credentials.get(name) match
+        case Some(c) if Credential.nameKey(name, Credential.MaxNameBytes).isRight =>
+          Try(c.verify(password)).getOrElse(false)
+        case _ => Credential.verifyAbsent(password)

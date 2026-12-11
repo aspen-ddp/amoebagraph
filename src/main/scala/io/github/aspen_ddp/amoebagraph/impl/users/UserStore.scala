@@ -89,21 +89,24 @@ final class UserStore(db: GraphDatabase) extends Logging:
             None
       new UserSnapshot(credentials.toMap)
 
+  /** An absent or refused name is checked against a dummy credential (`Credential.verifyAbsent`), taking a real check's
+    * time; only a refused password is answered without hashing
+    */
   def check(name: String, password: String): Future[Boolean] =
-    val checked = for
-      key <- Credential.nameKey(name, db.config.propertyKeyLimit)
-      _ <- Credential.checkPassword(password)
-    yield key
-    checked match
-      case Left(_) => Future.successful(false)
-      case Right(key) =>
-        usersTree().flatMap:
-          case None => Future.successful(None)
-          case Some(tree) => tree.get(key)
-        .flatMap:
-          case None => Future.successful(false)
-          case Some(held) =>
-            Future(Try(Credential.decode(held.value.bytes).verify(password)).getOrElse(false))(using UserStore.hashing)
+    def absent = Future(Credential.verifyAbsent(password))(using UserStore.hashing)
+    if Credential.checkPassword(password).isLeft then
+      Future.successful(false)
+    else
+      Credential.nameKey(name, db.config.propertyKeyLimit) match
+        case Left(_) => absent
+        case Right(key) =>
+          usersTree().flatMap:
+            case None => Future.successful(None)
+            case Some(tree) => tree.get(key)
+          .flatMap:
+            case None => absent
+            case Some(held) =>
+              Future(Try(Credential.decode(held.value.bytes).verify(password)).getOrElse(false))(using UserStore.hashing)
 
   /** Every entry, as (name, encoded credential), in key order */
   private def entries(): Future[List[(String, Array[Byte])]] =
@@ -127,7 +130,7 @@ object UserStore:
   /** The most times an aborted write is tried again */
   private val MaxRetries = 5
 
-  /** Where passwords are hashed: each hash takes a few hundred milliseconds of CPU, too long for the client's context */
+  /** Where passwords are hashed: each hash takes about 0.1 s of CPU, too long for the client's context */
   private val hashing: ExecutionContext =
     ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(Runtime.getRuntime.availableProcessors, r =>
       val thread = new Thread(r, "amoebagraph-password-hash")

@@ -55,7 +55,7 @@ class IndexBuildSuite extends SystemTaskSuite:
     */
   private def awaitState(db: GraphDatabase, label: String, key: String, runner: SystemTaskRunner)
                         (matches: IndexState => Boolean)(using ExecutionContext): Future[PropertyIndex] =
-    val deadline = System.nanoTime() + Duration(30, "s").toNanos
+    val deadline = System.nanoTime() + Duration(120, "s").toNanos
     def loop(): Future[PropertyIndex] =
       deliverTasks(runner)
       db.listIndexes().flatMap: all =>

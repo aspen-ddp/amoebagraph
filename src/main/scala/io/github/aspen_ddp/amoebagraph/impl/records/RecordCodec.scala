@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{GraphId, IndexState}
 import io.github.aspen_ddp.amoebagraph.impl.index.IndexDefinition
 import io.github.aspen_ddp.amoebagraph.codec as pb
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer}
 
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -61,6 +61,13 @@ object RecordCodec:
     BuildProgress(p.started,
       Option.when(!p.labelHost.isEmpty)(KeyValueObjectPointer(p.labelHost.toByteArray)),
       Option.when(p.hasLastKey)(p.lastKey), p.indexed)
+
+  def encode(p: DropProgress): Array[Byte] =
+    pb.DropProgress(p.tier, bytes(p.next.toArray), p.leftmost.map(l => bytes(l.toArray))).toByteArray
+
+  def decodeDropProgress(a: Array[Byte]): DropProgress =
+    val p = pb.DropProgress.parseFrom(a)
+    DropProgress(p.tier, ObjectPointer(p.next.toByteArray), p.leftmost.map(l => ObjectPointer(l.toByteArray)).toVector)
 
   def encodeDefinitions(definitions: Vector[IndexDefinition]): Array[Byte] =
     pb.IndexDefinitions(definitions.map: d =>

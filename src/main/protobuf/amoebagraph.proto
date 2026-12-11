@@ -175,3 +175,12 @@ message BuildProgress {
   bool   has_last_key = 4;
   uint64 indexed      = 5;
 }
+
+// Where the deletion of a dropped index's tree stands, kept in the index host under `drop`: the tier and pointer of
+// the next node to delete, and the leftmost node of every tier, lowest first (`leftmost`), where the deletion goes on
+// once a tier is done
+message DropProgress {
+  uint32 tier              = 1;
+  bytes  next              = 2;
+  repeated bytes leftmost  = 3;
+}

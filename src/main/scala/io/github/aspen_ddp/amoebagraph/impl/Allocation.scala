@@ -40,9 +40,11 @@ object Allocation:
   /** Deletes the host of a tree (a KeyValue object holding the root under `Indexes.RootKey`) read at `revision`, with
     * its root key at `rootRevision`, and only while both still hold. Changing a tree's root, the creation of its
     * first node included, rewrites the root key and leaves the object's revision as it was: a deletion bound to the
-    * object's revision alone would commit alongside a first insert into an empty tree, orphaning its new node
+    * object's revision alone would commit alongside a first insert into an empty tree, orphaning its new node.
+    * `also` are further requirements on the host's keys
     */
   def deleteTreeHost(host: KeyValueObjectPointer, revision: ObjectRevision, rootRevision: ObjectRevision,
-                     refcount: ObjectRefcount)(using tx: Transaction): Unit =
-    tx.update(host, Some(revision), None, KeyValueUpdate.KeyRevision(Indexes.RootKey, rootRevision) :: Nil, Nil)
+                     refcount: ObjectRefcount, also: List[KeyValueUpdate.KeyRequirement] = Nil)
+                    (using tx: Transaction): Unit =
+    tx.update(host, Some(revision), None, KeyValueUpdate.KeyRevision(Indexes.RootKey, rootRevision) :: also, Nil)
     tx.setRefcount(host, refcount, refcount.setCount(0))

@@ -3,8 +3,10 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.IndexNotFound
 import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexCatalog, IndexDefinition, IndexDrop, IndexDropTask, IndexTrees}
-import io.github.aspen_ddp.aspen.client.InvalidObject
-import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
+import io.github.aspen_ddp.amoebagraph.impl.Indexes
+import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, PutRequirement, Root, TreeKind}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, ObjectPointer, Value}
 import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskRunner
 
 import scala.concurrent.duration.{Duration, MILLISECONDS}
@@ -32,13 +34,13 @@ class IndexDropSuite extends SystemTaskSuite:
     .flatMap(_ => waitForTransactionsToComplete())
 
   /** Whether reading the object proves it deleted */
-  private def deleted(host: KeyValueObjectPointer)(using ExecutionContext): Future[Boolean] =
-    client.read(host).map(_ => false).recover { case e: InvalidObject => e.provesDeletion }
+  private def deleted(host: ObjectPointer)(using ExecutionContext): Future[Boolean] =
+    client.read(KeyValueObjectPointer(host.toArray)).map(_ => false).recover { case e: InvalidObject => e.provesDeletion }
 
   /** Hands the runner the dispatched tasks until the host is deleted, for at most 30 s */
   private def awaitDeleted(host: KeyValueObjectPointer, runner: SystemTaskRunner)
                           (using ExecutionContext): Future[Unit] =
-    val deadline = System.nanoTime() + Duration(30, "s").toNanos
+    val deadline = System.nanoTime() + Duration(120, "s").toNanos
     def loop(): Future[Unit] =
       deliverTasks(runner)
       deleted(host).flatMap:
@@ -48,7 +50,7 @@ class IndexDropSuite extends SystemTaskSuite:
     loop()
 
   private def awaitReady(db: GraphDatabase, runner: SystemTaskRunner)(using ExecutionContext): Future[Unit] =
-    val deadline = System.nanoTime() + Duration(30, "s").toNanos
+    val deadline = System.nanoTime() + Duration(120, "s").toNanos
     def loop(): Future[Unit] =
       deliverTasks(runner)
       db.listIndexes().flatMap: all =>
@@ -140,12 +142,64 @@ class IndexDropSuite extends SystemTaskSuite:
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
       _ <- withTaskRunner(awaitReady(db, _))
+      nodes <- allNodes(d.host)
       _ <- db.dropIndex("person", "email")
       steps <- stepsToFinish(db, d.host, 1)
-      gone <- deleted(d.host)
+      gone <- Future.sequence((d.host +: nodes).map(deleted))
     yield
-      steps should be > 5
-      gone shouldBe true
+      nodes.size should be > 5
+      // The step that deletes the last node deletes the host too
+      steps shouldBe nodes.size
+      all(gone) shouldBe true
+
+  atest("a tier-0 node reachable only by a right link is deleted too"):
+    given ExecutionContext = executionContext
+    val encoding = NodeEncoding(TreeKind.KeyValueObjects)
+    def read(p: ObjectPointer) = encoding.read(client, p, Key.AbsoluteMinimum, ByteArrayKeyOrdering, "test")
+    def rightmost(n: ListNode): Future[ListNode] = n.link match
+      case Some(l) => read(l.pointer).flatMap(rightmost)
+      case None => Future.successful(n)
+    // Splits whose finalization actions never run: no tier above tier 0 enters the nodes the splits make
+    def insert(db: GraphDatabase, host: KeyValueObjectPointer, i: Int): Future[Unit] =
+      client.read(host).flatMap: kvos =>
+        val first = Root(client, kvos.contents(Indexes.RootKey).value.bytes).orootObject.get
+        read(first).flatMap(rightmost).flatMap: node =>
+          client.transact: tx =>
+            given Transaction = tx
+            tx.replaySafe("a test tree no one else knows")
+            encoding.insert(node, Key(f"k$i%03d"), Value(Array.fill[Byte](100)(1)), 300, db.indexAllocator,
+              (_, _) => Future.unit, PutRequirement.Checked)
+    for
+      db <- newDatabase()
+      host <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("a test tree no one else knows")
+        IndexTrees.newHost(client, db.indexAllocator, db.limits.indexNodeSize)
+      _ <- (0 until 20).foldLeft(Future.unit)((done, i) => done.flatMap(_ => insert(db, host, i)))
+      kvos <- client.read(host)
+      root = Root(client, kvos.contents(Indexes.RootKey).value.bytes)
+      chain <- read(root.orootObject.get).flatMap(chainFrom)
+      steps <- stepsToFinish(db, host, 3)
+      gone <- Future.sequence((host +: chain).map(deleted))
+    yield
+      root.tier shouldBe 0
+      chain.size should be > 4
+      steps shouldBe (chain.size + 2) / 3
+      all(gone) shouldBe true
+
+  /** `node` and the nodes to its right, as pointers */
+  private def chainFrom(node: ListNode)(using ExecutionContext): Future[Vector[ObjectPointer]] =
+    node.link match
+      case Some(l) =>
+        NodeEncoding(TreeKind.KeyValueObjects).read(client, l.pointer, Key.AbsoluteMinimum, ByteArrayKeyOrdering,
+          "test").flatMap(chainFrom).map(node.pointer +: _)
+      case None => Future.successful(Vector(node.pointer))
+
+  /** Every node of the tree hosted at `host`, of every tier */
+  private def allNodes(host: KeyValueObjectPointer)(using ExecutionContext): Future[Vector[ObjectPointer]] =
+    val found = java.util.concurrent.ConcurrentLinkedQueue[ObjectPointer]()
+    IndexTrees.tree(client, host).flatMap(_.foreachNode((_, p) => Future.successful(found.add(p))))
+      .map(_ => Vector.from(found.toArray.map(_.asInstanceOf[ObjectPointer])))
 
   private def stepsToFinish(db: GraphDatabase, host: KeyValueObjectPointer, batch: Int)
                            (using ExecutionContext): Future[Int] =

@@ -139,14 +139,26 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
   *                 the key was absent or there is no old value
   * @param newEntry for a unique index, the entry of the new value's key and the key's revision, as read; None when
   *                 the key was absent or there is no new value
+  * @param oldRevision for a non-unique index, the revision of the old value's key (`oldKey`) as read; None when the
+  *                    key was absent or there is no old value
   */
 final case class IndexChange(definition: IndexDefinition, label: String, id: GraphId,
                              oldValue: Option[ByteString], newValue: Option[ByteString],
                              token: Option[UUID] = None,
                              oldEntry: Option[(UniqueEntry, ObjectRevision)] = None,
-                             newEntry: Option[(UniqueEntry, ObjectRevision)] = None):
+                             newEntry: Option[(UniqueEntry, ObjectRevision)] = None,
+                             oldRevision: Option[ObjectRevision] = None):
   /** The creating token of the vertex's new entry: its own, or the commit's for a vertex the commit creates */
   def entryToken(commitToken: UUID): UUID = token.getOrElse(commitToken)
+
+  /** The key of the old value's entry, as the index keys it */
+  def oldKey: Option[Key] = oldValue.map(keyOf)
+
+  /** The key of the new value's entry, as the index keys it */
+  def newKey: Option[Key] = newValue.map(keyOf)
+
+  private def keyOf(value: ByteString): Key =
+    if definition.unique then IndexKeys.uniqueKey(value) else IndexKeys.entryKey(value, id)
 
   /** The old value's unique key, with its revision as read, when the entry there names this vertex as read (its id
     * and creating token): the key the change deletes. Another vertex's entry there is left alone

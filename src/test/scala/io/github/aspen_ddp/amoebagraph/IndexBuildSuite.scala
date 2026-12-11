@@ -3,11 +3,13 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{IndexAlreadyExists, IndexCatalogFull}
 import io.github.aspen_ddp.amoebagraph.impl.IndexKind
+import io.github.aspen_ddp.amoebagraph.impl.commit.{CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexKeys}
 import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, PropertySet, RecordCodec, UniqueEntry}
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskRunner
 
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
@@ -37,12 +39,6 @@ class IndexBuildSuite extends SystemTaskSuite:
         tx.commit()
     .flatMap(_ => waitForTransactionsToComplete())
 
-  /** The label entry the vertex's label tree holds for it: its pointer and creating token */
-  private def labelEntry(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[LabelEntry] =
-    db.reads.vertex(v).map: o =>
-      val rv = o.getOrElse(fail(s"no vertex $v"))
-      LabelEntry(rv.pointer, rv.record.token)
-
   /** Runs build steps of the index directly until one is `Finished`, yielding how many ran */
   private def runSteps(db: GraphDatabase, label: String, key: String, batch: Int)
                       (using ExecutionContext): Future[Int] =
@@ -65,34 +61,10 @@ class IndexBuildSuite extends SystemTaskSuite:
           case Failure(e) => Future.failed(e)
       loop()
 
-  /** The entries the non-unique index on (label, key) should hold: one for each vertex of the label holding the key,
-    * found by walking the label's vertices and reading each one's value, with its pointer and creating token
-    */
-  private def scanned(db: GraphDatabase, label: String, key: String)
-                     (using ExecutionContext): Future[Map[Key, LabelEntry]] =
-    val ids = java.util.concurrent.ConcurrentLinkedQueue[GraphId]()
-    db.foreachVertexWithLabel(label)(v => Future.successful(ids.add(v.id))).flatMap: _ =>
-      Future.sequence(ids.toArray(Array.empty[GraphId]).toVector.map: v =>
-        db.vertexProperty(v, key).flatMap:
-          case Some(value) => labelEntry(db, v).map(e => Some(IndexKeys.entryKey(value, v) -> e))
-          case None => Future.successful(None))
-    .map(_.flatten.toMap)
-
-  /** The entries of the index on (label, key), decoded */
+  /** The entries of the non-unique index on (label, key), decoded */
   private def indexed(db: GraphDatabase, label: String, key: String)
                      (using ExecutionContext): Future[Map[Key, LabelEntry]] =
-    definition(db, label, key).flatMap(d => treeEntries(d.host))
-      .map(_.map((k, v) => k -> RecordCodec.decodeLabelEntry(v)))
-
-  /** Asserts that the index on (label, key) is Ready and exact: it holds the entries a scan of the label finds */
-  private def assertExact(db: GraphDatabase, label: String, key: String)(using ExecutionContext): Future[Unit] =
-    for
-      listed <- db.listIndexes()
-      found <- indexed(db, label, key)
-      expected <- scanned(db, label, key)
-    yield
-      listed.filter(i => i.label == label && i.key == key).map(_.state) shouldBe Vector(IndexState.Ready)
-      found shouldBe expected
+    indexEntries(db, label, key).map(_.view.mapValues(e => LabelEntry(e.pointer, e.token)).toMap)
 
   /** Ten vertices p0 to p9 of label person, each with an email; those `inTree` with their properties in a tree */
   private def people(db: GraphDatabase, inTree: Int => Boolean = _ => false)(using ExecutionContext): Future[Unit] =
@@ -395,13 +367,15 @@ class IndexBuildSuite extends SystemTaskSuite:
       _ <- IndexBuild.step(db, "person", "email", d.uuid, 3)
       // Between a step's read and its commit, one vertex is added behind the walk and one ahead of it, which the walk
       // reaches and enters again
-      _ <- IndexBuild.runStep(db, "person", "email", d.uuid, 3, () => Future.unit, () =>
+      hooked <- IndexBuild.runStep(db, "person", "email", d.uuid, 3, () => Future.unit, () =>
         add(db, "a-new").flatMap(_ => add(db, "q-new")))
       before <- indexed(db, "person", "email")
       _ <- buildToEnd(db, "person", "email", 3)
       found <- indexed(db, "person", "email")
       _ <- assertExact(db, "person", "email")
     yield
+      // Adding vertices writes none the step read: it commits
+      hooked shouldBe BuildOutcome.Continue
       // Both new vertices were entered by their commits, before the walk reached q-new
       Seq("a-new", "q-new").foreach: name =>
         before.keySet should contain(IndexKeys.entryKey(bytes(s"$name@x"), id(name)))
@@ -483,3 +457,57 @@ class IndexBuildSuite extends SystemTaskSuite:
       next shouldBe BuildOutcome.Finished
       listed shouldBe Vector.empty
       entries shouldBe Map.empty
+
+  // ---- Build steps racing commits: a step commits inside a commit's window, after its reads ----
+
+  /** Commits `op`, a change of p3, while the build has not reached p3: a build step that reads p3 as it was, and
+    * enters p3's old value, commits after the commit's plan read that value's key absent, either before the commit
+    * stages or (`atCommit`) once it is staged, just before it commits. The step writes nothing the commit writes, so
+    * it commits; the commit's binding of the old value's key as read fails it once, and its retry deletes the step's
+    * entry. The build then runs to its end. Yields the commit's attempts and the step's outcome
+    */
+  private def stepInsideCommit(unique: Boolean, op: Operation, atCommit: Boolean, durable: Boolean = false)
+                              (using ExecutionContext): Future[(GraphDatabase, Int, BuildOutcome)] =
+    val attempts = AtomicInteger()
+    val stepped = AtomicReference[Option[BuildOutcome]](None)
+    for
+      db <- newDatabase()
+      _ <- people(db)
+      _ <- db.declareIndex("person", "email", unique)
+      d <- definition(db, "person", "email")
+      // The first step takes the label's tree and enters nothing
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      _ <- commitRacing(db, db.newTransaction(), Vector(op), attempts,
+        maxObjectsPerRemoval = if durable then 0 else CommitAttempt.MaxObjectsPerRemoval, atCommit = atCommit)(
+        IndexBuild.step(db, "person", "email", d.uuid, 100).map(o => stepped.set(Some(o))))
+      _ <- waitForTransactionsToComplete()
+      _ <- buildToEnd(db, "person", "email", 100)
+      _ <- assertExact(db, "person", "email")
+    yield
+      (db, attempts.get, stepped.get.getOrElse(fail("the step did not run")))
+
+  private val p3Changes = Vector(
+    ("a set", Operation.SetVertexProperty(id("p3"), "email", bytes("changed@x")), false),
+    ("an inline removal", Operation.RemoveVertex(id("p3")), false),
+    ("a durable removal", Operation.RemoveVertex(id("p3")), true))
+
+  for
+    unique <- Vector(false, true)
+    (name, op, durable) <- p3Changes
+    atCommit <- Vector(false, true)
+  do
+    val kind = if unique then "unique" else "non-unique"
+    val when = if atCommit then "just before it commits" else "between its plan and its staging"
+    atest(s"a build step entering p3's old value $when of $name of p3, $kind: the commit collides once and the " +
+      "index is exact"):
+      given ExecutionContext = executionContext
+      stepInsideCommit(unique, op, atCommit, durable).flatMap: (db, attempts, step) =>
+        indexEntries(db, "person", "email").map: found =>
+          step shouldBe BuildOutcome.Continue
+          attempts shouldBe 2
+          def key(value: String) =
+            if unique then IndexKeys.uniqueKey(bytes(value)) else IndexKeys.entryKey(bytes(value), id("p3"))
+          // p3's old value has no entry: only its new one, if it has one
+          found.filter(_._2.id == id("p3")).keySet shouldBe
+            (if name == "a set" then Set(key("changed@x")) else Set())
+          found.size shouldBe (if name == "a set" then 10 else 9)

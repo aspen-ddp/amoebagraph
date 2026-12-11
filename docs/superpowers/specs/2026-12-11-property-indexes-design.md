@@ -74,7 +74,12 @@ label. The other places were rejected:
 
 - **(a) a shared revision lock on each vertex a build batch indexes (chosen).** A commit that changed one of those
   vertices aborts the batch, which then reads again. The cost is a brief collision between a build batch and writers of
-  those vertices.
+  those vertices. The lock covers only one order, the commit committing inside the batch's window. A shared lock
+  writes no revision, so a batch committing inside the commit's window (after the commit read the old value's index
+  key, before it commits) does not fail the commit's write of the vertex. For that order the commit binds every old
+  value's index key as it read it (ruling R18, found in the final review): it deletes the key at its revision as read,
+  or guards it, absent or at its revision. A batch that entered the old value since then fails that requirement, and
+  the commit's retry finds the entry as its vertex's own and deletes it. The two collide in either order.
 - **(b) commits during a build write tombstones for entries they never saw, and the build inserts under
   `DoesNotExist`.** This was rejected: it is more state, and it leaves more for the sweep to clean up.
 
@@ -163,9 +168,11 @@ key.
 The commit then stages the index writes:
 
 - **Non-unique.** It deletes the old value's key and inserts the new value's key. If the value is unchanged, it writes
-  nothing.
+  nothing. The planner reads the old value's key: the commit deletes it at its revision as read, or guards it absent
+  when it was read absent.
 - **Unique.** The commit reads the old value's key. If its entry names this vertex (id and creating token), the
-  commit deletes the key at its revision as read. Otherwise it leaves the key alone. This matters during a build: a
+  commit deletes the key at its revision as read. Otherwise it does not write the key, but guards it as read, absent
+  or at its revision, as a non-unique old key is bound. This matters during a build: a
   vertex X that is not yet indexed can share a value with an indexed vertex Y, whose entry holds the key, and X's
   change must not delete Y's entry. If X still holds the value when the build reaches it, the build finds the
   duplicate and fails the index. The commit inserts the new value's key under `DoesNotExist`. If that key is found
@@ -174,12 +181,21 @@ The commit then stages the index writes:
   - an entry of this vertex's own earlier attempt is recognised, as ids are.
 - **Each index tree's writes go in one batch**, counted in the byte budget.
 
-Non-unique deletes need no requirement, because the key holds the vertex's id. A vertex's property changes are
-serialised by the object that holds the property, written at its revision as read:
+A vertex's property changes are serialised by the object that holds the property, written at its revision as read:
 
 - the vertex object, when the properties are embedded;
 - the property tree's leaf node, when the properties are in a tree. `CommitAttempt.stageVertex` leaves the vertex
   object as it is in that case.
+
+That serialises commits, but not a build step, which only shared-locks the object and so changes no revision of it.
+Every old value's key is therefore bound as read, deleted at its revision or guarded, whether the index is unique or
+not (ruling R18). Earlier drafts said non-unique deletes need no requirement because the key holds the vertex's id;
+that argued the race from one order only. A build step that read the vertex before the commit and inserted the old
+value's entry after the commit's planner found the key absent would commit inside the commit's window: an unbound
+delete of a key absent at staging is dropped by Aspen, and the entry would remain, naming a value the vertex no longer
+holds, or a removed vertex. Bound, the key fails the commit (at staging, or as `TransactionAborted` at commit, a
+collision), and its retry deletes the entry. A key the batch writes anyway (a value moved between vertices, a vertex
+removed and created again with one value) is bound by that write and gets no second requirement.
 
 **Durable removal.** A durably removed vertex has its index entries deleted in the removal's own commit, not by the
 task. The commit already reads the vertex, and an indexed value is at most `indexedValueLimit` bytes, so this adds only
@@ -277,7 +293,9 @@ Each step ends in one of these ways:
 - **The definition is gone or `Failed`.** The task ends.
 
 Commits made during the build maintain the index as they do for a `Ready` one. So an entry the build has not reached is
-either absent or already written by a commit, and an insert of the same entry is harmless.
+either absent or already written by a commit, and an insert of the same entry is harmless. A step and a commit of one
+vertex collide whichever commits inside the other's window: a commit inside the step's fails the step's lock or
+id-key guard; a step inside the commit's fails the commit's binding of the old value's key (above).
 
 **The label tree can be deleted during a build.** If the build finds the label tree's host deleted, its walk ends. The
 sweep deletes only an empty tree, and this deletion happened after the declaration. So every vertex in a newer tree of

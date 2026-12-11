@@ -8,7 +8,7 @@ import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, Inde
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue,
   VertexRecord}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -36,8 +36,9 @@ import scala.util.Try
   *
   * The index catalog's key of each label of a vertex the operations add, remove or whose properties they change is
   * read once per attempt, and each such vertex's change in every index of its label that commits maintain is planned
-  * (`IndexChange`). Edge-only operations read no catalog key. For a unique index, the keys of the old and new values
-  * are read too, and a value another vertex holds fails `UniqueValueInUse` here, before anything is staged.
+  * (`IndexChange`). Edge-only operations read no catalog key. The key of each old value is read too, for the commit
+  * to bind as read, and for a unique index that of each new value, a value another vertex holds failing
+  * `UniqueValueInUse` here, before anything is staged.
   *
   * @param token the commit's token: the creating token of the vertices it creates
   * @param maxObjectsPerRemoval the most objects the inline removal of one vertex may touch (`removalSize`)
@@ -133,7 +134,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
               IndexCatalog.read(db.client, db.indexCatalog, label).map(label -> _)).map(_.toMap)
             planned <- Future.sequence(vertices.map(v => indexChanges(v, catalog)))
             _ <- Future.fromTry(Try(checkIndexedValues(planned.flatMap(_._1))))
-            indexChanges <- uniqueEntries(planned.flatMap(_._1))
+            indexChanges <- indexEntries(planned.flatMap(_._1))
             _ <- Future.fromTry(Try(checkUnique(indexChanges)))
             vertexIndexGuards <- vertexIndexGuards(vertices, indexChanges)
           yield
@@ -483,26 +484,27 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
             case _ => Future.failed(Collided("the vertex index changed after the vertex was read"))
     ).map(_.toMap)
 
-  /** The changes of unique indexes with the entries of their old and new values' keys as read
-    * (`IndexChange.oldEntry`, `newEntry`); each key is read once
+  /** The changes with their old values' keys as read, and for a unique index their new values' keys too
+    * (`IndexChange.oldRevision` for a non-unique index; `oldEntry` and `newEntry` for a unique one); each key is read
+    * once. The commit binds every old value's key as read here, whatever it does with it (`PropertyIndexStaging`): a
+    * build step may enter the old value after this read, and must then collide with the commit
     */
-  private def uniqueEntries(changes: Vector[IndexChange]): Future[Vector[IndexChange]] =
-    val keys = changes.filter(_.definition.unique).flatMap: c =>
-      (c.oldValue.toVector ++ c.newValue).map(v => (c.definition.host, IndexKeys.uniqueKey(v)))
+  private def indexEntries(changes: Vector[IndexChange]): Future[Vector[IndexChange]] =
+    val keys = changes.flatMap: c =>
+      (c.oldKey.toVector ++ c.newKey.filter(_ => c.definition.unique)).map(c.definition.host -> _)
     .distinct
     if keys.isEmpty then
       Future.successful(changes)
     else
       Future.sequence(keys.map: (host, key) =>
-        IndexTrees.tree(db.client, host).flatMap(_.get(key)).map: held =>
-          (host, key) -> held.map(vs => (RecordCodec.decodeUniqueEntry(vs.value.bytes), vs.revision)))
+        IndexTrees.tree(db.client, host).flatMap(_.get(key)).map(held => (host, key) -> held))
       .map: read =>
-        val entries = read.toMap
-        def entry(c: IndexChange, value: Option[ByteString]) =
-          value.flatMap(v => entries((c.definition.host, IndexKeys.uniqueKey(v))))
+        val held = read.toMap
         changes.map: c =>
-          if !c.definition.unique then c
-          else c.copy(oldEntry = entry(c, c.oldValue), newEntry = entry(c, c.newValue))
+          def at(key: Option[Key]) = key.flatMap(k => held((c.definition.host, k)))
+          def entry(key: Option[Key]) = at(key).map(vs => (RecordCodec.decodeUniqueEntry(vs.value.bytes), vs.revision))
+          if c.definition.unique then c.copy(oldEntry = entry(c.oldKey), newEntry = entry(c.newKey))
+          else c.copy(oldRevision = at(c.oldKey).map(_.revision))
 
   /** Refuses a unique value another vertex holds, or two of the changes claim (`PropertyIndexStaging.uniqueWrites`):
     * no retry can commit it

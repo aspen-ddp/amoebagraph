@@ -381,10 +381,16 @@ The commit then stages, beside its other writes:
   (`IndexCatalog.guard`). A guard that fails is a collision, not a `ReadConflict`, as the catalog is no part of what
   the caller read: the next attempt reads the definitions again and maintains the indexes it then finds.
 - **One batch per index tree**, counted in the byte budget. A non-unique index deletes the old value's key and
-  inserts the new value's key. The delete needs no requirement: the key holds the vertex's id, and the vertex's
-  property changes are serialised by the object holding the property (the vertex, or the property tree node), written
-  at its revision as read. A vertex removed and created again in one transaction, under one label with one value,
-  deletes nothing: the insert overwrites its entry. Unique indexes are below.
+  inserts the new value's key. The planner reads the old value's key, and the commit binds it as read: it deletes it
+  at its revision as read, or guards it absent (shared) when it was read absent. The vertex's property changes are
+  serialised by the object holding the property (the vertex, or the property tree node), written at its revision as
+  read, but that alone does not cover the index: a build step only shared-locks that object, which leaves its
+  revision as it was. A step that read the vertex before the commit and entered the old value after the planner read
+  its key would commit inside the commit's window, and an unbound delete (Aspen drops a delete of a key absent at
+  staging) would leave its entry behind, naming a value the vertex no longer holds or a removed vertex. Bound, the key
+  makes the two collide whichever commits first (see "A build racing a commit" below). A vertex removed and created
+  again in one transaction, under one label with one value, deletes nothing: the insert overwrites its entry, and the
+  key gets no other requirement. Each key gets one requirement per transaction. Unique indexes are below.
 - **A guard of the vertex's id-index key**, for an existing vertex the commit does not remove whose indexed values it
   changes: shared, at the key's revision as read, in the vertex index batch (a key the batch writes is covered by
   that write). A durable removal tombstones the key but writes neither the vertex nor its property tree, so without
@@ -406,9 +412,11 @@ a unique insert, below.
 The planner reads the keys of a change's old and new values.
 
 - **The old value's key** is deleted, at its revision as read, only when its entry names this vertex: the same id and
-  the same creating token. Otherwise it is left alone. This matters during a build: a vertex not yet indexed may share
-  a value with an indexed one, whose entry must stay; if it still holds the value when the build reaches it, the build
-  finds the duplicate and fails the index.
+  the same creating token. Otherwise it is not written, but guarded as read (shared): absent, or at its revision when
+  another vertex's entry holds it, as a non-unique old key is bound, and for the same reason. Not deleting matters
+  during a build: a vertex not yet indexed may share a value with an indexed one, whose entry must stay; if it still
+  holds the value when the build reaches it, the build finds the duplicate and fails the index. A key the commit
+  writes anyway (a value moved between vertices) is bound by that write and not guarded too.
 - **The new value's key**, read absent, is inserted under `DoesNotExist`. Read held, it is inserted at its revision as
   read when its entry is this vertex's own (an earlier attempt of unknown outcome wrote it), or when another change of
   the same commit deletes it: a value moved between vertices in one transaction is one insert at the key's revision,
@@ -464,6 +472,19 @@ step writes the definition `Ready`, in a transaction of its own, and the task en
 
 Commits made during the build maintain the index as they do a `Ready` one, so an entry the build has not reached is
 either absent or already written by a commit, and the build writing it again writes the same entry.
+
+**A build racing a commit** that changes or removes a vertex the step enters collides with it in either order:
+
+- *The commit commits inside the step's window* (after the step read the vertex, before it commits). The commit
+  writes the vertex or its property tree node at the revision both read, or, removing it durably, tombstones its
+  id-index key: the step's shared lock or key guard fails, and the step runs again, reading the new state.
+- *The step commits inside the commit's window* (after the commit's planner read the old value's index key, before
+  it commits). The step's lock writes no revision of the vertex, so the commit's own write of it still succeeds; but
+  the step wrote the old value's key, which the commit binds as read (deleted at its revision, or guarded absent or
+  at its revision). The commit fails, at staging or as `TransactionAborted` at commit, a collision, and its retry
+  reads the step's entry as this vertex's own and deletes it.
+
+Neither order leaves an entry of a value the vertex no longer holds, or of a removed vertex.
 
 **The label tree can be deleted during a build.** A build that finds the host of the label's tree deleted ends its
 walk. The sweep deletes only an empty tree, and the host was read after the declaration, so the tree was emptied after

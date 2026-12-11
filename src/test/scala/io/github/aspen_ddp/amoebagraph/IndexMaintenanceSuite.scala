@@ -441,6 +441,58 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       attempts.get shouldBe 1
       found shouldBe Set()
 
+  atest("a durable removal of a vertex whose property tree has no node, planned before the tree's first insert sets " +
+    "its indexed value, collides, then leaves no entry"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    for
+      db <- indexed()
+      _ <- commit(db)(_.addVertex(id("a"), "person"))
+      _ <- withEmptyTree(db, id("a"))
+      _ <- commit(db)(_.addVertex(id("b"), "person", Map("email" -> bytes("b@x"))))
+      // The setter writes only the tree, creating its first node: the removal's guard of the tree's root key, as read
+      // empty (`IndexLock.EmptyTree`), alone catches it
+      _ <- commitRacing(db, db.newTransaction(), Vector(Operation.RemoveVertex(id("a"))), attempts,
+        maxObjectsPerRemoval = 0)(commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@y"))))
+      _ <- waitForTransactionsToComplete()
+      register <- db.reads.removals()
+      found <- entries(db)
+      a <- db.getVertex(id("a"))
+    yield
+      register.entries should not be empty
+      attempts.get shouldBe 2
+      found shouldBe Set(("b@x", "b"))
+      a shouldBe None
+
+  atest("a durable removal that removes an edge of its vertex inline rewrites the vertex, which then needs no lock, " +
+    "and deletes its entry"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    for
+      db <- indexed()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x")))
+        tx.addVertex(id("b"), "person", Map("email" -> bytes("b@x")))
+        tx.addEdge(id("e"), "knows", id("a"), id("b"))
+      before <- db.reads.vertex(id("a"))
+      // The removal stages a's rewrite without its copy of e before the index locks: its lock of a is skipped
+      // (`tx.updates`), the rewrite at the revision read binding a's value as the lock would
+      _ <- commitRacing(db, db.newTransaction(), Vector(Operation.RemoveEdge(id("e")), Operation.RemoveVertex(id("a"))),
+        attempts, maxObjectsPerRemoval = 0)(Future.unit)
+      _ <- waitForTransactionsToComplete()
+      after <- client.read(before.get.pointer)
+      register <- db.reads.removals()
+      found <- entries(db)
+      edge <- db.getEdge(id("e"))
+      a <- db.getVertex(id("a"))
+    yield
+      register.entries should not be empty
+      attempts.get shouldBe 1
+      after.revision should not be before.get.state.revision
+      found shouldBe Set(("b@x", "b"))
+      edge shouldBe None
+      a shouldBe None
+
   // ---- Unique indexes ----
 
   /** A database with a Ready unique index on (`person`, `email`), declared over no vertices */

@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexDefinition, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexDefinition, IndexKeys, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, RecordCodec, UniqueEntry}
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.common.metadata.HostId
 import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
@@ -92,3 +93,50 @@ abstract class SystemTaskSuite extends GraphTestSuite:
   protected def treeEntries(host: KeyValueObjectPointer)(using ExecutionContext): Future[Map[Key, Array[Byte]]] =
     IndexTrees.tree(client, host).flatMap(_.foldLeft(Map.empty[Key, Array[Byte]])((acc, node) =>
       acc ++ node.map((k, vs) => k -> vs.value.bytes)))
+
+  /** The label entry the vertex's label tree holds for it: its pointer and creating token */
+  protected def labelEntry(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[LabelEntry] =
+    db.reads.vertex(v).map: o =>
+      val rv = o.getOrElse(fail(s"no vertex $v"))
+      LabelEntry(rv.pointer, rv.record.token)
+
+  /** The entries the index on (label, key) should hold, each as a unique entry holds it (the vertex's id, pointer and
+    * creating token): one for each vertex of the label holding the key, found by walking the label's vertices and
+    * reading each one's value
+    */
+  protected def scanned(db: GraphDatabase, label: String, key: String)
+                       (using ExecutionContext): Future[Map[Key, UniqueEntry]] =
+    val ids = java.util.concurrent.ConcurrentLinkedQueue[GraphId]()
+    for
+      d <- definition(db, label, key)
+      _ <- db.foreachVertexWithLabel(label)(v => Future.successful(ids.add(v.id)))
+      found <- Future.sequence(ids.toArray(Array.empty[GraphId]).toVector.map: v =>
+        db.vertexProperty(v, key).flatMap:
+          case Some(value) =>
+            val k = if d.unique then IndexKeys.uniqueKey(value) else IndexKeys.entryKey(value, v)
+            labelEntry(db, v).map(e => Some(k -> UniqueEntry(v, e.pointer, e.token)))
+          case None => Future.successful(None))
+    yield
+      found.flatten.toMap
+
+  /** The entries of the index on (label, key), decoded, each as a unique entry holds it: a non-unique entry's id is
+    * its key's
+    */
+  protected def indexEntries(db: GraphDatabase, label: String, key: String)
+                            (using ExecutionContext): Future[Map[Key, UniqueEntry]] =
+    definition(db, label, key).flatMap: d =>
+      treeEntries(d.host).map(_.map: (k, v) =>
+        if d.unique then k -> RecordCodec.decodeUniqueEntry(v)
+        else
+          val e = RecordCodec.decodeLabelEntry(v)
+          k -> UniqueEntry(IndexKeys.idOf(k), e.pointer, e.token))
+
+  /** Asserts that the index on (label, key) is Ready and exact: it holds the entries a scan of the label finds */
+  protected def assertExact(db: GraphDatabase, label: String, key: String)(using ExecutionContext): Future[Unit] =
+    for
+      listed <- db.listIndexes()
+      found <- indexEntries(db, label, key)
+      expected <- scanned(db, label, key)
+    yield
+      listed.filter(i => i.label == label && i.key == key).map(_.state) shouldBe Vector(IndexState.Ready)
+      found shouldBe expected

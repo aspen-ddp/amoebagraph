@@ -59,6 +59,21 @@ class UniqueWritesSuite extends AnyFunSuite with Matchers:
     writes(others).toOption.get.deletes shouldBe Vector()
     writes(others).toOption.get.claims.map(c => (c._2, c._3)) shouldBe Vector((key("b"), None))
 
+  test("an old value's key the commit neither deletes nor claims is guarded as read"):
+    val x = UUID.randomUUID()
+    val rev = revision()
+    val others = change("x", Some(x), Some("a" -> Some(entry("y", UUID.randomUUID()) -> rev)), Some("b" -> None))
+    val absent = change("x", Some(x), Some("a" -> None), None)
+    writes(others).toOption.get.guards shouldBe Vector(key("a") -> Some(rev))
+    writes(absent).toOption.get.guards shouldBe Vector(key("a") -> None)
+    writes(absent).toOption.get.deletes shouldBe Vector()
+    // Another change claiming the key binds it with its insert: no second requirement on it
+    val claimed = writes(absent, change("v", None, None, Some("a" -> None))).toOption.get
+    claimed.guards shouldBe Vector()
+    claimed.claims.map(c => (c._2, c._3)) shouldBe Vector((key("a"), None))
+    // The vertex's own entry is deleted, not guarded
+    writes(change("x", Some(x), Some("a" -> Some(entry("x", x) -> rev)), None)).toOption.get.guards shouldBe Vector()
+
   test("a value freed by another change of the commit is one insert at the key's revision"):
     val a = UUID.randomUUID()
     val b = UUID.randomUUID()

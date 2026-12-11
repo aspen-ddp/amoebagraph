@@ -3,7 +3,12 @@ package io.github.aspen_ddp.amoebagraph
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{PoolObjectAllocatorId, RegisteredTypeFactory}
 import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
+import io.github.aspen_ddp.amoebagraph.impl.PropertyTree
 import io.github.aspen_ddp.amoebagraph.impl.commit.{CommitAttempt, CommitLoop, Operation}
+import io.github.aspen_ddp.amoebagraph.impl.records.{PropertySet, RecordCodec}
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -72,23 +77,37 @@ class GraphTestSuite extends IntegrationTestSuite:
       else
         false
 
+  /** Gives the vertex an empty property tree: a host whose tree has no node yet */
+  protected def withEmptyTree(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[KeyValueObjectPointer] =
+    given tx: Transaction = db.client.newTransaction()
+    for
+      rv <- db.reads.vertex(v).map(_.get)
+      host <- PropertyTree.newHost(db.client, db.nodeAllocator, db.limits.config.propertyTreeNodeSize, Map())
+      record = rv.record.copy(properties = PropertySet.Tree(host))
+      _ = tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(RecordCodec.encode(record)))
+      _ <- tx.commit()
+      _ <- waitForTransactionsToComplete()
+    yield
+      host
+
   /** Runs `f` the first time only, then nothing */
   protected def once(f: => Future[Unit]): () => Future[Unit] =
     val done = AtomicBoolean(false)
     () => if done.compareAndSet(false, true) then f else Future.unit
 
   /** Commits `ops` with the commit loop, each attempt validating `tx`'s read set and the first one running `race`
-    * between its plan and its staging. Counts the attempts in `attempts`. A vertex removal touching more than
-    * `maxObjectsPerRemoval` objects is durable
+    * between its plan and its staging, or with `atCommit` once it is staged and validated, just before it commits.
+    * Counts the attempts in `attempts`. A vertex removal touching more than `maxObjectsPerRemoval` objects is durable
     */
   protected def commitRacing(db: GraphDatabase, tx: GraphTransaction, ops: Vector[Operation], attempts: AtomicInteger,
-                             maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval)(race: => Future[Unit])
-                            (using ExecutionContext): Future[Unit] =
-    val afterPlan = once(race)
+                             maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval, atCommit: Boolean = false)
+                            (race: => Future[Unit])(using ExecutionContext): Future[Unit] =
+    val first = once(race)
+    val none = () => Future.unit
     CommitLoop.run(10, _ => Duration.Zero, may =>
       attempts.incrementAndGet()
-      new CommitAttempt(db, ops, tx.token, may.isDefined, afterPlan, readSet = tx.readSet,
-        maxObjectsPerRemoval = maxObjectsPerRemoval).run())
+      new CommitAttempt(db, ops, tx.token, may.isDefined, if atCommit then none else first, readSet = tx.readSet,
+        beforeCommit = if atCommit then first else none, maxObjectsPerRemoval = maxObjectsPerRemoval).run())
 
   /** Commits each transaction's operations with the commit loop, all at once. Every first attempt waits, staged and
     * validated, until all of them are, so they commit together, and their Accepts are held (`AcceptHold`) until every

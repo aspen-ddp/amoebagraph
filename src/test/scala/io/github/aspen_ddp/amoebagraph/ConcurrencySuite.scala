@@ -370,19 +370,6 @@ class ConcurrencySuite extends GraphTestSuite:
     .map: sizes =>
       sizes should be(Vector.fill(20)(8))
 
-  /** Gives the vertex an empty property tree: a host whose tree has no node yet */
-  private def withEmptyTree(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[KeyValueObjectPointer] =
-    given tx: Transaction = db.client.newTransaction()
-    for
-      rv <- db.reads.vertex(v).map(_.get)
-      host <- PropertyTree.newHost(db.client, db.nodeAllocator, db.limits.config.propertyTreeNodeSize, Map())
-      record = rv.record.copy(properties = PropertySet.Tree(host))
-      _ = tx.overwrite(rv.pointer, rv.state.revision, DataBuffer(RecordCodec.encode(record)))
-      _ <- tx.commit()
-      _ <- waitForTransactionsToComplete()
-    yield
-      host
-
   /** The revision of a property tree host's root key */
   private def rootRevision(db: GraphDatabase, host: KeyValueObjectPointer)(using ExecutionContext): Future[ObjectRevision] =
     db.client.read(host).map(_.contents(Indexes.RootKey).revision)

@@ -18,8 +18,8 @@ The design is described in `docs/Design.md`; open work is in `Backlog.txt`.
 ### Registering AmoebaGraph's types
 
 Aspen decodes some of AmoebaGraph's types by UUID: the finalization actions of property tree writes carry
-AmoebaGraph's root manager, and the removal of a large vertex runs as one of AmoebaGraph's durable tasks (below). Both
-sides that run them must know the types:
+AmoebaGraph's root manager, and the removal of a large vertex and the build and drop of a property index run as
+AmoebaGraph's durable tasks (below). Both sides that run them must know the types:
 
 - **Clients.** Every `AspenClient` used with a database registers `GraphDatabase.typeFactories` as its
   `userTypeFactories` (Aspen's `ClientSession.createAspenClient(session, userTypeFactories = ...)`, or the
@@ -114,6 +114,31 @@ db.withRetries(): tx =>
     tx.setVertexProperty(alice, "visits", ByteString.copyFromUtf8(n.toString))
 ```
 
+### Property indexes
+
+A vertex property can be indexed, one index per (vertex label, property key), unique or not, so that vertices are
+found by its value without a scan. Values are bytes: an exact lookup compares them, and a range lookup orders them as
+unsigned bytes, so encode equal values identically and, for ranges, so that their bytes sort in value order.
+
+```scala
+import io.github.aspen_ddp.amoebagraph.Bound
+
+db.declareIndex("person", "email", unique = true)   // Building until its build completes; listIndexes() shows it
+
+db.foreachVertexWithValue("person", "email", ByteString.copyFromUtf8("alice@example.com")): v =>
+  Future.successful(println(v.id))
+// Ages stored as 4-byte big-endian ints, whose unsigned byte order is their order when not negative
+val thirty = ByteString.copyFrom(java.nio.ByteBuffer.allocate(4).putInt(30).array())
+db.foreachVertexInRange("person", "age", Some(Bound(thirty, inclusive = true)), None)(v => Future.unit)
+```
+
+`declareIndex` returns once the index is declared; an Aspen system task run by the hosts then indexes the vertices
+the label already has, while commits keep the index current. A lookup fails `IndexNotReady` until the index is
+`Ready` (or after its build failed it, on a value over `DatabaseConfig.indexedValueLimit`, 256 bytes by default, or a
+unique value two vertices hold), and `IndexNotFound` when there is no such index. Lookups are not isolated; a
+transaction's lookups show its own writes and add nothing to what its commit checks. `dropIndex` removes an index, and
+a host task deletes its tree. `declareIndex` fails `IndexAlreadyExists` or `IndexCatalogFull` (64 indexes per label).
+
 ### Deleting tombstones
 
 Removing a vertex or edge leaves a tombstone in the id index, which is deleted once it is safe to delete (see "Deleting
@@ -138,8 +163,8 @@ fails `IllegalArgumentException` for a `minAge` below the floor.
 
 ## Command line
 
-The `amoebagraph` program creates and lists databases, sweeps their tombstones and manages their users. Each command takes the path of an
-Aspen client config file first (as `amoebafs` does).
+The `amoebagraph` program creates and lists databases, sweeps their tombstones, and manages their users and property
+indexes. Each command takes the path of an Aspen client config file first (as `amoebafs` does).
 
     amoebagraph create <client-config> [options] <name> <allocator>
     amoebagraph list <client-config>
@@ -147,6 +172,9 @@ Aspen client config file first (as `amoebafs` does).
     amoebagraph add-user <client-config> <database> <user>
     amoebagraph remove-user <client-config> <database> <user>
     amoebagraph list-users <client-config> <database>
+    amoebagraph declare-index <client-config> [--unique] <database> <label> <key>
+    amoebagraph list-indexes <client-config> <database>
+    amoebagraph drop-index <client-config> <database> <label> <key>
 
 `<allocator>` is the name or UUID of a storage pool or allocation group. It holds the database's index trees and its
 vertex, edge and property tree nodes, unless `--index <allocator>` or `--node <allocator>` names another for either.
@@ -168,3 +196,7 @@ terminal, asking twice without echo, or from one line of standard input when the
 `echo "$PASSWORD" | amoebagraph add-user client.yaml social alice`; there is no password argument, which `ps` and the
 shell history would show. A running server sees the user within 10 seconds. `remove-user` removes one, and fails with
 exit code 1 for a name that is not a user. `list-users` prints the names, one a line, or `No users`.
+
+`declare-index` declares an index on property `<key>` of the vertices of `<label>`, and `drop-index` drops one.
+`list-indexes` prints one index a line: label, key, `unique` or `non-unique`, and state (`Building` with the vertices
+indexed so far, `Ready`, or `Failed` with the reason), separated by tabs.

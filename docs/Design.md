@@ -13,24 +13,27 @@ one Aspen transaction, so readers never see a partial change and a crash never l
 its own: each process using the library is an Aspen client, and Aspen's hosts store the data (and run AmoebaGraph's
 background cleanup, below).
 
-Not included: a query language, property indexes, full-text or geo search, id generation, multi-valued properties or
-meta-properties. The TinkerPop frontend is a separate project, `amoebagraph-tinkerpop`.
+Not included: a query language, edge property or composite indexes, full-text or geo search, typed property values,
+id generation, multi-valued properties or meta-properties. Vertex properties can be indexed ("Property indexes"). The
+TinkerPop frontend is a separate project, `amoebagraph-tinkerpop`.
 
 ## Storage model
 
 ### Databases
 
 Each database is named, registered in Aspen's registry under `"amoebagraph"`, and has a root KeyValue object holding:
-its UUID, its configuration (`DatabaseConfig`, fixed at creation), pointers to the four index hosts and to the removal
-register, and, once a user has been added, a pointer to the users tree's host (`users`, below). Two allocators are configured: an index allocator (root, index trees, label hosts, register) and a node
-allocator (vertices, overflow nodes, property trees, large values).
+its UUID, its configuration (`DatabaseConfig`, fixed at creation), pointers to the four index hosts, to the removal
+register and to the index catalog (`index-catalog`, required; "Property indexes"), and, once a user has been added, a
+pointer to the users tree's host (`users`, below). Two allocators are configured: an index allocator (root, index
+trees, label hosts, register, index catalog, property index trees) and a node allocator (vertices, overflow nodes,
+property trees, large values).
 
-A create is one Aspen transaction: the name's registry entry, the index hosts, the register and the root, so no name
-resolves to nothing. The registry insert requires the revision of the registry node it goes into, so of two creates
-racing for one node only one commits. The other aborts, its allocations never applied, and is tried again (up to 5
-attempts): its name check then fails `DatabaseNameInUse` when the winner took the same name. An attempt of unknown
-outcome is not retried, as it may still commit; the registry then says whether it did, or whether another create holds
-the name (`DatabaseNameInUse`).
+A create is one Aspen transaction: the name's registry entry, the index hosts, the register, the index catalog and the
+root, so no name resolves to nothing. The registry insert requires the revision of the registry node it goes into, so
+of two creates racing for one node only one commits. The other aborts, its allocations never applied, and is tried
+again (up to 5 attempts): its name check then fails `DatabaseNameInUse` when the winner took the same name. An attempt
+of unknown outcome is not retried, as it may still commit; the registry then says whether it did, or whether another
+create holds the name (`DatabaseNameInUse`).
 
 ### Vertices
 
@@ -61,7 +64,8 @@ entry). Every index and label tree entry of a vertex or edge also holds its crea
 hold, so an entry tells which vertex or edge it names even after the id has been used again. Databases created before
 entries held the token must be recreated. Removing a vertex or edge overwrites its id's entry with a tombstone carrying
 the removing transaction's token instead of deleting the key; readers treat a tombstone as absent. Tombstones are
-deleted once they are safe to delete (see "Deleting tombstones").
+deleted once they are safe to delete (see "Deleting tombstones"). Property indexes are trees of their own ("Property
+indexes").
 
 A label's host and tree are created by the first commit to use the label. A label tree left empty is deleted by the
 sweep, with its host and its label index entry ("Deleting empty label trees"); a label emptied, deleted and used again
@@ -152,7 +156,9 @@ read set). `commit`:
    index entry or a label's first use changed since it was read, or a label tree was deleted since; an object read
    through an index or list was deleted since; or a tree it read empty, such as an index of a new database, had its
    first node created by another transaction before its own staging created it (Aspen's `InitialNodeAlreadyExists`,
-   which `DeletableTreeRootManager` raises too). The next attempt reads afresh and writes past it.
+   which `DeletableTreeRootManager` raises too); the catalog key of a label whose property indexes it maintains
+   changed since it was read (a definition changed); or a unique index key it read changed. The next attempt reads
+   afresh and writes past it.
 5. After an unknown outcome, a retry recognises its own commit by its token (in a created copy or a tombstone) rather
    than doing the work twice or reporting it as a conflict. A retry that finds an id it adds now a tombstone of another
    transaction, at a revision other than the one the first unknown attempt read, fails `CommitOutcomeUnknown` rather
@@ -279,6 +285,255 @@ complete without doing anything instead of retrying forever; writes and `readSto
 persisted before label trees used it carry `KVObjectRootManager` and are not covered: one of them pending on a tree
 the sweep deletes retries forever, and its hosts never forget the transaction.
 
+## Property indexes
+
+A property index maps the values of one property key of one vertex label to the vertices holding them, so a lookup by
+value walks the index instead of scanning the label. Indexes are declared, one per (vertex label, property key), unique
+or not, at most 64 per label (`IndexCatalog.MaxIndexesPerLabel`). A value is opaque bytes: an exact lookup compares
+bytes and a range lookup orders by unsigned bytes, so the caller encodes equal values identically and, for ranges, in
+order. An index is never stale: a commit that changes what an index holds changes the index in its own Aspen
+transaction. Edges' properties cannot be indexed.
+
+### The catalog
+
+The definitions live in the index catalog, one KeyValue object per database from the index allocator, created with the
+database; the root names it under its required `index-catalog` key. Its keys have namespaces:
+
+- `0x00` (`IndexCatalog.GenerationKey`) is the generation, an 8-byte counter created with the catalog.
+- A label with at least one definition has the key `0x01` followed by the label's UTF-8 bytes. Its value is an
+  `IndexDefinitions` record (`amoebagraph.proto`): for each index, the property key, `unique`, a UUID naming the index,
+  the pointer of its tree's host, and its state, `Building`, `Ready` or `Failed(reason)`. A label with no definitions
+  has no key. As every label key starts with `0x01`, no label can be mistaken for the generation.
+
+Every catalog write (a declaration, a drop, a build writing `Ready` or `Failed`) writes the label's key at its revision
+as read, or `DoesNotExist` when it was absent, and in the same update rewrites the generation key, advanced by one,
+under a `KeyRevision` requirement at its revision as read. That requirement is the transaction's pin. The label key's
+own requirement cannot be one when the key was absent (`DoesNotExist` is no pin): without the generation, the replay
+of a label's first declaration after a drop of it could commit again and bring the dropped definition back. It also
+serialises catalog writes of every label: two writes from one generation cannot both commit. They are rare
+administrative operations.
+
+Graph commits never write the catalog; they guard the keys of the labels they touch (below), and any number of guards
+of one key go together. So writers of one label never collide over its definitions, and a change of a definition
+bounces the label's in-flight writers once: their guards fail, and their next attempt reads the new definitions. A key
+per label in one object was chosen over the alternatives: definitions in the root would bounce every writer at each
+root write, definitions beside the label's key in the label index would go when the sweep deletes an empty label, and
+one object locked whole would bounce every vertex writer of the database at any change. The catalog holds at most what
+the index allocator's KeyValue nodes do (`NodeAllocator.nodeSizeLimit`, else the allocator's `maxObjectSize`); a
+declaration that would exceed that, or give a label more than 64 indexes, fails `IndexCatalogFull`. Should that bind,
+the way out is a catalog tree, which Aspen's key guards also cover.
+
+### Index trees and their keys
+
+Each index is a KeyValue TKVL of index-sized nodes in unsigned byte order (`ByteArrayKeyOrdering`), rooted under `root`
+of its own host object from the index allocator, with a root manager of its own, `IndexTreeRootManager` (on
+`DeletableTreeRootManager`, so that pending finalization actions of a dropped index's tree complete). The declaration
+creates the host with the tree's first node already in place, empty, and with the build's progress under the host's
+`build` key. Inserts into a tree that has a node go into its nodes, so neither a commit's nor a build step's index
+batch writes the host object, and a build step can update the `build` key, its pin, in the same transaction as its
+batch (an Aspen transaction updates each object at most once).
+
+- **Non-unique key:** `escape(value) ++ 00 00 ++ id`, where `escape` turns each `0x00` byte into `0x00 0xFF`. The
+  terminator `00 00` never occurs inside an escaped value and sorts below every continuation of it, so under unsigned
+  byte order the keys are ordered by value, then by id, and no value's entries are a prefix range of another value's.
+  A length prefix was rejected: it orders by length first, which breaks range lookups. The value is a `LabelEntry`:
+  the vertex's pointer and creating token.
+- **Unique key:** the value itself, which needs no escaping with one key per value. The value is a `UniqueEntry`: the
+  vertex's id, pointer and creating token. Value and id, as for non-unique indexes, was rejected: proving that no
+  other vertex holds a value would need a guard over a range of keys, and Aspen's guards cover single keys. Keyed by
+  the value alone, a new value is claimed under `DoesNotExist`, as ids are in the id indexes.
+
+An entry always holds the vertex's creating token, the one in its record, whichever commit wrote it.
+
+There are no tombstones in index trees: removing an entry deletes its key. Tombstones in the id indexes make the replay
+of a create-only commit fail; index entries are written in the same transaction as the id index entry, whose tombstone
+already does that. So the tombstone sweep, the queue and `Recognition` leave index trees alone.
+
+### Limits
+
+`DatabaseConfig.indexedValueLimit`, 256 bytes by default and fixed at creation, is the largest value an index holds.
+`Limits.from` requires it to be at most `embeddedValueLimit`, so a value stored in its own object is never indexed and
+no commit reads a large value's object to remove an entry; and it requires the index node size to be at least
+`indexNodeFloor` of the largest non-unique key, `2 * indexedValueLimit + 2 + propertyKeyLimit` bytes (a value whose
+every byte is escaped, the terminator, the longest id). The defaults fit 128 KiB nodes; values much over 1 KiB need a
+smaller key limit or larger nodes.
+
+A commit that gives an indexed property of a `Building` or `Ready` index a larger value, by setting it or by adding a
+vertex with it, fails `IndexedValueTooLarge`: an index never leaves a value out or hashes it, and no retry fixes this.
+An old value over the limit (a large one included), stored before the index was declared on a vertex its build has not
+reached, has no entry: commits treat it as unindexed, and the build fails the index when it reaches it.
+
+### Commits
+
+Each attempt of a commit that adds or removes a vertex, or sets or removes a vertex's property, reads the catalog key of
+each such vertex's label (the label it is created with, or the label read), once per label. Edge-only commits read no
+catalog key. For each `Building` or `Ready` index of the label the planner works out the vertex's old and new value,
+and plans a change only where they differ:
+
+- The old value comes from the vertex as read, and from its property tree as read when its properties are in one: the
+  whole tree for an inline removal, the changed keys for a property change. A large value, or one over the limit,
+  counts as no value.
+- The new value comes from the operations.
+
+The commit then stages, beside its other writes:
+
+- **A guard of each catalog key read**, a standalone shared `SharedKeyGuard` at the key's revision as read, or absent
+  (`IndexCatalog.guard`). A guard that fails is a collision, not a `ReadConflict`, as the catalog is no part of what
+  the caller read: the next attempt reads the definitions again and maintains the indexes it then finds.
+- **One batch per index tree**, counted in the byte budget. A non-unique index deletes the old value's key and
+  inserts the new value's key. The delete needs no requirement: the key holds the vertex's id, and the vertex's
+  property changes are serialised by the object holding the property (the vertex, or the property tree node), written
+  at its revision as read. A vertex removed and created again in one transaction, under one label with one value,
+  deletes nothing: the insert overwrites its entry. Unique indexes are below.
+- **A guard of the vertex's id-index key**, for an existing vertex the commit does not remove whose indexed values it
+  changes: shared, at the key's revision as read, in the vertex index batch (a key the batch writes is covered by
+  that write). A durable removal tombstones the key but writes neither the vertex nor its property tree, so without
+  the guard a commit that read the vertex before the removal could insert an entry of a removed vertex after it.
+- **For a vertex removed durably**, its entries are deleted in the removal's own commit, not by the cleanup task, so
+  lookups never see a removed vertex. The commit reads each indexed key's value from the vertex, or from the property
+  tree node holding it (or where it would go), and shared-locks the vertex and each such node at its revision as read;
+  for a property tree with no node it guards the tree's root key instead. An object the transaction already writes or
+  checks for its read set is left to that. A change of an indexed value racing the removal therefore collides with it
+  whichever commits first: the removal's lock fails if the change committed first, the change's id-key guard fails
+  if the removal did. An inline removal needs no locks: it deletes the objects the values were read from, at their
+  revisions as read.
+
+A replay after an unknown outcome reads afresh and computes the same deletes and inserts, which are idempotent, but for
+a unique insert, below.
+
+### Unique indexes
+
+The planner reads the keys of a change's old and new values.
+
+- **The old value's key** is deleted, at its revision as read, only when its entry names this vertex: the same id and
+  the same creating token. Otherwise it is left alone. This matters during a build: a vertex not yet indexed may share
+  a value with an indexed one, whose entry must stay; if it still holds the value when the build reaches it, the build
+  finds the duplicate and fails the index.
+- **The new value's key**, read absent, is inserted under `DoesNotExist`. Read held, it is inserted at its revision as
+  read when its entry is this vertex's own (an earlier attempt of unknown outcome wrote it), or when another change of
+  the same commit deletes it: a value moved between vertices in one transaction is one insert at the key's revision,
+  not a delete and an insert. Any other holder, or two changes of the commit claiming one value, fails
+  `UniqueValueInUse` at once, before anything is staged.
+- At staging, a new key taken since it was read is read again: another vertex's entry fails `UniqueValueInUse`;
+  anything else, like a key changed since it was read, is a collision.
+
+Writes at a key's revision as read and inserts under `DoesNotExist` serialise the writers of one value. No retry fixes
+`UniqueValueInUse`. As with `IdAlreadyInUse`, it becomes `ReadConflict` when the caller's reads are no longer current
+(the caller decided on a state that is gone), and `CommitOutcomeUnknown` after an attempt of unknown outcome, as the
+value may be one that attempt gave up, another transaction taking it since. `IndexedValueTooLarge` becomes
+`CommitOutcomeUnknown` too after such an attempt: the value may be one that attempt stored before the index was
+declared.
+
+### Declaring and building
+
+`declareIndex(label, key, unique)` refuses a label or key over `propertyKeyLimit` before any I/O, then is one Aspen
+transaction: it allocates the index tree's host, writes the label's catalog key with the definition added as
+`Building` (the generation pin, above), and enrols an `IndexBuildTask` whose task id is the index's UUID. It fails
+`IndexAlreadyExists` if the label has an index on the key, and `IndexCatalogFull` as above. An aborted attempt is tried
+again, reading afresh, up to 5 times; one of unknown outcome fails `CommitOutcomeUnknown`.
+
+`IndexBuildTask` is an Aspen system durable task, run by the hosts. Its state, fixed at enrolment, names the database,
+the label, the key and the index. Its progress is a `BuildProgress` record under the index host's `build` key: whether
+the build started, the host of the label's tree, the last label tree key done, and the number of vertices indexed. The
+catalog key is never written for progress, as that would bounce the label's writers. The first step reads the label's
+tree host as it is then and stores it in the progress (a label with no tree has nothing to index: the index becomes
+`Ready`). Each later step reads the catalog key (a definition gone, `Ready` or `Failed` ends the task), the progress,
+and the next batch of up to 100 entries of the label's tree, then each entry's vertex. A vertex deleted, of another
+creating token than its entry, or whose id-index key, read after it, no longer names it, is skipped; so is one without
+the key. The value is read from the vertex or from the property tree node holding it. Then one transaction:
+
+- shared-locks each vertex, and each property tree node holding a value, at its revision as read, so it commits only
+  if the values are still those read (property trees are DataObject trees, which key guards do not cover);
+- guards each vertex's id-index key at its revision as read, shared, as a durable removal tombstones that key and
+  writes nothing else the step locks;
+- guards the label's catalog key, so a drop or a failure of the index stops it;
+- inserts the entries: plain inserts for a non-unique index; for a unique one, under `DoesNotExist`, but none for a key
+  already holding this vertex's entry;
+- updates the `build` key at its revision as read: the pin, so two runners never apply one step twice.
+
+A step that races (a vertex changed since it was read) aborts and is run again with half the batch, down to one vertex,
+and the full batch again after a success. Failures are retried forever: races logged at debug, anything else at warn
+(rate-limited).
+
+A value over the limit, two vertices of a unique index's batch with one value, or a unique key held by another vertex
+that, read afresh, still holds the value, makes the index `Failed(reason)`, and the task ends. That write is a
+transaction of its own (the catalog write and its generation pin) that also shared-locks the objects holding the
+offending values at their revisions as read: a value changed since aborts it, and the step runs again. A unique key
+held otherwise (the entry gone, or its vertex no longer holding the value) is a race. When the walk is done the last
+step writes the definition `Ready`, in a transaction of its own, and the task ends.
+
+Commits made during the build maintain the index as they do a `Ready` one, so an entry the build has not reached is
+either absent or already written by a commit, and the build writing it again writes the same entry.
+
+**The label tree can be deleted during a build.** A build that finds the host of the label's tree deleted ends its
+walk. The sweep deletes only an empty tree, and the host was read after the declaration, so the tree was emptied after
+the declaration: every vertex in a newer tree of the label was added since, and commits maintained its entries.
+
+**Busy vertices can delay a build.** Each step locks whole vertex objects. A vertex rewritten faster than one read and
+one commit, such as a hub whose edges are still embedded, can delay it, the liveness risk the durable removal's cleanup
+has too.
+
+`listIndexes()` yields each definition's label, key, unique flag and state, and for a `Building` index the vertices
+indexed so far, read from its host (none if the host was deleted under the read: the index was dropped).
+
+### Dropping
+
+`dropIndex(label, key)` is one Aspen transaction, retried as a declaration is: it removes the definition from the
+label's catalog key at its revision (deleting the key if it was the last), with the generation pin, and enrols an
+`IndexDropTask` whose task id is derived from the index's UUID (not the UUID itself, as the build's task may still
+exist). It fails `IndexNotFound` if the label has no index on the key. A running build finds the definition gone at
+its next step, or its catalog guard fails, and ends; commits in flight collide on their guards, and their next attempt
+leaves the index alone.
+
+`IndexDropTask` deletes the tree in steps of up to 100 nodes. Its progress is a `DropProgress` record under the host's
+`drop` key: the leftmost node of every tier, the tier being deleted and its next node. The first step finds the
+leftmost nodes by descending from the root. Deletion runs tier by tier along the right links from each tier's leftmost
+node, tier 0 first, then each tier upward, and the host last. The links of tier 0 reach every node there is, a node
+split off but not yet entered in the tier above (its finalization action still pending) included, which a walk down
+from the root would leak; and no step reads a tier again to find another's nodes. A join deletes a node by merging it
+into its left neighbour, which the drop has deleted already, or, if the join committed first, the links the drop reads
+skip it.
+
+Each step deletes its nodes at their revisions as read and writes the next position under `drop` at the key's
+revision as read (absent at the first step): that write is the step's pin, so two runners never apply one step twice,
+and a racing write of a node aborts one transaction or the other. A tree that grew a tier since the position was stored
+(a pending split made a new root) has the new tiers added to the position. The step that deletes the last nodes
+deletes the host too, at its revision, its root key's revision and the `drop` key's, all as read, so a tree growing
+after that read fails it. Only a read of the host that proves its deletion finishes the task: a node found deleted
+anywhere else is a race, and the step is run again from the stored position. Nothing reads a dropped tree but pending
+finalization actions, which `IndexTreeRootManager` lets complete on a deleted tree.
+
+### Lookups
+
+`GraphDatabase` and `GraphTransaction` offer:
+
+- `foreachVertexWithValue(label, key, value)(fn)`: each vertex of `label` whose `key` is `value`, in id order;
+- `foreachVertexInRange(label, key, from, to)(fn)`, with `Bound(value, inclusive)` bounds and `None` for an open side:
+  each vertex whose value is within them, in value order, then id order.
+
+`fn` runs on one vertex after the previous one's future completes. A lookup reads the label's catalog key, fails
+`IndexNotFound` when the label has no index on the key and `IndexNotReady` when it is `Building` or `Failed`, then walks
+the index tree between the keys of its bounds a node at a time, as label walks do. Each `Vertex` (id and label) comes
+from the entry, without reading the vertex.
+
+A lookup records nothing in the read set, and is not isolated: a change committed during it may or may not be seen. In
+a transaction the buffered writes are overlaid, as `walkVertices` does: each vertex the transaction adds, removes, or
+whose properties it changes is shown only if, as the transaction leaves it, it has the label and a value within the
+bounds, at its place in the index's order; it is hidden wherever the committed lookup had it otherwise. The buffered
+operations are expanded afresh for each lookup, the vertex removals' expansion included, and those vertices read, with
+reads that record nothing, so a lookup never adds to what the commit validates nor makes it fail `ReadConflict`. A
+vertex whose operations would fail `commit` fails the lookup; one they would fail as not found is absent. Until its
+commit fails, a transaction may show two vertices with one value of a unique index.
+
+### Errors and commands
+
+The new errors are `IndexedValueTooLarge` and `UniqueValueInUse` from commits, both failing at once as no retry can
+fix them; `IndexNotFound` and `IndexNotReady` from lookups (`IndexNotFound` from a drop as well); and
+`IndexAlreadyExists` and `IndexCatalogFull` from declarations.
+
+The commands `declare-index <database> <label> <key> [--unique]`, `list-indexes <database>` (each index's label, key,
+uniqueness and state, with a build's progress) and `drop-index <database> <label> <key>` call the API above.
+
 ## Key trade-offs
 
 | Choice | Gain | Cost |
@@ -293,6 +548,11 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
 | Commits into an existing label tree guard its label key | A label's empty tree can be deleted (by the sweep) without losing a racing insert | Every commit adding or removing a labelled vertex or edge in an existing label tree also stages a shared guard on the label index node holding the label key; guards do not collide with one another, so writers of one label do not collide over it, though the sweep's deletion of the key collides with them |
 | One register object for removals in progress | One small extra read per edge scan | Bounded capacity; register changes conflict with every edge-reading transaction |
 | Configuration fixed at creation | Stored objects always match the limits | Limits can't be tuned later |
+| Index definitions in a catalog object, a key per label, which commits guard and never write | Writers of one label never collide over its definitions | A definition change (declaring, dropping, a build's `Ready` or `Failed`) bounces that label's in-flight writers once; each commit adding, removing or changing the properties of a vertex reads its label's catalog key, one small read beside the vertex reads; catalog writes of every label serialise on the generation key |
+| Non-unique index keys of value, then id | Exact and range lookups in one ordered walk | A popular value's entries are contiguous and new ids land among them, so writers of one popular value may share an index node and collide until it splits, as for label trees |
+| Unique index keys of the value alone, claimed under `DoesNotExist` | Uniqueness checked by single-key requirements | Writers claiming one value contend, which is the intent |
+| Values over `indexedValueLimit` refused, never left out or hashed | A lookup never gives a partial or wrong answer | Indexed values are small (256 bytes by default); larger ones need larger index nodes |
+| Builds lock the vertices of each batch | A build never misses or undoes a change committed during it | A build batch briefly collides with writers of the vertices it indexes; a vertex rewritten faster than a read and a commit delays the build |
 
 ## Ideal use cases
 
@@ -303,6 +563,7 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
 - Applications that need strict atomicity and crash safety for multi-element changes without running a separate
   database server.
 - Vertices of modest degree (up to tens of thousands of edges, depending on copy size) and properties of modest size.
+- Finding vertices by the value of a declared property, exactly or by range, such as a person by email address.
 
 ## Where it is not appropriate
 
@@ -323,15 +584,18 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
 - **Analytical whole-graph scans.** Walks are not isolated snapshots, and run one element at a time through the
   client. A walk of all edges reads every vertex and its outgoing list once, which is fine for occasional scans but not
   for analytics. Export to an analytics system instead.
-- **Rich querying.** There are no property indexes or query language; lookups are by id or label only.
+- **Rich querying.** Vertices can be looked up by the value of a declared property, exactly or by range, but there is
+  no query language, no index of edge properties or of several keys, and no typed values: the caller encodes values so
+  that their bytes compare as wanted.
 - **Workloads with constant id churn.** A removed id leaves a tombstone, one index entry, until the writer's queue
   deletes it (minutes) or a sweep does, which is at least an hour after the removal. Ids removed faster than the
   cleanup deletes them, or by processes that do not run it, accumulate until the next sweep.
 
 ## Operational requirements
 
-- Every client registers `GraphDatabase.typeFactories`; every Aspen host loads AmoebaGraph's jar, or durable removals
-  and property-tree and label-tree finalization actions never run.
+- Every client registers `GraphDatabase.typeFactories`; every Aspen host loads AmoebaGraph's jar, or durable removals,
+  index builds and drops (`VertexCleanupTask`, `IndexBuildTask`, `IndexDropTask`) and the finalization actions of
+  property, label and property index trees never run.
 - `maxTransactionBytes` must stay below what the cluster's smallest CRL accepts (half a CRL stream), and at least two
   object limits plus four index nodes.
 - At least one frontend per database starts `startTombstoneCleanup`, or tombstones stay until someone runs the
@@ -341,5 +605,5 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
 ## Open work
 
 `Backlog.txt` lists what is known and not yet done: cleanup against a node rewritten faster than a read and a commit,
-concurrent creation of one name, an index into overflow lists, changing limits after creation, and
-appending edges.
+an index into overflow lists, changing limits after creation, and appending edges. Edge property indexes would come
+later, on the machinery of vertex property indexes.

@@ -1,42 +1,6 @@
 Backlog
 =======
 
-Property indexes
-  impl/Indexes, impl/commit (AttemptPlanner, IndexStaging, Recognition), impl/removal, impl/tombstones, DatabaseRoot
-  Finding vertices by a property value (Gremlin's g.V().has('person', 'email', x), the usual way into a graph) can
-  only scan today: the vertices of a label through its label tree, or every vertex. Fine for small graphs, a long scan
-  per lookup for millions of vertices. The TinkerPop frontend (../amoebagraph-tinkerpop) starts on scans and is
-  waiting for this to make those lookups direct.
-  Notes:
-  - An index is declared, not automatic: one per (vertex label, property key), optionally unique; edge property
-    indexes later, on the same machinery. Definitions live in the database root; a change to them is a write of the
-    root at its revision, which running processes must notice (as for "Changing a database's limits after creation").
-  - Modelled on label trees: per index a host and a KeyValue TKVL, keyed by the encoded value followed by the element
-    id, each entry holding the element's pointer and creating token as label tree entries do. Removal writes a
-    tombstone, deleted by the sweep; an emptied index tree is kept (it is declared), unlike an empty label tree.
-  - Values are opaque bytes here. Exact match can compare the bytes as they are, if the caller encodes equal values
-    identically. Range lookups (gt, between) need a value encoding whose unsigned byte order is the value order.
-    Decide whether AmoebaGraph defines typed values for this or leaves the encoding to the caller (the TinkerPop
-    frontend designs its encoding to be order-preserving with this in mind). The key layout must keep value and id
-    apart unambiguously (length prefix or escaping), so that one value is not a prefix of another's entries.
-  - Values over the TKVL key limit, and those stored in their own objects (over 64 KiB), cannot be keys: cap the
-    indexable size (failing the commit, or leaving the value unindexed and the index declared partial), or index a
-    hash for exact match only.
-  - Every commit setting or removing an indexed property, or adding or removing a vertex with one, writes the old
-    value's tombstone and the new value's entry in its Aspen transaction, so an index is never stale. The commit
-    already reads the vertex, so the old value is known; a value in a property tree or its own object needs that read
-    as well. Index batches count against the byte budget, and Recognition must recognise them after an unknown outcome.
-  - A unique index makes the commit require the key absent (or a tombstone), as create requires its registry name;
-    a clash fails with a new error, like IdAlreadyInUse. Popular values put writers of one index node in contention,
-    as for label trees.
-  - Durable vertex removal (VertexCleanupTask) must remove the vertex's index entries; the tombstone sweep and the
-    recent tombstone queue cover the index trees.
-  - No databases currently exist so no backwards compatability or support for existing databases is required.
-  - Reads: an exact and a range lookup on GraphDatabase and GraphTransaction, the transaction's buffered writes shown
-    on top as walkVertices does for label walks. Lookups are not isolated, as walks are not.
-  - Commands: declare, list and drop indexes, and show a build's progress.
-  - Update docs/Design.md: it lists property indexes as not included.
-
 Cleanup against a node rewritten faster than a read and a commit
   The durable removal's cleanup (impl/removal/CleanupBatch.commitApart, VertexCleanupTask.apartAfter)
   After a race a cleanup step removes each neighbour's copies in a small transaction of its own, re-reading the

@@ -21,10 +21,11 @@ requirements), updates `docs/Design.md` in the same change.
   does not use
 
 - Every AspenClient used with a database must register `GraphDatabase.typeFactories` (its `userTypeFactories`,
-  as AmoebaFS does). They hold AmoebaGraph's types that Aspen decodes by type UUID, such as `PropertyTreeRootManager`
-  and `LabelTreeRootManager`, carried by the finalization actions of property tree and label tree writes, and
-  `VertexCleanupTask`, the system task of a durable vertex removal. A type UUID there never changes. Tests get them
-  from `GraphTestSuite`
+  as AmoebaFS does). They hold AmoebaGraph's types that Aspen decodes by type UUID: `PropertyTreeRootManager`,
+  `LabelTreeRootManager` and `IndexTreeRootManager`, carried by the finalization actions of property tree, label tree
+  and property index tree writes, and the system tasks `VertexCleanupTask` (a durable vertex removal),
+  `IndexBuildTask` (an index build) and `IndexDropTask` (a dropped index's deletion). A type UUID there never changes.
+  Tests get them from `GraphTestSuite`
 - Aspen hosts run those finalization actions and system tasks too, so every host needs AmoebaGraph's jar loaded:
   placed under `<host-dir>/jars/<version>/` and the host started with `aspen host <host-dir> --load-jars=<version>`
   (Aspen's UsageGuide, "Loading Your Types into Hosts"). The host finds `impl.AmoebaGraphTypes` through the
@@ -36,13 +37,14 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 
 | Package | Holds |
 |---|---|
-| (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads`, `TombstoneCleanup`, `TombstoneCleanupSettings`, `SweepReport`, `UserSnapshot` |
+| (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads`, `TombstoneCleanup`, `TombstoneCleanupSettings`, `SweepReport`, `UserSnapshot`, `PropertyIndex`, `IndexState`, `Bound` |
 | `impl` | `Limits`, `DatabaseRoot`, `Indexes`, `Allocation`, `ObjectReads` (every read of stored objects), `TransactionReads` (a transaction's remembered reads), `IndexWalks`, `PropertyTree` and its `PropertyTreeRootManager`, `LabelTreeRootManager` (label trees), both on `DeletableTreeRootManager` (a deleted tree's pending finalization actions complete), and the type registration: `AmoebaGraphTypes` (the `AspenTypeProvider`) and `StaticTypeRegistry` |
 | `impl/records` | The persisted records and their encoding |
 | `impl/plan` | The pure planners: `PropertyPlanner`, `EdgeListPlanner`, `ReservedPointer` |
 | `impl/commit` | Committing a transaction to Aspen: `CommitLoop`, `CommitAttempt`, `AttemptPlanner` (reads and plans an attempt with the pure planners), `Operation`, `ReadSet`/`ReadValidation`, `IndexStaging`, `PropertyIndexStaging` (a commit's property index entries and catalog guards), `Recognition` |
 | `impl/tombstones` | Deleting index tombstones: `TombstoneDeletion` (the rule and a batch's delete), `TombstoneSweep`, `RecentTombstones` (the queue) and `CleanupService` (the queue's drain and the sweep timer, behind `GraphDatabase.startTombstoneCleanup`) |
 | `impl/removal` | Durable vertex removal after its commit: `VertexCleanup` (one step), `CleanupBatch` and `CleanupPlan` (a step's batch), and `VertexCleanupTask` (the Aspen system task that runs the steps) |
+| `impl/index` | Property indexes: `IndexCatalog` (the catalog's label keys and generation), `IndexKeys` (index tree keys), `IndexTrees` and `IndexTreeRootManager` (the trees and their hosts), `IndexAdmin` (declare, drop, list), `IndexLookups`, `IndexBuild` and `IndexBuildTask` (the build), `IndexDrop` and `IndexDropTask` (deleting a dropped index's tree) |
 | `impl/users` | The users of a database: `Credential` (a stored password hash, and the name and password rules) and `UserStore` (the users tree under the root's `users` key, behind `GraphDatabase.putUser` and the rest) |
 | `cmdline` | The command line program |
 | `error` | The errors the database reports |

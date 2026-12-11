@@ -12,7 +12,7 @@ import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Success, Try}
 
@@ -42,11 +42,14 @@ class GraphTestSuite extends IntegrationTestSuite:
 
   /** Holds back every Accept from `start` until `release`: no store learns a transaction's outcome, so each commit
     * vote keeps its locks, while each client still completes its commit from the votes alone. A commit whose locks
-    * collide with a held one's cannot take its turn behind it, and waits; so 10 seconds after `start` the Accepts are
-    * delivered regardless. Created before the commits it holds; the network's other drop rule is kept, and restored
-    * on release
+    * collide with a held one's cannot take its turn behind it, and waits; so `releaseAfter` from `start` the Accepts
+    * are delivered regardless. A test asserting its commits did not wait (`release` yields true) fails if a slow
+    * machine reaches that deadline first, so by default it is long. A test whose commits are meant to wait on each
+    * other needs a short one: past Aspen's transaction horizon (20 s) the waiting commit may never settle. Created
+    * before the commits it holds; the network's other drop rule is kept, and restored on release
     */
-  final class AcceptHold(using ec: ExecutionContext):
+  final class AcceptHold(releaseAfter: FiniteDuration = FiniteDuration(60, TimeUnit.SECONDS))
+                        (using ec: ExecutionContext):
     private val network = net
     private val previous = network.dropTxMessage
     private val lock = new Object
@@ -63,7 +66,8 @@ class GraphTestSuite extends IntegrationTestSuite:
     def start(): Unit =
       lock.synchronized { holding = true }
       // On the test's context, as the network's events must be
-      CompletableFuture.delayedExecutor(10, TimeUnit.SECONDS, ec.execute(_)).execute(() => release())
+      CompletableFuture.delayedExecutor(releaseAfter.toMillis, TimeUnit.MILLISECONDS, ec.execute(_))
+        .execute(() => release())
 
     /** Delivers the Accepts held, once. Yields whether they were still held: false if the deadline released them */
     def release(): Boolean =
@@ -121,10 +125,13 @@ class GraphTestSuite extends IntegrationTestSuite:
     commitTogetherSettled(db, commits).flatMap: (outcomes, together) =>
       Future.fromTry(Try(outcomes.map(_.get))).map(_ -> together)
 
-  /** As `commitTogether`, yielding each commit's outcome, its attempt count or its failure, once all have settled */
-  protected def commitTogetherSettled(db: GraphDatabase, commits: Vector[(GraphTransaction, Vector[Operation])])
+  /** As `commitTogether`, yielding each commit's outcome, its attempt count or its failure, once all have settled.
+    * `releaseAfter` is the hold's deadline (`AcceptHold`): short when a commit is meant to wait for another
+    */
+  protected def commitTogetherSettled(db: GraphDatabase, commits: Vector[(GraphTransaction, Vector[Operation])],
+                                      releaseAfter: FiniteDuration = FiniteDuration(60, TimeUnit.SECONDS))
                                      (using ExecutionContext): Future[(Vector[Try[Int]], Boolean)] =
-    val hold = AcceptHold()
+    val hold = AcceptHold(releaseAfter)
     val staged = AtomicInteger()
     val allStaged = Promise[Unit]()
     val settled = AtomicInteger()

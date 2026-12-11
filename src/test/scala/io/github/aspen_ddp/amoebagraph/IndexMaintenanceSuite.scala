@@ -11,8 +11,10 @@ import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectRe
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.concurrent.TrieMap
+import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ExecutionContext, Future}
 
 /** Commits maintain the property indexes of their vertices' labels in the same transaction: each test declares an
@@ -556,9 +558,11 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
     given ExecutionContext = executionContext
     for
       db <- uniqueIndexed()
+      // The claims collide, so one commit waits for the hold's deadline: a short one, within the transaction horizon
       (outcomes, _) <- commitTogetherSettled(db, Vector(
         db.newTransaction() -> Vector(Operation.AddVertex(id("c"), "person", Map("email" -> bytes("z@x")))),
-        db.newTransaction() -> Vector(Operation.AddVertex(id("d"), "person", Map("email" -> bytes("z@x"))))))
+        db.newTransaction() -> Vector(Operation.AddVertex(id("d"), "person", Map("email" -> bytes("z@x"))))),
+        releaseAfter = FiniteDuration(5, TimeUnit.SECONDS))
       _ <- waitForTransactionsToComplete()
       found <- uniqueEntries(db)
       c <- db.getVertex(id("c"))

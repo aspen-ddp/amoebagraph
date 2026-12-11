@@ -2,12 +2,15 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{IndexAlreadyExists, IndexCatalogFull}
+import io.github.aspen_ddp.amoebagraph.impl.IndexKind
 import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexKeys}
 import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, PropertySet, RecordCodec, UniqueEntry}
+import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskRunner
 
 import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success}
 
 /** Declaring a property index builds it over the label's existing vertices: a system durable task
   * (`IndexBuildTask`), run here by a `SystemTaskRunner` as an Aspen host runs it, or steps run directly. Commits
@@ -49,6 +52,56 @@ class IndexBuildSuite extends SystemTaskSuite:
           case BuildOutcome.Finished => Future.successful(n + 1)
           case BuildOutcome.Continue => loop(n + 1)
       loop(0)
+
+  /** Runs build steps of the index directly until one is `Finished`, running again a step that raced */
+  private def buildToEnd(db: GraphDatabase, label: String, key: String, batch: Int)
+                        (using ExecutionContext): Future[Unit] =
+    definition(db, label, key).flatMap: d =>
+      def loop(): Future[Unit] =
+        IndexBuild.step(db, label, key, d.uuid, batch).transformWith:
+          case Success(BuildOutcome.Finished) => Future.unit
+          case Success(BuildOutcome.Continue) => loop()
+          case Failure(e) if IndexBuildTask.isRace(e) => loop()
+          case Failure(e) => Future.failed(e)
+      loop()
+
+  /** The entries the non-unique index on (label, key) should hold: one for each vertex of the label holding the key,
+    * found by walking the label's vertices and reading each one's value, with its pointer and creating token
+    */
+  private def scanned(db: GraphDatabase, label: String, key: String)
+                     (using ExecutionContext): Future[Map[Key, LabelEntry]] =
+    val ids = java.util.concurrent.ConcurrentLinkedQueue[GraphId]()
+    db.foreachVertexWithLabel(label)(v => Future.successful(ids.add(v.id))).flatMap: _ =>
+      Future.sequence(ids.toArray(Array.empty[GraphId]).toVector.map: v =>
+        db.vertexProperty(v, key).flatMap:
+          case Some(value) => labelEntry(db, v).map(e => Some(IndexKeys.entryKey(value, v) -> e))
+          case None => Future.successful(None))
+    .map(_.flatten.toMap)
+
+  /** The entries of the index on (label, key), decoded */
+  private def indexed(db: GraphDatabase, label: String, key: String)
+                     (using ExecutionContext): Future[Map[Key, LabelEntry]] =
+    definition(db, label, key).flatMap(d => treeEntries(d.host))
+      .map(_.map((k, v) => k -> RecordCodec.decodeLabelEntry(v)))
+
+  /** Asserts that the index on (label, key) is Ready and exact: it holds the entries a scan of the label finds */
+  private def assertExact(db: GraphDatabase, label: String, key: String)(using ExecutionContext): Future[Unit] =
+    for
+      listed <- db.listIndexes()
+      found <- indexed(db, label, key)
+      expected <- scanned(db, label, key)
+    yield
+      listed.filter(i => i.label == label && i.key == key).map(_.state) shouldBe Vector(IndexState.Ready)
+      found shouldBe expected
+
+  /** Ten vertices p0 to p9 of label person, each with an email; those `inTree` with their properties in a tree */
+  private def people(db: GraphDatabase, inTree: Int => Boolean = _ => false)(using ExecutionContext): Future[Unit] =
+    commitAll(db, (0 until 10).toVector.map[GraphTransaction => Unit]: i =>
+      tx =>
+        tx.addVertex(id(s"p$i"), "person")
+        tx.setVertexProperty(id(s"p$i"), "email", bytes(s"p$i@x"))
+        if inTree(i) then
+          (0 until 6).foreach(n => tx.setVertexProperty(id(s"p$i"), s"bio$n", filled(400, i))))
 
   // ---- Tests ----
 
@@ -276,3 +329,157 @@ class IndexBuildSuite extends SystemTaskSuite:
       steps shouldBe 4
       done shouldBe Vector(PropertyIndex("item", "sku", false, IndexState.Ready, None))
       entries.size shouldBe 50
+
+  // ---- Builds racing commits: each ends with the index Ready and exact ----
+
+  atest("a commit changing an embedded value between a build step's read and commit aborts the step; the retry " +
+    "indexes the new value"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- people(db)
+      _ <- db.declareIndex("person", "email")
+      d <- definition(db, "person", "email")
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      // The step reads p3's value, then p3's value changes before the step commits
+      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () =>
+        commitAll(db, Vector(tx => tx.setVertexProperty(id("p3"), "email", bytes("changed@x"))))).failed
+      progress <- db.listIndexes()
+      _ <- buildToEnd(db, "person", "email", 100)
+      found <- indexed(db, "person", "email")
+      _ <- assertExact(db, "person", "email")
+    yield
+      IndexBuildTask.isRace(raced) shouldBe true
+      // The aborted step entered nothing and did not advance
+      progress.head.indexed shouldBe Some(0)
+      found.keySet should contain(IndexKeys.entryKey(bytes("changed@x"), id("p3")))
+      found.keySet should not contain IndexKeys.entryKey(bytes("p3@x"), id("p3"))
+      found.size shouldBe 10
+
+  atest("a commit changing a value in a property tree between a build step's read and commit aborts the step"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- people(db, _ == 3)
+      _ <- db.declareIndex("person", "email")
+      d <- definition(db, "person", "email")
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      before <- db.reads.vertex(id("p3"))
+      // p3's value is in its property tree: the change writes the tree's node, and the step's lock on that node, as
+      // read, aborts it
+      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () =>
+        commitAll(db, Vector(tx => tx.setVertexProperty(id("p3"), "email", bytes("changed@x"))))).failed
+      after <- db.reads.vertex(id("p3"))
+      _ <- buildToEnd(db, "person", "email", 100)
+      found <- indexed(db, "person", "email")
+      _ <- assertExact(db, "person", "email")
+    yield
+      before.get.record.properties shouldBe a[PropertySet.Tree]
+      // The vertex object is unchanged: only the lock on the node catches the change
+      after.get.state.revision shouldBe before.get.state.revision
+      IndexBuildTask.isRace(raced) shouldBe true
+      found.keySet should contain(IndexKeys.entryKey(bytes("changed@x"), id("p3")))
+      found.keySet should not contain IndexKeys.entryKey(bytes("p3@x"), id("p3"))
+      found.size shouldBe 10
+
+  atest("a commit adding a vertex to the label during a build is indexed exactly once"):
+    given ExecutionContext = executionContext
+    def add(db: GraphDatabase, name: String) = commitAll(db, Vector(tx =>
+      tx.addVertex(id(name), "person")
+      tx.setVertexProperty(id(name), "email", bytes(s"$name@x"))))
+    for
+      db <- newDatabase()
+      _ <- people(db)
+      _ <- db.declareIndex("person", "email")
+      d <- definition(db, "person", "email")
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 3)
+      // Between a step's read and its commit, one vertex is added behind the walk and one ahead of it, which the walk
+      // reaches and enters again
+      _ <- IndexBuild.runStep(db, "person", "email", d.uuid, 3, () => Future.unit, () =>
+        add(db, "a-new").flatMap(_ => add(db, "q-new")))
+      before <- indexed(db, "person", "email")
+      _ <- buildToEnd(db, "person", "email", 3)
+      found <- indexed(db, "person", "email")
+      _ <- assertExact(db, "person", "email")
+    yield
+      // Both new vertices were entered by their commits, before the walk reached q-new
+      Seq("a-new", "q-new").foreach: name =>
+        before.keySet should contain(IndexKeys.entryKey(bytes(s"$name@x"), id(name)))
+      found.size shouldBe 12
+      // One entry names each vertex
+      found.values.groupBy(_.pointer).values.map(_.size).toSet shouldBe Set(1)
+
+  atest("a vertex removed during a build leaves no entry"):
+    given ExecutionContext = executionContext
+    def remove(db: GraphDatabase, name: String) = commitAll(db, Vector(_.removeVertex(id(name))))
+    for
+      db <- newDatabase()
+      _ <- people(db)
+      _ <- db.declareIndex("person", "email")
+      d <- definition(db, "person", "email")
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      // p3 is removed between the step's read and its commit; p7 after the aborted step, before the next reads it
+      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () => remove(db, "p3")).failed
+      _ <- remove(db, "p7")
+      _ <- buildToEnd(db, "person", "email", 100)
+      found <- indexed(db, "person", "email")
+      _ <- assertExact(db, "person", "email")
+    yield
+      IndexBuildTask.isRace(raced) shouldBe true
+      found.size shouldBe 8
+      found.keySet should not contain IndexKeys.entryKey(bytes("p3@x"), id("p3"))
+      found.keySet should not contain IndexKeys.entryKey(bytes("p7@x"), id("p7"))
+
+  atest("the label's tree deleted by the sweep during a build ends the walk and the index is Ready and exact"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- people(db)
+      _ <- db.declareIndex("person", "email")
+      d <- definition(db, "person", "email")
+      // The start takes the label's tree; a step enters p0 to p2
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 3)
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 3)
+      oldTree <- db.reads.labelHostRead(IndexKind.VertexLabel, "person")
+      // 1. Every vertex is removed, deleting the entries the build made
+      _ <- commitAll(db, (0 until 10).toVector.map[GraphTransaction => Unit](i => _.removeVertex(id(s"p$i"))))
+      // 2. The sweep deletes the empty label tree
+      report <- db.sweepTombstones(batchPause = Duration.Zero)
+      _ <- waitForTransactionsToComplete()
+      deleted <- client.readMetadataOptional(oldTree.get.host)
+      // 3. New vertices of the label go in a new tree, their entries made by their commits
+      _ <- commitAll(db, (0 until 5).toVector.map[GraphTransaction => Unit]: i =>
+        tx =>
+          tx.addVertex(id(s"n$i"), "person")
+          tx.setVertexProperty(id(s"n$i"), "email", bytes(s"n$i@x")))
+      newTree <- db.reads.labelHostRead(IndexKind.VertexLabel, "person")
+      // 4. The build resumes: its walk of the deleted tree ends at once
+      steps <- runSteps(db, "person", "email", 3)
+      found <- indexed(db, "person", "email")
+      _ <- assertExact(db, "person", "email")
+    yield
+      report.labelsDeleted shouldBe 1L
+      deleted shouldBe None
+      newTree.map(_.host) should not be oldTree.map(_.host)
+      steps shouldBe 1
+      found.keySet shouldBe (0 until 5).map(i => IndexKeys.entryKey(bytes(s"n$i@x"), id(s"n$i"))).toSet
+
+  atest("a drop during a build step ends the build without writing entries"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- people(db)
+      _ <- db.declareIndex("person", "email")
+      d <- definition(db, "person", "email")
+      _ <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      // The index is dropped between the step's read and its commit; its drop task is never run here
+      raced <- IndexBuild.runStep(db, "person", "email", d.uuid, 100, () => Future.unit, () =>
+        db.dropIndex("person", "email").flatMap(_ => waitForTransactionsToComplete())).failed
+      next <- IndexBuild.step(db, "person", "email", d.uuid, 100)
+      listed <- db.listIndexes()
+      entries <- treeEntries(d.host)
+    yield
+      IndexBuildTask.isRace(raced) shouldBe true
+      next shouldBe BuildOutcome.Finished
+      listed shouldBe Vector.empty
+      entries shouldBe Map.empty

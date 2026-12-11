@@ -9,6 +9,7 @@ import java.util.concurrent.{CompletableFuture, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.duration.Duration
 import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.{Success, Try}
 
 /** Runs each test against a fresh in-memory Aspen system, in which `newDatabase` creates databases */
 class GraphTestSuite extends IntegrationTestSuite:
@@ -98,6 +99,12 @@ class GraphTestSuite extends IntegrationTestSuite:
     */
   protected def commitTogether(db: GraphDatabase, commits: Vector[(GraphTransaction, Vector[Operation])])
                               (using ExecutionContext): Future[(Vector[Int], Boolean)] =
+    commitTogetherSettled(db, commits).flatMap: (outcomes, together) =>
+      Future.fromTry(Try(outcomes.map(_.get))).map(_ -> together)
+
+  /** As `commitTogether`, yielding each commit's outcome, its attempt count or its failure, once all have settled */
+  protected def commitTogetherSettled(db: GraphDatabase, commits: Vector[(GraphTransaction, Vector[Operation])])
+                                     (using ExecutionContext): Future[(Vector[Try[Int]], Boolean)] =
     val hold = AcceptHold()
     val staged = AtomicInteger()
     val allStaged = Promise[Unit]()
@@ -127,4 +134,5 @@ class GraphTestSuite extends IntegrationTestSuite:
             if settled.incrementAndGet() == commits.size then together.set(hold.release())
         attempt)
       .map(_ => attempts.get)
+      .transform(Success(_))
     Future.sequence(loops).map(_ -> together.get)

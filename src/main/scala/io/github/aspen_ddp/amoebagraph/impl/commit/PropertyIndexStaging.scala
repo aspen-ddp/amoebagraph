@@ -3,10 +3,12 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import io.github.aspen_ddp.amoebagraph.{GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.impl.{Indexes, Limits}
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees}
-import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, RecordCodec}
+import io.github.aspen_ddp.amoebagraph.error.UniqueValueInUse
+import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, RecordCodec, UniqueEntry}
 import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAbsent, KeyNotAtRevision, TKVLInsert}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, KeyValueObjectPointer,
+  ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 
 import java.util.UUID
@@ -27,8 +29,14 @@ import scala.concurrent.{ExecutionContext, Future}
   * revision as read. A durable removal writes neither the vertex nor its tree: it shared-locks what holds its indexed
   * values instead (`AttemptPlan.indexLocks`), and a property change guards the vertex's key in the vertex index
   * (`AttemptPlan.vertexIndexGuards`), so the two collide whichever commits first. A vertex removed and created again
-  * under one label with one value deletes nothing: the insert overwrites its entry. Unique indexes are staged as
-  * non-unique ones for now. An index tree is created with its first node, so a batch never rewrites the tree's host.
+  * under one label with one value deletes nothing: the insert overwrites its entry. An index tree is created with its
+  * first node, so a batch never rewrites the tree's host.
+  *
+  * A unique index keys each value alone, so its writes are those of `uniqueWrites`, from the keys the planner read: the
+  * old value's key is deleted at its revision as read only when its entry names this vertex, and the new value's key
+  * is inserted absent, or at its revision when the entry there is this vertex's own or one this commit deletes. That
+  * requirement and the new key's `DoesNotExist` serialise the writers of one value. A new key found held at staging
+  * is read again: another vertex's entry fails `UniqueValueInUse`, anything else is a collision.
   */
 private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadValidation, bytes: StagedBytes):
 
@@ -59,18 +67,95 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
           catch case err: ConflictingRequirements => tx.abortAndThrow(err)
     val byTree = plan.indexChanges.groupBy(_.definition.host)
     sequentially(byTree.toVector.sortBy(_._1.id.toString)): (host, changes) =>
-      val inserts = changes.flatMap: c =>
-        c.newValue.map: value =>
-          val entry = LabelEntry(pointers(c.id), c.token.getOrElse(token))
-          TKVLInsert(IndexKeys.entryKey(value, c.id), Value(RecordCodec.encode(entry)))
-      val inserted = inserts.map(_.key).toSet
-      val deletes = changes.flatMap(c => c.oldValue.map(IndexKeys.entryKey(_, c.id))).filterNot(inserted).distinct
-      inserts.foreach(i => bytes.add(i.key.bytes.length.toLong + i.value.bytes.length + Limits.PairOverhead))
-      deletes.foreach(k => bytes.add(k.bytes.length))
-      IndexTrees.tree(db.client, host).flatMap(_.prepareUpdates(inserts.toList, deletes.toList))
+      if changes.head.definition.unique then stageUnique(host, changes, pointers, token)
+      else stageNonUnique(host, changes, pointers, token)
     .map(_ => ())
     .recoverWith:
-      // Defensive: these batches carry no requirement, and a catalog guard that fails does so at commit, as
-      // `TransactionAborted`, already a collision
+      // A unique key read at a revision and changed since; or, defensively, a key of a non-unique batch, which
+      // carries no requirement (a catalog guard that fails does so at commit, as `TransactionAborted`, already a
+      // collision)
       case e @ (_: KeyNotAtRevision | _: KeyNotAbsent) =>
         Future.failed(Collided(s"a property index changed under the commit: $e"))
+
+  private def stageNonUnique(host: KeyValueObjectPointer, changes: Vector[IndexChange],
+                             pointers: Map[GraphId, DataObjectPointer], token: UUID)
+                            (using Transaction): Future[Unit] =
+    val inserts = changes.flatMap: c =>
+      c.newValue.map: value =>
+        val entry = LabelEntry(pointers(c.id), c.entryToken(token))
+        TKVLInsert(IndexKeys.entryKey(value, c.id), Value(RecordCodec.encode(entry)))
+    val inserted = inserts.map(_.key).toSet
+    val deletes = changes.flatMap(c => c.oldValue.map(IndexKeys.entryKey(_, c.id))).filterNot(inserted).distinct
+    inserts.foreach(i => bytes.add(i.key.bytes.length.toLong + i.value.bytes.length + Limits.PairOverhead))
+    deletes.foreach(k => bytes.add(k.bytes.length))
+    IndexTrees.tree(db.client, host).flatMap(_.prepareUpdates(inserts.toList, deletes.toList))
+
+  private def stageUnique(host: KeyValueObjectPointer, changes: Vector[IndexChange],
+                          pointers: Map[GraphId, DataObjectPointer], token: UUID)
+                         (using Transaction): Future[Unit] =
+    // The planner refused the conflicts already
+    PropertyIndexStaging.uniqueWrites(changes, token) match
+      case Left(err) => Future.failed(err)
+      case Right(writes) => stageUniqueWrites(host, writes, pointers, token)
+
+  private def stageUniqueWrites(host: KeyValueObjectPointer, writes: PropertyIndexStaging.UniqueWrites,
+                                pointers: Map[GraphId, DataObjectPointer], token: UUID)
+                               (using Transaction): Future[Unit] =
+    val inserts = writes.claims.map: (c, key, revision) =>
+      val entry = UniqueEntry(c.id, pointers(c.id), c.entryToken(token))
+      TKVLInsert(key, Value(RecordCodec.encode(entry)), requireDoesNotExist = revision.isEmpty,
+        requiredRevision = revision)
+    inserts.foreach(i => bytes.add(i.key.bytes.length.toLong + i.value.bytes.length + Limits.PairOverhead))
+    writes.deletes.foreach((k, _) => bytes.add(k.bytes.length))
+    IndexTrees.tree(db.client, host).flatMap: tree =>
+      tree.prepareUpdates(inserts.toList, Nil, writes.deletes.toList).recoverWith:
+        case e: KeyAlreadyExists =>
+          // A new value's key, absent when read, taken since
+          tree.get(e.key).flatMap: now =>
+            val held = now.map(vs => RecordCodec.decodeUniqueEntry(vs.value.bytes))
+            val claimant = writes.claims.find(_._2 == e.key).map(_._1)
+            Future.failed:
+              (held, claimant) match
+                case (Some(entry), Some(c)) if entry.id != c.id || entry.token != c.entryToken(token) =>
+                  UniqueValueInUse(c.label, c.definition.propertyKey)
+                case _ => Collided("a unique index key changed after it was read")
+
+private[commit] object PropertyIndexStaging:
+
+  /** A unique index tree's writes for a commit: each new value's key, with the change claiming it and the revision to
+    * insert it at (None: `DoesNotExist`), and each old value's key to delete, at its revision as read
+    */
+  final case class UniqueWrites(claims: Vector[(IndexChange, Key, Option[ObjectRevision])],
+                                deletes: Vector[(Key, ObjectRevision)])
+
+  /** The writes of one unique index's changes (`IndexChange.oldEntry` and `newEntry` read), or the conflict that no
+    * retry can fix.
+    *
+    * An old key is deleted only when its entry names the vertex (`IndexChange.ownedOldKey`): during a build, a vertex
+    * not yet indexed may share its value with an indexed one, whose entry must stay. A new key read absent is inserted
+    * under `DoesNotExist`. One read held is inserted at its revision, when its entry is
+    *  - this vertex's own (its id and the entry's creating token): an earlier attempt of unknown outcome wrote it;
+    *  - one another change of this commit deletes: the value moves between vertices, and the delete and the insert
+    *    are one insert.
+    * Any other holder, or two changes claiming one value, fails `UniqueValueInUse`
+    *
+    * @param token the commit's token: the creating token of the vertices it creates
+    */
+  def uniqueWrites(changes: Vector[IndexChange], token: UUID): Either[UniqueValueInUse, UniqueWrites] =
+    val deleted = changes.flatMap(_.ownedOldKey).toMap
+    val claims = changes.flatMap(c => c.newValue.map(v => c -> IndexKeys.uniqueKey(v)))
+    def inUse(c: IndexChange) = UniqueValueInUse(c.label, c.definition.propertyKey)
+    val twice = claims.groupBy(_._2).values.find(_.size > 1).map(cs => inUse(cs.head._1))
+    val resolved = claims.map: (c, key) =>
+      c.newEntry match
+        case None => Right((c, key, None))
+        case Some((entry, revision)) if entry.id == c.id && entry.token == c.entryToken(token) =>
+          Right((c, key, Some(revision)))
+        case Some((_, revision)) if deleted.contains(key) => Right((c, key, Some(revision)))
+        case Some(_) => Left(inUse(c))
+    twice.orElse(resolved.collectFirst { case Left(err) => err }) match
+      case Some(err) => Left(err)
+      case None =>
+        val claimed = claims.map(_._2).toSet
+        Right(UniqueWrites(resolved.collect { case Right(w) => w },
+          deleted.toVector.filterNot((k, _) => claimed(k))))

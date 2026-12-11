@@ -3,10 +3,11 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Edge, GraphId}
 import io.github.aspen_ddp.amoebagraph.impl.{LabelHost, ReadEdge, ReadIndexEntry, ReadNode, ReadTree, ReadVertex, RemovalRegister}
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, LabelIndexes}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, IndexKeys, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{PropertyPlan, ValueDecision}
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, StoredValue}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, StoredValue, UniqueEntry}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer,
+  ObjectRefcount, ObjectRevision}
 
 import java.util.UUID
 
@@ -132,12 +133,31 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
   * value comes. old/new are the raw values; None: the vertex did not / will not hold the key. A vertex the
   * transaction removes and creates again has two: its removal, under the label read, and its creation
   *
-  * @param token the creating token of a vertex that exists, which its new entry holds; None for a vertex the
-  *              transaction creates, whose creating token is the commit's
+  * @param token the creating token of a vertex that exists (or is removed), which its entries hold; None for a vertex
+  *              the transaction creates, whose creating token is the commit's
+  * @param oldEntry for a unique index, the entry of the old value's key and the key's revision, as read; None when
+  *                 the key was absent or there is no old value
+  * @param newEntry for a unique index, the entry of the new value's key and the key's revision, as read; None when
+  *                 the key was absent or there is no new value
   */
 final case class IndexChange(definition: IndexDefinition, label: String, id: GraphId,
                              oldValue: Option[ByteString], newValue: Option[ByteString],
-                             token: Option[UUID] = None)
+                             token: Option[UUID] = None,
+                             oldEntry: Option[(UniqueEntry, ObjectRevision)] = None,
+                             newEntry: Option[(UniqueEntry, ObjectRevision)] = None):
+  /** The creating token of the vertex's new entry: its own, or the commit's for a vertex the commit creates */
+  def entryToken(commitToken: UUID): UUID = token.getOrElse(commitToken)
+
+  /** The old value's unique key, with its revision as read, when the entry there names this vertex as read (its id
+    * and creating token): the key the change deletes. Another vertex's entry there is left alone
+    */
+  def ownedOldKey: Option[(Key, ObjectRevision)] =
+    for
+      value <- oldValue
+      (entry, revision) <- oldEntry
+      if entry.id == id && token.contains(entry.token)
+    yield
+      IndexKeys.uniqueKey(value) -> revision
 
 /** What must stay as a durable removal read it for the index entries it deletes to be all the vertex has: a durable
   * removal writes neither the vertex nor its property tree, which a racing change of an indexed value writes

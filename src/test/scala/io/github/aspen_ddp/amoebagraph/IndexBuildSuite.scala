@@ -11,7 +11,7 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** Declaring a property index builds it over the label's existing vertices: a system durable task
   * (`IndexBuildTask`), run here by a `SystemTaskRunner` as an Aspen host runs it, or steps run directly. Commits
-  * maintain non-unique indexes during a build (`IndexMaintenanceSuite`), and do not maintain unique ones yet
+  * maintain indexes during a build (`IndexMaintenanceSuite`)
   */
 class IndexBuildSuite extends SystemTaskSuite:
 
@@ -214,13 +214,15 @@ class IndexBuildSuite extends SystemTaskSuite:
         done.flatMap(_ => IndexBuild.step(db, "user", "login", d.uuid, 1).map(_ => ())))
       // u7's step finds u2's entry and u2 holding the value; u2 changes before the Failed write
       raced <- IndexBuild.runStep(db, "user", "login", d.uuid, 1, () => changeU2(db)).failed
-      // Commits do not maintain unique indexes yet: u2's stale entry stays, and the next step finds u2 without the value
-      stale <- IndexBuild.step(db, "user", "login", d.uuid, 1).failed
+      // u2's change moved its entry to its new value: the next step indexes u7
+      _ <- IndexBuild.step(db, "user", "login", d.uuid, 1)
       listed <- db.listIndexes()
+      found <- treeEntries(d.host)
     yield
       IndexBuildTask.isRace(raced) shouldBe true
-      IndexBuildTask.isRace(stale) shouldBe true
       listed.head.state shouldBe IndexState.Building
+      found.get(IndexKeys.uniqueKey(bytes("login2"))).map(RecordCodec.decodeUniqueEntry(_).id) shouldBe Some(id("u7"))
+      found.get(IndexKeys.uniqueKey(bytes("renamed"))).map(RecordCodec.decodeUniqueEntry(_).id) shouldBe Some(id("u2"))
 
   atest("declaring an index twice fails IndexAlreadyExists"):
     given ExecutionContext = executionContext

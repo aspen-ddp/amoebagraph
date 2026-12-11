@@ -4,11 +4,13 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.IndexedValueTooLarge
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, PropertyTree, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, LabelIndexes}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue,
+  VertexRecord}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
 
+import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
 
@@ -34,14 +36,16 @@ import scala.util.Try
   *
   * The index catalog's key of each label of a vertex the operations add, remove or whose properties they change is
   * read once per attempt, and each such vertex's change in every index of its label that commits maintain is planned
-  * (`IndexChange`). Edge-only operations read no catalog key.
+  * (`IndexChange`). Edge-only operations read no catalog key. For a unique index, the keys of the old and new values
+  * are read too, and a value another vertex holds fails `UniqueValueInUse` here, before anything is staged.
   *
+  * @param token the commit's token: the creating token of the vertices it creates
   * @param maxObjectsPerRemoval the most objects the inline removal of one vertex may touch (`removalSize`)
   * @param durable the vertices to remove durably whatever their size
   * @param afterEdgeReads run once the edges are read, before the vertices; tests use it to commit a racing transaction
   */
-class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRemoval: Int, durable: Set[GraphId],
-                     afterEdgeReads: () => Future[Unit] = () => Future.unit):
+class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, maxObjectsPerRemoval: Int,
+                     durable: Set[GraphId], afterEdgeReads: () => Future[Unit] = () => Future.unit):
 
   private val reads = db.reads
   private given ExecutionContext = db.client.clientContext
@@ -128,8 +132,9 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
             catalog <- Future.sequence(vertices.flatMap(indexedLabels).distinct.map: label =>
               IndexCatalog.read(db.client, db.indexCatalog, label).map(label -> _)).map(_.toMap)
             planned <- Future.sequence(vertices.map(v => indexChanges(v, catalog)))
-            indexChanges = planned.flatMap(_._1)
-            _ <- Future.fromTry(Try(checkIndexedValues(indexChanges)))
+            _ <- Future.fromTry(Try(checkIndexedValues(planned.flatMap(_._1))))
+            indexChanges <- uniqueEntries(planned.flatMap(_._1))
+            _ <- Future.fromTry(Try(checkUnique(indexChanges)))
             vertexIndexGuards <- vertexIndexGuards(vertices, indexChanges)
           yield
             AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register, catalog, indexChanges,
@@ -427,7 +432,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
         else
           held(rv, defs.map(_.propertyKey).toSet).map: (old, locks) =>
             (defs.flatMap(d => old.get(d.propertyKey).flatMap(indexable)
-              .map(value => IndexChange(d, label, id, Some(value), None))), locks)
+              .map(value => IndexChange(d, label, id, Some(value), None, Some(rv.record.token)))), locks)
     val created = v.change.created.toVector.flatMap: label =>
       maintained(label).flatMap(d => v.change.properties.get(d.propertyKey).flatten
         .map(value => IndexChange(d, label, id, None, Some(value))))
@@ -477,6 +482,34 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
             case Some(read) if read.entry.live.exists(_.id == rv.pointer.id) => Future.successful(id -> read.revision)
             case _ => Future.failed(Collided("the vertex index changed after the vertex was read"))
     ).map(_.toMap)
+
+  /** The changes of unique indexes with the entries of their old and new values' keys as read
+    * (`IndexChange.oldEntry`, `newEntry`); each key is read once
+    */
+  private def uniqueEntries(changes: Vector[IndexChange]): Future[Vector[IndexChange]] =
+    val keys = changes.filter(_.definition.unique).flatMap: c =>
+      (c.oldValue.toVector ++ c.newValue).map(v => (c.definition.host, IndexKeys.uniqueKey(v)))
+    .distinct
+    if keys.isEmpty then
+      Future.successful(changes)
+    else
+      Future.sequence(keys.map: (host, key) =>
+        IndexTrees.tree(db.client, host).flatMap(_.get(key)).map: held =>
+          (host, key) -> held.map(vs => (RecordCodec.decodeUniqueEntry(vs.value.bytes), vs.revision)))
+      .map: read =>
+        val entries = read.toMap
+        def entry(c: IndexChange, value: Option[ByteString]) =
+          value.flatMap(v => entries((c.definition.host, IndexKeys.uniqueKey(v))))
+        changes.map: c =>
+          if !c.definition.unique then c
+          else c.copy(oldEntry = entry(c, c.oldValue), newEntry = entry(c, c.newValue))
+
+  /** Refuses a unique value another vertex holds, or two of the changes claim (`PropertyIndexStaging.uniqueWrites`):
+    * no retry can commit it
+    */
+  private def checkUnique(changes: Vector[IndexChange]): Unit =
+    changes.filter(_.definition.unique).groupBy(_.definition.host).values.foreach: cs =>
+      PropertyIndexStaging.uniqueWrites(cs, token).left.foreach(err => throw err)
 
   /** Refuses a new indexed value over `indexedValueLimit`: no retry can commit it */
   private def checkIndexedValues(changes: Vector[IndexChange]): Unit =

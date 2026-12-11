@@ -162,7 +162,7 @@ read set). `commit`:
    fails `CommitOutcomeUnknown`. The bound is what lets tombstones be deleted, below.
 
 Errors a retry cannot fix fail at once: `IdAlreadyInUse`, `VertexNotFound`, `EdgeNotFound`, size limits,
-`TransactionTooLarge`, `TooManyRemovalsInProgress`, `IndexedValueTooLarge`.
+`TransactionTooLarge`, `TooManyRemovalsInProgress`, `IndexedValueTooLarge`, `UniqueValueInUse`.
 
 ### The byte budget
 

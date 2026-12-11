@@ -124,7 +124,9 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     *  - `TooManyRemovalsInProgress` when it removes a vertex durably but too many durable removals are running: nothing
     *    was committed, and the transaction may succeed once some have finished;
     *  - `IndexedValueTooLarge` when it gives a property that a Building or Ready index of the vertex's label covers a
-    *    value over `DatabaseConfig.indexedValueLimit`: nothing was committed.
+    *    value over `DatabaseConfig.indexedValueLimit`: nothing was committed;
+    *  - `UniqueValueInUse` when it gives a property that a Building or Ready unique index of the vertex's label covers
+    *    a value another vertex holds, or that two of its vertices would hold: nothing was committed.
     */
   def commit(maxAttempts: Int = 10): Future[Unit] =
     val first = synchronized:

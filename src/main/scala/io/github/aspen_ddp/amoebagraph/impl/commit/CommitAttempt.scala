@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, IndexedValueTooLarge, ReadConflict, TooManyRemovalsInProgress, TransactionTooLarge, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, IndexedValueTooLarge,
+  ReadConflict, TooManyRemovalsInProgress, TransactionTooLarge, UniqueValueInUse, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, ObjectReads, PropertyTree, ReadIndexEntry, ReadNode, RemovalEntry, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, LabelEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
@@ -130,12 +131,14 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     // After an attempt of unknown outcome, a change to what the caller read may be that attempt's own commit, which
     // no token proves (`Recognition`): the transaction may have committed, and rerunning its logic could apply it
     // twice. So may a stored state at odds with the operations: that attempt may have removed the vertex or edge, or
-    // created the id. A value refused by an index declared since may be one that attempt already stored
+    // created the id. A value refused by an index declared since may be one that attempt already stored, and a unique
+    // value found in use one that attempt gave up, another transaction taking it since
     val checked =
       if !mayHaveWritten then Future.delegate(attempt)
       else Future.delegate(attempt).recoverWith:
         case _: ReadConflict => Future.failed(CommitOutcomeUnknown())
-        case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound | _: IndexedValueTooLarge) =>
+        case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound | _: IndexedValueTooLarge |
+                  _: UniqueValueInUse) =>
           Future.failed(CommitOutcomeUnknown(s"an attempt's outcome was unknown, then: ${e.getMessage}"))
     checked.map(_ => AttemptOutcome.Committed).recover:
       case _: TransactionAborted => AttemptOutcome.Collision
@@ -148,13 +151,14 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       // find an object is not a race, and is reported as it is
       case e: InvalidObject if e.provesDeletion => AttemptOutcome.Collision
 
-  /** Plans the operations. A failure that depends on what is stored (an id in use, a missing vertex or edge) is a
-    * `ReadConflict` instead when the caller's reads are no longer current: the caller decided on a state that is gone
+  /** Plans the operations. A failure that depends on what is stored (an id or unique value in use, a missing vertex or
+    * edge) is a `ReadConflict` instead when the caller's reads are no longer current: the caller decided on a state
+    * that is gone
     */
   private def plan(left: Vector[Operation], durable: Set[GraphId],
                    afterEdgeReads: () => Future[Unit]): Future[AttemptPlan] =
-    new AttemptPlanner(db, left, maxObjectsPerRemoval, durable, afterEdgeReads).plan().recoverWith:
-      case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound) if !mayHaveWritten =>
+    new AttemptPlanner(db, left, token, maxObjectsPerRemoval, durable, afterEdgeReads).plan().recoverWith:
+      case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound | _: UniqueValueInUse) if !mayHaveWritten =>
         ReadValidation.changed(db, readSet).recover(_ => false).flatMap: changed =>
           Future.failed(if changed then ReadConflict() else e)
     .flatMap: planned =>

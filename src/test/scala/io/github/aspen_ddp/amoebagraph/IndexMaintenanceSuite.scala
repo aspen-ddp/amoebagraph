@@ -1,19 +1,22 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{IndexedValueTooLarge, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.error.{IndexedValueTooLarge, UniqueValueInUse, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
-import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexKeys, IndexTrees}
-import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, PropertySet, RecordCodec}
+import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexCatalog,
+  IndexDefinition, IndexKeys, IndexTrees, LabelIndexes}
+import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, PropertySet, RecordCodec, UniqueEntry}
+import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.objects.{KeyValueObjectPointer, ObjectRevision}
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future}
 
-/** Commits maintain the non-unique property indexes of their vertices' labels in the same transaction: each test
-  * declares an index on (`person`, `email`), lets it build to Ready, commits, and compares the index tree with the
+/** Commits maintain the property indexes of their vertices' labels in the same transaction: each test declares an
+  * index on (`person`, `email`), unique or not, lets it build to Ready, commits, and compares the index tree with the
   * entries expected
   */
 class IndexMaintenanceSuite extends SystemTaskSuite:
@@ -437,3 +440,187 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       bEmail shouldBe Some(bytes("b@x"))
       attempts.get shouldBe 1
       found shouldBe Set()
+
+  // ---- Unique indexes ----
+
+  /** A database with a Ready unique index on (`person`, `email`), declared over no vertices */
+  private def uniqueIndexed()(using ExecutionContext): Future[GraphDatabase] =
+    for
+      db <- newDatabase()
+      _ <- db.declareIndex("person", "email", unique = true)
+      _ <- withTaskRunner(awaitState(db, "person", "email", IndexState.Ready, _))
+    yield
+      db
+
+  /** Every entry of the unique index on (`person`, `email`), by value */
+  private def uniqueRaw(db: GraphDatabase)(using ExecutionContext): Future[Map[String, UniqueEntry]] =
+    for
+      d <- definition(db, "person", "email")
+      found <- treeEntries(d.host)
+    yield
+      found.map((k, v) => String(k.bytes, UTF_8) -> RecordCodec.decodeUniqueEntry(v))
+
+  /** The vertex name of every entry of the unique index on (`person`, `email`), by value */
+  private def uniqueEntries(db: GraphDatabase)(using ExecutionContext): Future[Map[String, String]] =
+    uniqueRaw(db).map(_.view.mapValues(_.id.bytes.toStringUtf8).toMap)
+
+  atest("a unique index refuses a value another vertex holds with UniqueValueInUse, committing nothing"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x")))
+        tx.addVertex(id("b"), "person", Map("email" -> bytes("b@x")))
+      addErr <- commit(db)(_.addVertex(id("c"), "person", Map("email" -> bytes("a@x")))).failed
+      setErr <- commit(db): tx =>
+        tx.setVertexProperty(id("b"), "email", bytes("a@x"))
+        tx.setVertexProperty(id("b"), "name", bytes("b"))
+      .failed
+      bothErr <- commit(db): tx =>
+        tx.addVertex(id("d"), "person", Map("email" -> bytes("d@x")))
+        tx.addVertex(id("e"), "person", Map("email" -> bytes("d@x")))
+      .failed
+      c <- db.getVertex(id("c"))
+      d <- db.getVertex(id("d"))
+      bEmail <- db.vertexProperty(id("b"), "email")
+      bName <- db.vertexProperty(id("b"), "name")
+      raw <- uniqueRaw(db)
+      a <- db.reads.vertex(id("a"))
+    yield
+      addErr shouldBe an[UniqueValueInUse]
+      val e = addErr.asInstanceOf[UniqueValueInUse]
+      (e.label, e.key) shouldBe ("person", "email")
+      setErr shouldBe an[UniqueValueInUse]
+      bothErr shouldBe an[UniqueValueInUse]
+      c shouldBe None
+      d shouldBe None
+      bEmail shouldBe Some(bytes("b@x"))
+      bName shouldBe None
+      raw.view.mapValues(_.id.bytes.toStringUtf8).toMap shouldBe Map("a@x" -> "a", "b@x" -> "b")
+      raw("a@x") shouldBe UniqueEntry(id("a"), a.get.pointer, a.get.record.token)
+
+  atest("two concurrent commits claiming one unique value: one commits, the other fails UniqueValueInUse"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      (outcomes, _) <- commitTogetherSettled(db, Vector(
+        db.newTransaction() -> Vector(Operation.AddVertex(id("c"), "person", Map("email" -> bytes("z@x")))),
+        db.newTransaction() -> Vector(Operation.AddVertex(id("d"), "person", Map("email" -> bytes("z@x"))))))
+      _ <- waitForTransactionsToComplete()
+      found <- uniqueEntries(db)
+      c <- db.getVertex(id("c"))
+      d <- db.getVertex(id("d"))
+    yield
+      outcomes.count(_.isSuccess) shouldBe 1
+      outcomes.flatMap(_.failed.toOption).map(_.getClass) shouldBe Vector(classOf[UniqueValueInUse])
+      val winner = if outcomes(0).isSuccess then "c" else "d"
+      found shouldBe Map("z@x" -> winner)
+      Vector(c, d).flatten.map(_.id) shouldBe Vector(id(winner))
+
+  atest("a unique value claimed between a commit's plan and its staging fails the commit UniqueValueInUse"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db)(_.addVertex(id("a"), "person", Map("email" -> bytes("a@x"))))
+      tx = db.newTransaction()
+      err <- commitRacing(db, tx, Vector(Operation.SetVertexProperty(id("a"), "email", bytes("z@x"))), attempts)(
+        commit(db)(_.addVertex(id("b"), "person", Map("email" -> bytes("z@x"))))).failed
+      _ <- waitForTransactionsToComplete()
+      found <- uniqueEntries(db)
+    yield
+      err shouldBe an[UniqueValueInUse]
+      found shouldBe Map("a@x" -> "a", "z@x" -> "b")
+
+  atest("a unique value moved from one vertex to another in one transaction commits"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("x")))
+        tx.addVertex(id("b"), "person", Map("name" -> bytes("b")))
+      _ <- commit(db): tx =>
+        tx.setVertexProperty(id("a"), "email", bytes("y"))
+        tx.setVertexProperty(id("b"), "email", bytes("x"))
+      moved <- uniqueEntries(db)
+      // The swap: a holds y and b holds x
+      _ <- commit(db): tx =>
+        tx.setVertexProperty(id("a"), "email", bytes("x"))
+        tx.setVertexProperty(id("b"), "email", bytes("y"))
+      swapped <- uniqueEntries(db)
+      // A removed vertex's value taken by a new one
+      _ <- commit(db): tx =>
+        tx.removeVertex(id("a"))
+        tx.addVertex(id("c"), "person", Map("email" -> bytes("x")))
+      taken <- uniqueEntries(db)
+      // A vertex removed and created again with its value
+      _ <- commit(db): tx =>
+        tx.removeVertex(id("c"))
+        tx.addVertex(id("c"), "person", Map("email" -> bytes("x")))
+      again <- uniqueRaw(db)
+      c <- db.reads.vertex(id("c"))
+    yield
+      moved shouldBe Map("x" -> "b", "y" -> "a")
+      swapped shouldBe Map("x" -> "a", "y" -> "b")
+      taken shouldBe Map("x" -> "c", "y" -> "b")
+      again("x") shouldBe UniqueEntry(id("c"), c.get.pointer, c.get.record.token)
+      again.keySet shouldBe Set("x", "y")
+
+  atest("a vertex not yet indexed changing a value an indexed vertex holds does not delete that vertex's entry"):
+    given ExecutionContext = executionContext
+    def writeDefinitions(db: GraphDatabase, defs: LabelIndexes => Vector[IndexDefinition]): Future[Unit] =
+      IndexCatalog.read(client, db.indexCatalog, "person").flatMap: read =>
+        client.transact: tx =>
+          given Transaction = tx
+          IndexCatalog.stageWrite(db.indexCatalog, read, defs(read))
+          Future.unit
+      .flatMap(_ => waitForTransactionsToComplete())
+    for
+      db <- newDatabase()
+      // A unique definition in Building, with no build task enrolled
+      host <- client.transact: tx =>
+        given Transaction = tx
+        IndexTrees.newHost(client, db.indexAllocator, db.limits.indexNodeSize).flatMap: host =>
+          IndexCatalog.read(client, db.indexCatalog, "person").map: read =>
+            IndexCatalog.stageWrite(db.indexCatalog, read,
+              Vector(IndexDefinition("email", true, UUID.randomUUID(), host, IndexState.Building)))
+            host
+      _ <- waitForTransactionsToComplete()
+      d <- definition(db, "person", "email")
+      _ <- commit(db)(_.addVertex(id("y"), "person", Map("email" -> bytes("x"))))
+      // X gets the value while the definition is absent: no entry
+      _ <- writeDefinitions(db, _ => Vector())
+      _ <- commit(db)(_.addVertex(id("x"), "person", Map("email" -> bytes("x"))))
+      _ <- writeDefinitions(db, _ => Vector(d))
+      _ <- commit(db)(_.setVertexProperty(id("x"), "email", bytes("z")))
+      found <- uniqueEntries(db)
+    yield
+      host shouldBe d.host
+      found shouldBe Map("x" -> "y", "z" -> "x")
+
+  atest("a retry after an unknown outcome recognises its own unique entry"):
+    given ExecutionContext = executionContext
+    val addToken = UUID.randomUUID()
+    val setToken = UUID.randomUUID()
+    val add = Vector(Operation.AddVertex(id("v"), "person", Map("email" -> bytes("v@x"))))
+    val set = Vector(Operation.SetVertexProperty(id("a"), "email", bytes("a@y")))
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db)(_.addVertex(id("a"), "person", Map("email" -> bytes("a@x"))))
+      d <- definition(db, "person", "email")
+      added <- new CommitAttempt(db, add, addToken, false).run()
+      set1 <- new CommitAttempt(db, set, setToken, false).run()
+      _ <- waitForTransactionsToComplete()
+      before <- revisions(d.host)
+      addedAgain <- new CommitAttempt(db, add, addToken, true).run()
+      setAgain <- new CommitAttempt(db, set, setToken, true).run()
+      _ <- waitForTransactionsToComplete()
+      after <- revisions(d.host)
+      raw <- uniqueRaw(db)
+      a <- db.reads.vertex(id("a"))
+      v <- db.reads.vertex(id("v"))
+    yield
+      Vector(added, set1, addedAgain, setAgain) shouldBe Vector.fill(4)(AttemptOutcome.Committed)
+      after shouldBe before
+      raw shouldBe Map("a@y" -> UniqueEntry(id("a"), a.get.pointer, a.get.record.token),
+        "v@x" -> UniqueEntry(id("v"), v.get.pointer, addToken))

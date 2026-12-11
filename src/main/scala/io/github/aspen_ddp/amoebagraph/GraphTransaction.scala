@@ -12,7 +12,7 @@ import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.Success
+import scala.util.{Success, Try}
 import scala.util.control.NonFatal
 
 /** A graph transaction. Writes are buffered in memory and committed together, as one Aspen transaction, by `commit`.
@@ -253,7 +253,7 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
         pending.set(rest)
         due.foldLeft(Future.unit)((acc, entry) => acc.flatMap(_ => fn(entry._2)))
       def place(d: IndexDefinition, id: GraphId): Future[Option[(LookupPlace, Vertex)]] =
-        lookupView(id, key, expansion.ops).map:
+        lookupView(id, label, key, expansion.ops).map:
           case Some((`label`, Some(value))) if IndexLookups.within(value, from, to) =>
             val k = if d.unique then IndexKeys.uniqueKey(value) else IndexKeys.entryKey(value, id)
             Some((LookupPlace(k, ObjectReads.idKey(id)), Vertex(id, label)))
@@ -364,23 +364,32 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
   /** The label and the value of property `key` of vertex `id` as this transaction leaves it, as `view` gives them
     * from `ops`, the buffered operations expanded; but from a read of the committed vertex outside the transaction:
     * neither the read nor what it sees is remembered or recorded. None for a vertex the transaction's writes would
-    * fail `VertexNotFound` on
+    * fail `VertexNotFound` on.
+    *
+    * The value is the one the commit indexes (`IndexKeys`): a committed value no index holds, large or over
+    * `indexedValueLimit`, is none; a value the transaction gives the key over that limit, on a vertex it leaves with
+    * `label`, fails `IndexedValueTooLarge`, as the commit then would, the index on `label` being Ready
     */
-  private def lookupView(id: GraphId, key: String,
+  private def lookupView(id: GraphId, label: String, key: String,
                          ops: Vector[Operation]): Future[Option[(String, Option[ByteString])]] =
+    val limit = db.config.indexedValueLimit
     val committed = ObjectReads.rereadOnRemoval:
       for
         read <- db.reads.vertex(id)
         change <- Future.fromTry(VertexChange(id, read.isDefined, ops.filter(_.vertexIds.contains(id))).toTry)
+        left = change.created.orElse(if change.removesExisting then None else read.map(_.record.label))
         value <- change.properties.get(key) match
-          case Some(changed) => Future.successful(changed)
+          case Some(changed) =>
+            Future.fromTry(Try:
+              if left.contains(label) then changed.foreach(IndexKeys.checkIndexed(label, key, _, limit))
+              changed)
           case None if change.created.isDefined => Future.successful(None)
-          case None => read.fold(Future.successful(None))(rv => db.reads.propertyValue(rv.record.properties, key))
+          case None =>
+            read.fold(Future.successful(None)): rv =>
+              db.reads.storedValues(rv.record.properties, Set(key))
+                .map(_.get(key).flatMap(IndexKeys.indexable(_, limit)))
       yield
-        change.created match
-          case Some(label) => Some((label, value))
-          case None if change.removesExisting => None
-          case None => read.map(rv => (rv.record.label, value))
+        left.map(_ -> value)
     committed.recover:
       case e: VertexNotFound if e.id == id => None
 

@@ -23,6 +23,13 @@ object IndexTrees:
   def tree(client: AspenClient, host: KeyValueObjectPointer): Future[TieredKeyValueList] =
     new IndexTreeRootManager(client, host).getTree()
 
+  /** The tree, for a lookup: a host deleted under the walk fails it with `InvalidObject` rather than reading as an
+    * empty tree. A walk that finds a node deleted descends again from the root (a join may have moved its entries),
+    * and a dropped index's tree, read as empty there, would end the walk early, answering in part
+    */
+  def lookupTree(client: AspenClient, host: KeyValueObjectPointer): Future[TieredKeyValueList] =
+    new IndexTreeRootManager(client, host, readsDeleted = false).getTree()
+
   /** Allocates the host of a new, empty index tree, with its first node, of nodes of `nodeSize` from
     * `indexAllocator`, and the progress of a build not yet started. The caller stores the host's pointer in the same
     * transaction

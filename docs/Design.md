@@ -535,7 +535,9 @@ finalization actions, which `IndexTreeRootManager` lets complete on a deleted tr
 `fn` runs on one vertex after the previous one's future completes. A lookup reads the label's catalog key, fails
 `IndexNotFound` when the label has no index on the key and `IndexNotReady` when it is `Building` or `Failed`, then walks
 the index tree between the keys of its bounds a node at a time, as label walks do. Each `Vertex` (id and label) comes
-from the entry, without reading the vertex.
+from the entry, without reading the vertex. An index dropped during the walk, its tree deleted by the drop task
+before the walk reads a node, fails the lookup `IndexNotFound` (the catalog, read again, no longer holds it), as it
+would have once the drop committed.
 
 A lookup records nothing in the read set, and is not isolated: a change committed during it may or may not be seen. In
 a transaction the buffered writes are overlaid, as `walkVertices` does: each vertex the transaction adds, removes, or
@@ -543,7 +545,10 @@ whose properties it changes is shown only if, as the transaction leaves it, it h
 bounds, at its place in the index's order; it is hidden wherever the committed lookup had it otherwise. The buffered
 operations are expanded afresh for each lookup, the vertex removals' expansion included, and those vertices read, with
 reads that record nothing, so a lookup never adds to what the commit validates nor makes it fail `ReadConflict`. A
-vertex whose operations would fail `commit` fails the lookup; one they would fail as not found is absent. Until its
+vertex whose operations would fail `commit` fails the lookup; one they would fail as not found is absent. A vertex's
+value is taken as the commit indexes it (`IndexKeys.indexable`, `checkIndexed`): a committed value no index holds,
+large or over `indexedValueLimit`, is no value, and a value the transaction gives the key over that limit, on a
+vertex of the lookup's label, fails the lookup `IndexedValueTooLarge`, as the commit would. Until its
 commit fails, a transaction may show two vertices with one value of a unique index.
 
 ### Errors and commands

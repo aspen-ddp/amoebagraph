@@ -21,13 +21,16 @@ import scala.concurrent.{ExecutionContext, Future}
   * fail on a deleted host.
   *
   * @param description names the tree in read descriptions, as in "AmoebaGraph property tree"
+  * @param readsDeleted whether the read paths read a deleted host as an empty tree; false for a reader that must
+  *                     tell a deleted tree from an empty one, which then fails as the write paths do
   */
 abstract class DeletableTreeRootManager(val client: AspenClient,
                                         val host: KeyValueObjectPointer,
                                         val cache: TierCache,
                                         kind: TreeKind,
                                         ordering: KeyOrdering,
-                                        description: String) extends RootManager:
+                                        description: String,
+                                        readsDeleted: Boolean = true) extends RootManager:
 
   protected given ExecutionContext = client.clientContext
 
@@ -100,7 +103,7 @@ abstract class DeletableTreeRootManager(val client: AspenClient,
   /** The root state, cached unless `fresh`. With `tolerateDeletion`, a host proven deleted reads as an empty tree,
     * which is never cached
     */
-  protected def readState(fresh: Boolean = false, tolerateDeletion: Boolean = true): Future[RootState] =
+  protected def readState(fresh: Boolean = false, tolerateDeletion: Boolean = readsDeleted): Future[RootState] =
     val read = RootManager.cachedRead(cache, fresh):
       RootManager.readRootState(
         readHost = () => readHostRoot(),

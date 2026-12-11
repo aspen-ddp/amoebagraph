@@ -2,9 +2,11 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.aspen.common.objects.Key
-import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady}
+import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady, IndexedValueTooLarge}
 
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexCatalog, IndexDefinition, IndexDrop, IndexKeys,
+  IndexTrees}
+import io.github.aspen_ddp.aspen.client.Transaction
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -391,3 +393,77 @@ class IndexLookupSuite extends SystemTaskSuite:
       a shouldBe Vector()
       b shouldBe Vector()
       d shouldBe Vector("u1")
+
+  // The transaction's values as the commit indexes them (`IndexKeys.indexable`, `checkIndexed`)
+
+  /** Values up to 64 bytes are indexed */
+  private def smallIndexed(c: DatabaseConfig) = c.copy(indexedValueLimit = 64, propertyKeyLimit = 64)
+
+  atest("a transaction's lookup fails IndexedValueTooLarge on a value it gives the key over the limit, as its " +
+    "commit would"):
+    given ExecutionContext = executionContext
+    val big = ByteString.copyFrom(Array.fill[Byte](65)('b'.toByte))
+    for
+      db <- newDatabase(config = smallIndexed)
+      _ <- commitAll(db, vertices("t", ("a", bytes("x")), ("b", bytes("y"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.setVertexProperty(id("a"), "k", big)
+      lookup <- txRange(tx, "t", None, None).failed
+      commit <- tx.commit().failed
+    yield
+      lookup shouldBe an[IndexedValueTooLarge]
+      commit shouldBe an[IndexedValueTooLarge]
+
+  atest("a transaction's lookup takes a committed value over the limit as no value, as its commit does"):
+    given ExecutionContext = executionContext
+    val big = ByteString.copyFrom(Array.fill[Byte](65)('b'.toByte))
+    def writeDefinitions(db: GraphDatabase, defs: Vector[IndexDefinition]): Future[Unit] =
+      IndexCatalog.read(client, db.indexCatalog, "t").flatMap: read =>
+        client.transact: tx =>
+          given Transaction = tx
+          IndexCatalog.stageWrite(db.indexCatalog, read, defs)
+          Future.unit
+      .flatMap(_ => waitForTransactionsToComplete())
+    for
+      db <- newDatabase(config = smallIndexed)
+      _ <- commitAll(db, vertices("t", ("a", bytes("x"))))
+      _ <- declareReady(db, "t")
+      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      // b gets a value over the limit while the index is out of the catalog, so the Ready index has no entry of it
+      _ <- writeDefinitions(db, Vector())
+      _ <- commitAll(db, vertices("t", ("b", big)))
+      _ <- writeDefinitions(db, Vector(d))
+      tx = db.newTransaction()
+      _ = tx.setVertexProperty(id("b"), "other", bytes("1"))
+      all <- txRange(tx, "t", None, None)
+      committed <- range(db, "t", None, None)
+    yield
+      committed shouldBe Vector("a")
+      all shouldBe Vector("a")
+
+  atest("a lookup whose index is dropped and its tree deleted during the walk fails IndexNotFound"):
+    given ExecutionContext = executionContext
+    val entries = (0 until 180).map(n => (f"n$n%03d", bytes(f"val$n%03d")))
+    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = 4 * 1024, propertyKeyLimit = 64, indexedValueLimit = 64)
+    for
+      db <- newDatabase(config = small)
+      _ <- commitAll(db, vertices("t", entries*))
+      _ <- declareReady(db, "t")
+      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      nodes <- IndexTrees.tree(client, d.host).flatMap(_.foldLeft(0)((n, _) => n + 1))
+      // At the first entry, the index is dropped and its drop task's steps, run here, delete the whole tree: the walk
+      // then reads the next node, deleted
+      seen = java.util.concurrent.atomic.AtomicInteger()
+      err <- db.foreachVertexInRange("t", "k", None, None): _ =>
+        if seen.incrementAndGet() > 1 then Future.unit
+        else
+          def drop(): Future[Unit] = IndexDrop.step(db, d.host, 100).flatMap:
+            case BuildOutcome.Finished => Future.unit
+            case BuildOutcome.Continue => drop()
+          db.dropIndex("t", "k").flatMap(_ => drop())
+      .failed
+    yield
+      nodes should be > 2
+      seen.get should be < 180
+      err shouldBe an[IndexNotFound]

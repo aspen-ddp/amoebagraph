@@ -2,7 +2,6 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.error.IndexedValueTooLarge
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, PropertyTree, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
@@ -416,9 +415,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
     val id = v.change.id
     val limit = db.config.indexedValueLimit
     def maintained(label: String) = catalog.get(label).fold(Vector())(_.maintained)
-    def indexable(sv: StoredValue): Option[ByteString] = sv match
-      case StoredValue.Inline(b) if b.size <= limit => Some(b)
-      case _ => None
+    def indexable(sv: StoredValue) = IndexKeys.indexable(sv, limit)
     def held(rv: ReadVertex, keys: Set[String]): Future[(Map[String, StoredValue], Vector[IndexLock])] =
       (v.removal, rv.record.properties) match
         case (Some(r), PropertySet.Tree(_)) => Future.successful((r.props.tree.fold(Map())(_.values), Vector()))
@@ -516,8 +513,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
   /** Refuses a new indexed value over `indexedValueLimit`: no retry can commit it */
   private def checkIndexedValues(changes: Vector[IndexChange]): Unit =
     val limit = db.config.indexedValueLimit
-    changes.find(_.newValue.exists(_.size > limit)).foreach: c =>
-      throw IndexedValueTooLarge(c.label, c.definition.propertyKey, c.newValue.get.size, limit)
+    changes.foreach(c => c.newValue.foreach(IndexKeys.checkIndexed(c.label, c.definition.propertyKey, _, limit)))
 
 object AttemptPlanner:
 

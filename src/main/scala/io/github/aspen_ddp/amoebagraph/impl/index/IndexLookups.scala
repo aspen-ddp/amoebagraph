@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Bound, GraphDatabase, IndexState, Vertex}
 import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady}
 import io.github.aspen_ddp.amoebagraph.impl.records.RecordCodec
+import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.KeyValueListNode
 import io.github.aspen_ddp.aspen.common.objects.Key
@@ -46,7 +47,23 @@ object IndexLookups:
           val lower = from.map(IndexKeys.lowerKey(_, d.unique))
           val upper = to.map(IndexKeys.upperKey(_, d.unique))
           if lower.isDefined && upper.isDefined && compare(lower.get, upper.get) >= 0 then start(d).map(_ => d)
-          else start(d).flatMap(fn => walk(db, label, d, lower, upper, fn)).map(_ => d)
+          else
+            start(d).flatMap(fn => walk(db, label, d, lower, upper, fn).recoverWith(dropped(db, label, d)))
+              .map(_ => d)
+
+  /** A walk that found the tree deleted (`IndexTrees.lookupTree`): the index was dropped during the lookup, and its
+    * drop task deleted the tree since. It is reported as the lookup would have been once the drop committed,
+    * `IndexNotFound`, when the catalog, read again, no longer holds the index; otherwise as it is
+    */
+  private def dropped(db: GraphDatabase, label: String, d: IndexDefinition)
+      : PartialFunction[Throwable, Future[Unit]] =
+    given ExecutionContext = db.client.clientContext
+    {
+      case e: InvalidObject if e.provesDeletion =>
+        IndexCatalog.read(db.client, db.indexCatalog, label).flatMap: read =>
+          if read.find(d.propertyKey).exists(_.uuid == d.uuid) then Future.failed(e)
+          else Future.failed(IndexNotFound(label, d.propertyKey))
+    }
 
   /** Whether `value` is within the bounds, in the unsigned byte order the index trees keep values in */
   def within(value: ByteString, from: Option[Bound], to: Option[Bound]): Boolean =
@@ -70,7 +87,7 @@ object IndexLookups:
           if d.unique then Vertex(RecordCodec.decodeUniqueEntry(bytes).id, label)
           else Vertex(IndexKeys.idOf(k), label)
         Future.delegate(fn(k, vertex)).recover { case e => failure.set(Some(e)) }
-    IndexTrees.tree(db.client, d.host).flatMap: tree =>
+    IndexTrees.lookupTree(db.client, d.host).flatMap: tree =>
       val onEntry = (_: KeyValueListNode, k: Key, vs: ValueState) =>
         visit(k, vs.value.bytes)
       val start = lower.getOrElse(Key.AbsoluteMinimum)

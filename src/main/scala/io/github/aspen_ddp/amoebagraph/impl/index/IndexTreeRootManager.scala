@@ -16,12 +16,16 @@ import scala.concurrent.Future
   * pending then: as `DeletableTreeRootManager` describes, they read the deleted tree as empty and complete.
   *
   * Registered with Aspen through `AmoebaGraphTypes`, which every client of a database and every host must register.
+  *
+  * @param readsDeleted as `DeletableTreeRootManager`: false for a lookup, which must not take a tree deleted under it
+  *                     for the end of its walk (`IndexTrees.lookupTree`)
   */
 class IndexTreeRootManager(client: AspenClient,
                            host: KeyValueObjectPointer,
-                           cache: TierCache = TierCache.default())
+                           cache: TierCache = TierCache.default(),
+                           readsDeleted: Boolean = true)
   extends DeletableTreeRootManager(client, host, cache, TreeKind.KeyValueObjects, ByteArrayKeyOrdering,
-    "AmoebaGraph property index tree"):
+    "AmoebaGraph property index tree", readsDeleted):
 
   def typeId: RootManagerTypeId = RootManagerTypeId(IndexTreeRootManager.typeUUID)
 

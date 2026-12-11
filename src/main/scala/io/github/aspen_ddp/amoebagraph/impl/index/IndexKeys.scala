@@ -2,12 +2,14 @@ package io.github.aspen_ddp.amoebagraph.impl.index
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Bound, GraphId}
+import io.github.aspen_ddp.amoebagraph.error.IndexedValueTooLarge
 import io.github.aspen_ddp.amoebagraph.impl.ObjectReads
+import io.github.aspen_ddp.amoebagraph.impl.records.StoredValue
 import io.github.aspen_ddp.aspen.common.objects.Key
 
 import java.io.ByteArrayOutputStream
 
-/** The keys of property index trees.
+/** The keys of property index trees, and the rule of which values an index holds.
   *
   * A non-unique index has one entry per vertex and value, keyed `escape(value) ++ 00 00 ++ id`. `escape` turns each
   * 0x00 byte into 0x00 0xFF, so the terminator 0x00 0x00 never occurs inside an escaped value and sorts below every
@@ -27,6 +29,19 @@ object IndexKeys:
   private val Zero: Array[Byte] = Array(0)
 
   private def join(parts: Array[Byte]*): Key = Key(parts.flatten.toArray)
+
+  /** The value an index holds for a stored value. A large value, or one over `limit` (`indexedValueLimit`), is never
+    * in an index, so it counts as no value: a commit deletes no entry for it, and a lookup does not find it
+    */
+  def indexable(stored: StoredValue, limit: Int): Option[ByteString] = stored match
+    case StoredValue.Inline(bytes) if bytes.size <= limit => Some(bytes)
+    case _ => None
+
+  /** Refuses a new value of `key` that an index of `label` (Building or Ready) would enter, over `limit`
+    * (`indexedValueLimit`): a commit fails `IndexedValueTooLarge` on it, and no retry commits it
+    */
+  def checkIndexed(label: String, key: String, value: ByteString, limit: Int): Unit =
+    if value.size > limit then throw IndexedValueTooLarge(label, key, value.size, limit)
 
   /** The key of a non-unique index entry */
   def entryKey(value: ByteString, id: GraphId): Key =

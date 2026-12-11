@@ -160,3 +160,47 @@ class IndexCatalogSuite extends GraphTestSuite:
       all.map(_.label) shouldBe Vector("generation")
       read.generationCounter shouldBe before.generationCounter + 1
       other.generationCounter shouldBe before.generationCounter + 2
+
+  /** Whether a transaction guarding `read` and pinning the removal register commits */
+  private def guardCommits(db: io.github.aspen_ddp.amoebagraph.GraphDatabase, read: LabelIndexes)
+                          (using ExecutionContext): Future[Boolean] =
+    for
+      reg <- client.read(db.removalRegister)
+      ok <- client.transact: tx =>
+        given Transaction = tx
+        IndexCatalog.guard(db.indexCatalog, read)
+        // A pin of another object, which a standalone guard does not give
+        tx.bumpVersion(db.removalRegister, reg.revision)
+        Future.unit
+      .map(_ => true).recover { case _: TransactionAborted => false }
+      _ <- waitForTransactionsToComplete()
+    yield ok
+
+  atest("a guard at the current revision commits alongside a pin of another object"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- write(db, "Person", Vector(definition("a", false, IndexState.Ready, db.removalRegister)))
+      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      ok <- guardCommits(db, read)
+    yield ok shouldBe true
+
+  atest("a guard at a stale revision aborts"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      host = db.removalRegister
+      _ <- write(db, "Person", Vector(definition("a", false, IndexState.Ready, host)))
+      stale <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      _ <- write(db, "Person", Vector(definition("b", false, IndexState.Ready, host)))
+      ok <- guardCommits(db, stale)
+    yield ok shouldBe false
+
+  atest("a guard of an absent label aborts when the label is created before the commit"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      stale <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      _ <- write(db, "Person", Vector(definition("a", false, IndexState.Ready, db.removalRegister)))
+      ok <- guardCommits(db, stale)
+    yield ok shouldBe false

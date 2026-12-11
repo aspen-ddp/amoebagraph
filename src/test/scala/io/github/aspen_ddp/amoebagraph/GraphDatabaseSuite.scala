@@ -2,6 +2,7 @@ package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, InvalidConfig, NoSuchDatabase}
 import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.impl.index.IndexCatalog
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Indexes, Limits}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListPointer, Root}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, KeyValueObjectPointer}
@@ -94,7 +95,7 @@ class GraphDatabaseSuite extends GraphTestSuite:
       kvos.contents.contains(Key("index-catalog")) should be(true)
       KeyValueObjectPointer(kvos.contents(Key("index-catalog")).value.bytes) should be(created.indexCatalog)
       loaded.indexCatalog should be(created.indexCatalog)
-      catalog.contents.keySet should be(Set(Key(Array[Byte](0))))
+      catalog.contents.keySet should be(Set(IndexCatalog.GenerationKey))
 
   atest("all four index trees start empty"):
     given ExecutionContext = executionContext

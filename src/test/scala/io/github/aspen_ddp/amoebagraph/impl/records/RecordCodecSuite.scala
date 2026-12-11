@@ -87,3 +87,15 @@ class RecordCodecSuite extends AnyFunSuite with Matchers:
       val k = KeyValueObjectPointer(ObjectId(UUID.randomUUID()), PoolId(UUID.randomUUID()), sp)
       RecordCodec.NewPointerReserve should be >= d.toArray.length
       RecordCodec.NewPointerReserve should be >= k.toArray.length
+
+  test("UniqueEntry round-trips"):
+    val e = UniqueEntry(gid("v1"), dptr(), UUID.randomUUID())
+    RecordCodec.decodeUniqueEntry(RecordCodec.encode(e)) shouldBe e
+
+  test("BuildProgress round-trips, an empty last key distinct from none, no label host included"):
+    val none = BuildProgress(false, None, None, 0)
+    RecordCodec.decodeBuildProgress(RecordCodec.encode(none)) shouldBe none
+    val emptyKey = BuildProgress(true, None, Some(ByteString.EMPTY), 5)
+    RecordCodec.decodeBuildProgress(RecordCodec.encode(emptyKey)) shouldBe emptyKey
+    val full = BuildProgress(true, Some(kvptr()), Some(ByteString.copyFromUtf8("k")), Long.MaxValue)
+    RecordCodec.decodeBuildProgress(RecordCodec.encode(full)) shouldBe full

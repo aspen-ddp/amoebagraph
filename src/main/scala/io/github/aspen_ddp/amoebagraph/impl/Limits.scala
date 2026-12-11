@@ -131,8 +131,8 @@ object Limits:
             Left(InvalidConfig(s"$name of $v bytes exceeds the node allocator's object limit of $objectLimit bytes"))
           case None =>
             val indexNodeSize = NodeAllocator.fittingNodeSize(config.indexTreeNodeSize, indexKvNodeLimit)
-            val indexFloor = indexNodeFloor(config.propertyKeyLimit)
-            // The largest non-unique index key: an escaped value (each byte may double), the terminator, an id
+            // The largest non-unique index key: an escaped value (each byte may double), the terminator, an id. It
+            // exceeds the largest id or label, so the floor for it covers label trees and the id indexes too
             val indexKeyFloor = indexNodeFloor(2 * config.indexedValueLimit + 2 + config.propertyKeyLimit)
             val treeFloor = propertyNodeFloor(config.propertyKeyLimit, config.embeddedValueLimit)
             if config.indexedValueLimit > config.embeddedValueLimit then
@@ -140,11 +140,8 @@ object Limits:
                 s"embeddedValueLimit of ${config.embeddedValueLimit} bytes"))
             else if indexNodeSize < indexKeyFloor then
               Left(InvalidConfig(s"indexedValueLimit of ${config.indexedValueLimit} bytes and propertyKeyLimit of " +
-                s"${config.propertyKeyLimit} bytes need index tree nodes of at least $indexKeyFloor bytes to split, " +
-                s"not $indexNodeSize"))
-            else if indexNodeSize < indexFloor then
-              Left(InvalidConfig(s"propertyKeyLimit of ${config.propertyKeyLimit} bytes needs index and label tree " +
-                s"nodes of at least $indexFloor bytes to split, not $indexNodeSize"))
+                s"${config.propertyKeyLimit} bytes need index and label tree nodes of at least $indexKeyFloor " +
+                s"bytes to split, not $indexNodeSize"))
             else if config.propertyTreeNodeSize < treeFloor then
               Left(InvalidConfig(s"propertyTreeNodeSize of ${config.propertyTreeNodeSize} bytes is below the " +
                 s"$treeFloor bytes a property of the largest key (propertyKeyLimit, ${config.propertyKeyLimit} bytes) " +

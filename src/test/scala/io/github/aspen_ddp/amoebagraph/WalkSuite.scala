@@ -289,3 +289,69 @@ class WalkSuite extends GraphTestSuite:
     yield
       vertexLabels should be(empty)
       edgeLabels should be(empty)
+
+  private def labelsOf(tx: GraphTransaction)(using ExecutionContext): Future[(Vector[String], Vector[String])] =
+    for
+      vs <- collect[String](tx.foreachVertexLabel)
+      es <- collect[String](tx.foreachEdgeLabel)
+    yield (vs, es)
+
+  atest("a label listing is unchanged by a transaction modifying committed elements' properties"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      tx = db.newTransaction()
+      _ = tx.setVertexProperty(v(0), "k", ByteString.copyFromUtf8("1"))
+      _ = tx.setEdgeProperty(id("e000"), "k", ByteString.copyFromUtf8("1"))
+      labels <- labelsOf(tx)
+    yield
+      labels should be((Vector("a", "b", "c"), Vector("x", "y")))
+
+  atest("a label listing fails where the transaction's operations would fail commit"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("dup"), "m")
+      _ = tx.addVertex(id("dup"), "n")
+      err <- collect[String](tx.foreachVertexLabel).failed
+      tx2 = db.newTransaction()
+      _ = tx2.addVertex(v(0), "m")
+      err2 <- collect[String](tx2.foreachVertexLabel).failed
+      walkErr <- collect[Vertex](tx2.foreachVertex).failed
+    yield
+      err shouldBe a[io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse]
+      err2 shouldBe a[io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse]
+      walkErr shouldBe a[io.github.aspen_ddp.amoebagraph.error.IdAlreadyInUse]
+
+  atest("a transaction's label listing lists a label equal to a committed one once, and merges several own labels"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("n1"), "b")
+      _ = tx.addVertex(id("n2"), "ba")
+      _ = tx.addVertex(id("n3"), "bb")
+      _ = tx.addVertex(id("n4"), "bb")
+      _ = tx.addVertex(id("gone"), "bz")
+      _ = tx.removeVertex(id("gone"))
+      (vs, _) <- labelsOf(tx)
+    yield
+      vs should be(Vector("a", "b", "ba", "bb", "c"))
+
+  atest("a label listing orders labels by UTF-8 bytes, not UTF-16 units"):
+    given ExecutionContext = executionContext
+    // U+FF5E sorts before U+1F600 in UTF-8 but after it in UTF-16
+    val bmp = "\uFF5E"
+    val astral = new String(Character.toChars(0x1F600))
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("p"), astral)
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("q"), bmp)
+      committedOnly <- collect[String](db.foreachVertexLabel)
+      (vs, _) <- labelsOf(tx)
+    yield
+      committedOnly should be(Vector(astral))
+      vs should be(Vector(bmp, astral))

@@ -213,9 +213,8 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
   def foreachVertexLabel(fn: String => Future[Unit]): Future[Unit] =
     expanded.flatMap: expansion =>
       val own = expansion.ops.flatMap(op => op.vertexIds.map(_ -> op)).groupMap(_._1)(_._2)
-      val created = own.toVector.flatMap: (id, ops) =>
-        vertexWalkChange(id, expansion.existingVertices.contains(id), ops).toOption.flatMap(_.created).map(_.label)
-      mergingLabels(db.foreachVertexLabel, created, fn)
+      createdLabels(own, expansion.existingVertices, id => db.getVertex(id).map(_.isDefined),
+        vertexWalkChange, (v: Vertex) => v.label).flatMap(mergingLabels(db.foreachVertexLabel, _, fn))
 
   /** As `GraphDatabase.foreachEdgeLabel`, with the labels of the edges the transaction creates merged in. Records
     * nothing in the read set
@@ -223,9 +222,26 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
   def foreachEdgeLabel(fn: String => Future[Unit]): Future[Unit] =
     expanded.flatMap: expansion =>
       val own = expansion.ops.flatMap(op => op.edgeId.map(_ -> op)).groupMap(_._1)(_._2)
-      val created = own.toVector.flatMap: (id, ops) =>
-        edgeWalkChange(id, expansion.existingEdges.contains(id), ops).toOption.flatMap(_.created).map(_.label)
-      mergingLabels(db.foreachEdgeLabel, created, fn)
+      createdLabels(own, expansion.existingEdges, id => db.getEdge(id).map(_.isDefined),
+        edgeWalkChange, (e: Edge) => e.label).flatMap(mergingLabels(db.foreachEdgeLabel, _, fn))
+
+  /** The labels of the elements `own` operations create, as the walks find them: each element existed if the
+    * expansion read it as existing or it is committed (a walk reaches a committed element, which `walkApplying` takes
+    * as existing). An element whose operations would fail `commit` fails this, as it fails a walk. Reads the
+    * committed elements outside the transaction, recording nothing
+    */
+  private def createdLabels[A](own: Map[GraphId, Vector[Operation]], existing: Set[GraphId],
+                               committed: GraphId => Future[Boolean],
+                               change: (GraphId, Boolean, Vector[Operation]) => Either[Exception, WalkChange[A]],
+                               label: A => String): Future[Vector[String]] =
+    own.toVector.foldLeft(Future.successful(Vector.empty[String])): (acc, entry) =>
+      val (id, ops) = entry
+      for
+        labels <- acc
+        existed <- if existing.contains(id) then Future.successful(true) else committed(id)
+        c <- Future.fromTry(change(id, existed, ops).toTry)
+      yield
+        labels ++ c.created.map(label)
 
   /** Runs `fn` on each label of the committed listing and of `own`, each once, in unsigned UTF-8 byte order */
   private def mergingLabels(committed: (String => Future[Unit]) => Future[Unit], own: Vector[String],

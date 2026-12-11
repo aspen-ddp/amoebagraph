@@ -60,3 +60,24 @@ abstract class SystemTaskSuite extends GraphTestSuite:
     net.takeCapturedHostMessages().foreach:
       case m: ExecuteSystemTask => runner.receive(m)
       case _ => ()
+
+  /** Polls `listIndexes`, handing the runner the tasks the service dispatches, until the index of (label, key) has a
+    * state `matches` holds for, for at most 120 s. Yields the index as then listed
+    */
+  protected def awaitState(db: GraphDatabase, label: String, key: String, runner: SystemTaskRunner)
+                        (matches: IndexState => Boolean)(using ExecutionContext): Future[PropertyIndex] =
+    val deadline = System.nanoTime() + Duration(120, "s").toNanos
+    def loop(): Future[PropertyIndex] =
+      deliverTasks(runner)
+      db.listIndexes().flatMap: all =>
+        val found = all.find(i => i.label == label && i.key == key)
+        found match
+          case Some(i) if matches(i.state) => Future.successful(i)
+          case _ if System.nanoTime() > deadline =>
+            Future.failed(AssertionError(s"the index on $label.$key is still $found"))
+          case _ => sleep(Duration(50, MILLISECONDS)).flatMap(_ => loop())
+    loop()
+
+  protected def awaitState(db: GraphDatabase, label: String, key: String, state: IndexState, runner: SystemTaskRunner)
+                        (using ExecutionContext): Future[PropertyIndex] =
+    awaitState(db, label, key, runner)(_ == state)

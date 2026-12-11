@@ -50,27 +50,6 @@ class IndexBuildSuite extends SystemTaskSuite:
       val rv = o.getOrElse(fail(s"no vertex $v"))
       LabelEntry(rv.pointer, rv.record.token)
 
-  /** Polls `listIndexes`, handing the runner the tasks the service dispatches, until the index of (label, key) has a
-    * state `matches` holds for, for at most 120 s. Yields the index as then listed
-    */
-  private def awaitState(db: GraphDatabase, label: String, key: String, runner: SystemTaskRunner)
-                        (matches: IndexState => Boolean)(using ExecutionContext): Future[PropertyIndex] =
-    val deadline = System.nanoTime() + Duration(120, "s").toNanos
-    def loop(): Future[PropertyIndex] =
-      deliverTasks(runner)
-      db.listIndexes().flatMap: all =>
-        val found = all.find(i => i.label == label && i.key == key)
-        found match
-          case Some(i) if matches(i.state) => Future.successful(i)
-          case _ if System.nanoTime() > deadline =>
-            Future.failed(AssertionError(s"the index on $label.$key is still $found"))
-          case _ => sleep(Duration(50, MILLISECONDS)).flatMap(_ => loop())
-    loop()
-
-  private def awaitState(db: GraphDatabase, label: String, key: String, state: IndexState, runner: SystemTaskRunner)
-                        (using ExecutionContext): Future[PropertyIndex] =
-    awaitState(db, label, key, runner)(_ == state)
-
   /** Runs build steps of the index directly until one is `Finished`, yielding how many ran */
   private def runSteps(db: GraphDatabase, label: String, key: String, batch: Int)
                       (using ExecutionContext): Future[Int] =

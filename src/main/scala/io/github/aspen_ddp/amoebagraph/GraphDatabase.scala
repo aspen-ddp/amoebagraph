@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexAdmin, IndexCatalog}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexAdmin, IndexCatalog, IndexLookups}
 import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, LabelSweep, TombstoneSweep}
 import io.github.aspen_ddp.amoebagraph.impl.users.UserStore
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction, TransactionAborted, TransactionOutcomeUnknown}
@@ -169,6 +169,21 @@ class GraphDatabase(val client: AspenClient,
 
   /** Whether `name` is a user whose password is `password`, reading that user's entry */
   def checkUser(name: String, password: String): Future[Boolean] = userStore.check(name, password)
+
+  /** Runs `fn` on each vertex of `label` whose `key` equals `value`, in id order, one after the previous one's future
+    * completes, from the committed entries of the key's index, a node at a time. Fails `IndexNotFound` if the label
+    * has no index on the key, and `IndexNotReady` if it is `Building` or `Failed`. Lookups are not isolated: a change
+    * committed during one may or may not be seen
+    */
+  def foreachVertexWithValue(label: String, key: String, value: ByteString)(fn: Vertex => Future[Unit]): Future[Unit] =
+    IndexLookups.withValue(this, label, key, value)(fn)
+
+  /** As `foreachVertexWithValue`, for the vertices whose value is within `from` and `to`, in value order, then id
+    * order. A `None` bound is open on its side
+    */
+  def foreachVertexInRange(label: String, key: String, from: Option[Bound], to: Option[Bound])
+                          (fn: Vertex => Future[Unit]): Future[Unit] =
+    IndexLookups.inRange(this, label, key, from, to)(fn)
 
   /** Declares an index on property `key` of the vertices of label `label`, unique or not. Completes once declared:
     * the index is then `Building`, and a system task run by Aspen's hosts (`impl.index.IndexBuildTask`) enters the

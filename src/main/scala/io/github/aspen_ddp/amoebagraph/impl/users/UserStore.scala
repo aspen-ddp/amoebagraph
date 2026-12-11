@@ -129,10 +129,10 @@ object UserStore:
 
   /** Where passwords are hashed: each hash takes a few hundred milliseconds of CPU, too long for the client's context */
   private val hashing: ExecutionContext =
-    ExecutionContext.fromExecutorService(Executors.newCachedThreadPool: r =>
+    ExecutionContext.fromExecutorService(Executors.newFixedThreadPool(Runtime.getRuntime.availableProcessors, r =>
       val thread = new Thread(r, "amoebagraph-password-hash")
       thread.setDaemon(true)
-      thread)
+      thread))
 
   /** Runs `attempt`, again after a backoff when it aborts, up to `MaxRetries` times more. Each attempt reads afresh */
   private def retrying[T](n: Int)(attempt: () => Future[T])(using ExecutionContext): Future[T] =

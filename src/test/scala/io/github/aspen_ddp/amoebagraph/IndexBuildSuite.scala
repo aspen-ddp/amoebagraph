@@ -51,7 +51,7 @@ class IndexBuildSuite extends SystemTaskSuite:
       LabelEntry(rv.pointer, rv.record.token)
 
   /** Polls `listIndexes`, handing the runner the tasks the service dispatches, until the index of (label, key) has a
-    * state `matches` holds for, for at most 30 s. Yields the index as then listed
+    * state `matches` holds for, for at most 120 s. Yields the index as then listed
     */
   private def awaitState(db: GraphDatabase, label: String, key: String, runner: SystemTaskRunner)
                         (matches: IndexState => Boolean)(using ExecutionContext): Future[PropertyIndex] =

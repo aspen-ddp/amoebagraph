@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.index
 import io.github.aspen_ddp.amoebagraph.GraphDatabase
 import io.github.aspen_ddp.amoebagraph.impl.{Allocation, Indexes}
 import io.github.aspen_ddp.amoebagraph.impl.records.{DropProgress, RecordCodec}
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, KeyValueObjectState, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, Root}
 import io.github.aspen_ddp.aspen.common.objects.{Insert, Key, KeyValueObjectPointer, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
@@ -30,68 +30,89 @@ object IndexDrop:
     */
   def step(db: GraphDatabase, host: KeyValueObjectPointer, batch: Int): Future[BuildOutcome] =
     given ExecutionContext = db.client.clientContext
-    db.client.read(host).flatMap: hostState =>
-      val rootState = hostState.contents(Indexes.RootKey)
-      val root = Root(db.client, rootState.value.bytes)
-      val stored = hostState.contents.get(DropKey)
-      val encoding = NodeEncoding(root.kind)
-      val dropRequirement = stored match
-        case Some(vs) => KeyValueUpdate.KeyRevision(DropKey, vs.revision)
-        case None => KeyValueUpdate.DoesNotExist(DropKey)
+    // Only the host's deletion ends the task: a node proved deleted anywhere else is a race (another runner of the
+    // task deleted it, or a join did), and the step fails to be run again from the position then stored
+    db.client.read(host).map(Some(_)).recover:
+      case e: InvalidObject if e.provesDeletion => None
+    .flatMap:
+      case None => Future.successful(BuildOutcome.Finished)
+      case Some(hostState) => stepOn(db, host, batch, hostState)
 
-      def read(pointer: ObjectPointer): Future[ListNode] =
-        encoding.read(db.client, pointer, Key.AbsoluteMinimum, root.ordering, "AmoebaGraph index drop")
+  private def stepOn(db: GraphDatabase, host: KeyValueObjectPointer, batch: Int, hostState: KeyValueObjectState)
+                    (using ExecutionContext): Future[BuildOutcome] =
+    val rootState = hostState.contents(Indexes.RootKey)
+    val root = Root(db.client, rootState.value.bytes)
+    val stored = hostState.contents.get(DropKey)
+    val encoding = NodeEncoding(root.kind)
+    val dropRequirement = stored match
+      case Some(vs) => KeyValueUpdate.KeyRevision(DropKey, vs.revision)
+      case None => KeyValueUpdate.DoesNotExist(DropKey)
 
-      // The leftmost node of every tier, lowest first, found from the root; None if the tree has no nodes
-      def leftmostNodes(): Future[Option[Vector[ObjectPointer]]] =
-        def down(node: ListNode, tier: Int, found: List[ObjectPointer]): Future[Vector[ObjectPointer]] =
-          if tier == 0 then
-            Future.successful(found.toVector)
-          else
-            node.get(Key.AbsoluteMinimum) match
-              case None => Future.failed(IllegalStateException(s"tier $tier of an index tree has no leftmost entry"))
-              case Some(v) =>
-                val child = ObjectPointer(v.bytes)
-                read(child).flatMap(down(_, tier - 1, child :: found))
-        root.orootObject match
-          case None => Future.successful(None)
-          case Some(top) =>
-            read(top).flatMap(down(_, root.tier, List(top)).map(Some(_)))
-              .recover:
-                case e: InvalidObject if e.provesDeletion => None
+    def read(pointer: ObjectPointer): Future[ListNode] =
+      encoding.read(db.client, pointer, Key.AbsoluteMinimum, root.ordering, "AmoebaGraph index drop")
 
-      // Up to `batch` nodes from `pointer` of `tier` on, and the node to delete after them
-      def collect(progress: DropProgress, found: Vector[(Int, ListNode)])
-                 : Future[(Vector[(Int, ListNode)], Option[DropProgress])] =
-        if found.size >= batch then
-          Future.successful((found, Some(progress)))
-        else
-          read(progress.next).flatMap: node =>
-            val here = found :+ (progress.tier -> node)
-            node.link match
-              case Some(link) => collect(progress.copy(next = link.pointer), here)
-              case None if progress.tier + 1 < progress.leftmost.size =>
-                collect(progress.copy(tier = progress.tier + 1, next = progress.leftmost(progress.tier + 1)), here)
-              case None => Future.successful((here, None))
+    // The leftmost nodes from the tier of `node` down to tier `stop`, lowest first, found through each node's first
+    // entry; `found` holds the nodes met so far, the lowest first
+    def descend(node: ListNode, tier: Int, stop: Int, found: List[ObjectPointer]): Future[Vector[ObjectPointer]] =
+      if tier == stop then
+        Future.successful(found.toVector)
+      else
+        node.get(Key.AbsoluteMinimum) match
+          case None => Future.failed(IllegalStateException(s"tier $tier of an index tree has no leftmost entry"))
+          case Some(v) =>
+            val child = ObjectPointer(v.bytes)
+            read(child).flatMap(descend(_, tier - 1, stop, child :: found))
 
-      val position: Future[Option[DropProgress]] = stored match
-        case Some(vs) => Future.successful(Some(RecordCodec.decodeDropProgress(vs.value.bytes)))
-        case None => leftmostNodes().map(_.map(l => DropProgress(0, l.head, l)))
+    // The leftmost node of every tier, lowest first, found from the root; None if the tree has no nodes
+    def leftmostNodes(): Future[Option[Vector[ObjectPointer]]] =
+      root.orootObject match
+        case None => Future.successful(None)
+        case Some(top) =>
+          read(top).flatMap(descend(_, root.tier, 0, List(top)).map(Some(_)))
+            .recover:
+              case e: InvalidObject if e.provesDeletion => None
 
-      position.flatMap:
-        case None => Future.successful((Vector.empty[(Int, ListNode)], None))
-        case Some(progress) => collect(progress, Vector.empty)
-      .flatMap: (nodes, next) =>
-        db.client.transact: tx =>
-          given Transaction = tx
-          nodes.foreach((_, n) => Allocation.deleteAt(n.pointer, n.revision, n.refcount))
-          next match
-            case None =>
-              Allocation.deleteTreeHost(host, hostState.revision, rootState.revision, hostState.refcount,
-                dropRequirement :: Nil)
-            case Some(p) =>
-              tx.update(host, None, None, dropRequirement :: Nil, Insert(DropKey, RecordCodec.encode(p)) :: Nil)
-          Future.successful(())
-        .map(_ => if next.isEmpty then BuildOutcome.Finished else BuildOutcome.Continue)
-    .recover:
-      case e: InvalidObject if e.provesDeletion => BuildOutcome.Finished
+    // Up to `batch` nodes from `pointer` of `tier` on, and the node to delete after them
+    def collect(progress: DropProgress, found: Vector[(Int, ListNode)])
+               : Future[(Vector[(Int, ListNode)], Option[DropProgress])] =
+      if found.size >= batch then
+        Future.successful((found, Some(progress)))
+      else
+        read(progress.next).flatMap: node =>
+          val here = found :+ (progress.tier -> node)
+          node.link match
+            case Some(link) => collect(progress.copy(next = link.pointer), here)
+            case None if progress.tier + 1 < progress.leftmost.size =>
+              collect(progress.copy(tier = progress.tier + 1, next = progress.leftmost(progress.tier + 1)), here)
+            case None => Future.successful((here, None))
+
+    // A tree that grew a tier since the position was stored (a split finalization still pending at the drop made a
+    // new root): the new tiers are put on top of its `leftmost`, so that the walk reaches them. The host's deletion
+    // requires the root key as read here, so a tree growing after this read fails the step
+    def withNewTiers(progress: DropProgress): Future[DropProgress] =
+      val known = progress.leftmost.size
+      root.orootObject match
+        case Some(top) if root.tier >= known =>
+          read(top).flatMap(descend(_, root.tier, known, List(top)))
+            .map(newTiers => progress.copy(leftmost = progress.leftmost ++ newTiers))
+        case _ => Future.successful(progress)
+
+    val position: Future[Option[DropProgress]] = stored match
+      case Some(vs) => withNewTiers(RecordCodec.decodeDropProgress(vs.value.bytes)).map(Some(_))
+      case None => leftmostNodes().map(_.map(l => DropProgress(0, l.head, l)))
+
+    position.flatMap:
+      case None => Future.successful((Vector.empty[(Int, ListNode)], None))
+      case Some(progress) => collect(progress, Vector.empty)
+    .flatMap: (nodes, next) =>
+      db.client.transact: tx =>
+        given Transaction = tx
+        nodes.foreach((_, n) => Allocation.deleteAt(n.pointer, n.revision, n.refcount))
+        next match
+          case None =>
+            Allocation.deleteTreeHost(host, hostState.revision, rootState.revision, hostState.refcount,
+              dropRequirement :: Nil)
+          case Some(p) =>
+            tx.update(host, None, None, dropRequirement :: Nil, Insert(DropKey, RecordCodec.encode(p)) :: Nil)
+        Future.successful(())
+      .map(_ => if next.isEmpty then BuildOutcome.Finished else BuildOutcome.Continue)

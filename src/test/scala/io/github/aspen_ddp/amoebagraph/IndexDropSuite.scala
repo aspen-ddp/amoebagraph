@@ -2,13 +2,15 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.IndexNotFound
-import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexCatalog, IndexDefinition, IndexDrop, IndexDropTask, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexCatalog, IndexDefinition, IndexDrop, IndexDropTask, IndexTrees}
 import io.github.aspen_ddp.amoebagraph.impl.Indexes
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, PutRequirement, Root, TreeKind}
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyValueObjectPointer, ObjectPointer, Value}
-import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskRunner
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Insert, Key, KeyValueObjectPointer, ObjectPointer, Value}
+import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskRunner, SystemTaskServiceState}
 
+import java.util.UUID
 import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -35,9 +37,10 @@ class IndexDropSuite extends SystemTaskSuite:
 
   /** Whether reading the object proves it deleted */
   private def deleted(host: ObjectPointer)(using ExecutionContext): Future[Boolean] =
-    client.read(KeyValueObjectPointer(host.toArray)).map(_ => false).recover { case e: InvalidObject => e.provesDeletion }
+    client.read(KeyValueObjectPointer(host.toArray)).map(_ => false)
+      .recover { case e: InvalidObject => e.provesDeletion }
 
-  /** Hands the runner the dispatched tasks until the host is deleted, for at most 30 s */
+  /** Hands the runner the dispatched tasks until the host is deleted, for at most 120 s */
   private def awaitDeleted(host: KeyValueObjectPointer, runner: SystemTaskRunner)
                           (using ExecutionContext): Future[Unit] =
     val deadline = System.nanoTime() + Duration(120, "s").toNanos
@@ -47,6 +50,26 @@ class IndexDropSuite extends SystemTaskSuite:
         case true => Future.unit
         case false if System.nanoTime() > deadline => Future.failed(AssertionError(s"the host ${host.id} is there"))
         case false => sleep(Duration(50, MILLISECONDS)).flatMap(_ => loop())
+    loop()
+
+  private def buildUntilIndexing(db: GraphDatabase, index: UUID, steps: Int)(using ExecutionContext): Future[Unit] =
+    IndexBuild.step(db, "person", "email", index, 100).flatMap: _ =>
+      db.listIndexes().flatMap: all =>
+        if all.exists(_.indexed.exists(_ > 0)) then Future.unit
+        else if steps > 1 then buildUntilIndexing(db, index, steps - 1)
+        else Future.failed(AssertionError("the build never indexed a vertex"))
+
+  /** Hands the runner the dispatched tasks until no task is enrolled in the system task service, for at most 120 s */
+  private def awaitNoTasks(statePtr: KeyValueObjectPointer, runner: SystemTaskRunner)
+                          (using ExecutionContext): Future[Unit] =
+    val deadline = System.nanoTime() + Duration(120, "s").toNanos
+    def loop(): Future[Unit] =
+      deliverTasks(runner)
+      SystemTaskServiceState.scan(client, statePtr).flatMap:
+        case Nil => Future.unit
+        case tasks if System.nanoTime() > deadline =>
+          Future.failed(AssertionError(s"still enrolled: ${tasks.map(_._1)}"))
+        case _ => sleep(Duration(50, MILLISECONDS)).flatMap(_ => loop())
     loop()
 
   private def awaitReady(db: GraphDatabase, runner: SystemTaskRunner)(using ExecutionContext): Future[Unit] =
@@ -85,19 +108,25 @@ class IndexDropSuite extends SystemTaskSuite:
       _ <- addPeople(db, 500)
       _ <- db.declareIndex("person", "email")
       d <- definition(db, "person", "email")
+      // Steps of the build until it has entered vertices (the first only starts it), so that it is in flight when
+      // the index is dropped
+      _ <- buildUntilIndexing(db, d.uuid, 5)
+      building <- db.listIndexes()
+      _ <- db.dropIndex("person", "email")
+      exec = newExecutor()
+      statePtr <- serviceStatePtr(exec).andThen(_ => exec.shutdown())
       _ <- withTaskRunner: runner =>
         for
-          _ <- db.dropIndex("person", "email")
           _ <- awaitDeleted(d.host, runner)
-          // Neither the build nor the drop brings anything back
-          _ <- sleep(Duration(2000, MILLISECONDS))
-          _ = deliverTasks(runner)
+          // Neither the build task nor the drop task stays enrolled
+          _ <- awaitNoTasks(statePtr, runner)
           listed <- db.listIndexes()
           still <- deleted(d.host)
         yield
           listed shouldBe Vector.empty
           still shouldBe true
-    yield succeed
+    yield
+      building.map(i => (i.state, i.indexed.exists(_ > 0))) shouldBe Vector((IndexState.Building, true))
 
   atest("dropping an index that does not exist fails IndexNotFound"):
     given ExecutionContext = executionContext
@@ -143,6 +172,8 @@ class IndexDropSuite extends SystemTaskSuite:
       d <- definition(db, "person", "email")
       _ <- withTaskRunner(awaitReady(db, _))
       nodes <- allNodes(d.host)
+      // The drop task it enrols is deliberately not run: no runner takes what the service dispatches, and the test
+      // calls `IndexDrop.step` itself
       _ <- db.dropIndex("person", "email")
       steps <- stepsToFinish(db, d.host, 1)
       gone <- Future.sequence((d.host +: nodes).map(deleted))
@@ -185,6 +216,52 @@ class IndexDropSuite extends SystemTaskSuite:
       root.tier shouldBe 0
       chain.size should be > 4
       steps shouldBe (chain.size + 2) / 3
+      all(gone) shouldBe true
+
+  atest("a tier added after the first step is deleted too"):
+    given ExecutionContext = executionContext
+    val encoding = NodeEncoding(TreeKind.KeyValueObjects)
+    def read(p: ObjectPointer) = encoding.read(client, p, Key.AbsoluteMinimum, ByteArrayKeyOrdering, "test")
+    def rightmost(n: ListNode): Future[ListNode] = n.link match
+      case Some(l) => read(l.pointer).flatMap(rightmost)
+      case None => Future.successful(n)
+    def insert(db: GraphDatabase, host: KeyValueObjectPointer, i: Int): Future[Unit] =
+      client.read(host).flatMap: kvos =>
+        val first = Root(client, kvos.contents(Indexes.RootKey).value.bytes).orootObject.get
+        read(first).flatMap(rightmost).flatMap: node =>
+          client.transact: tx =>
+            given Transaction = tx
+            tx.replaySafe("a test tree no one else knows")
+            encoding.insert(node, Key(f"k$i%03d"), Value(Array.fill[Byte](100)(1)), 300, db.indexAllocator,
+              (_, _) => Future.unit, PutRequirement.Checked)
+    // What a split finalization does to a tree whose root node has split: a new root node, over the old one, in the
+    // root key, which it rewrites at the revision read
+    def addTier(db: GraphDatabase, host: KeyValueObjectPointer): Future[ObjectPointer] =
+      client.read(host).flatMap: kvos =>
+        val rootValue = kvos.contents(Indexes.RootKey)
+        val root = Root(client, rootValue.value.bytes)
+        client.transact: tx =>
+          given Transaction = tx
+          encoding.allocate(db.indexAllocator, ByteArrayKeyOrdering,
+            Map(Key.AbsoluteMinimum -> Value(root.orootObject.get.toArray))).map: newRoot =>
+              tx.update(host, None, None, KeyValueUpdate.KeyRevision(Indexes.RootKey, rootValue.revision) :: Nil,
+                Insert(Indexes.RootKey, root.copy(tier = 1, orootObject = Some(newRoot)).encode()) :: Nil)
+              newRoot
+    for
+      db <- newDatabase()
+      host <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("a test tree no one else knows")
+        IndexTrees.newHost(client, db.indexAllocator, db.limits.indexNodeSize)
+      _ <- (0 until 20).foldLeft(Future.unit)((done, i) => done.flatMap(_ => insert(db, host, i)))
+      kvos <- client.read(host)
+      chain <- read(Root(client, kvos.contents(Indexes.RootKey).value.bytes).orootObject.get).flatMap(chainFrom)
+      first <- IndexDrop.step(db, host, 3)
+      newRoot <- addTier(db, host)
+      _ <- stepsToFinish(db, host, 3)
+      gone <- Future.sequence((host +: newRoot +: chain).map(deleted))
+    yield
+      first shouldBe BuildOutcome.Continue
       all(gone) shouldBe true
 
   /** `node` and the nodes to its right, as pointers */

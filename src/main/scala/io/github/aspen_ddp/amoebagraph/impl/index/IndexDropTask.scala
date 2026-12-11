@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph.impl.index
 
 import io.github.aspen_ddp.amoebagraph.GraphDatabase
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
-import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.util.{LogRateLimit, byte2uuid, uuid2byte}
 import io.github.aspen_ddp.aspen.compute.{DurableTask, DurableTaskFactory, DurableTaskPointer, TaskExecutor, TaskStopped}
@@ -17,7 +17,7 @@ import scala.util.{Failure, Success}
 /** The system durable task that deletes the tree of a dropped property index (`IndexDrop`), enrolled by the drop
   * (`IndexAdmin.drop`) in the transaction that removes the definition. Aspen hosts run it: they load this type from
   * AmoebaGraph's jar. Its state names the database and the index's host, and never changes; the deletion's progress
-  * is the tree itself. A type UUID never changes once used.
+  * is `DropProgress`, kept in the host under `IndexDrop.DropKey`. A type UUID never changes once used.
   */
 object IndexDropTask extends DurableTaskFactory:
 
@@ -66,8 +66,15 @@ class IndexDropTask(client: AspenClient, val taskPointer: DurableTaskPointer, da
 
   private def describe = s"the drop task ${taskPointer.kvPointer.id} of the index tree at ${host.id}"
 
+  /** A step's failure that only means it raced: as `IndexBuildTask.isRace`, or a node proved deleted, which another
+    * runner of this task (Aspen starts one when a task's state is unchanged for long) deleted first
+    */
+  private def isRace(e: Throwable): Boolean = e match
+    case i: InvalidObject => i.provesDeletion
+    case _ => IndexBuildTask.isRace(e)
+
   private def report(what: String, e: Throwable): Unit =
-    if IndexBuildTask.isRace(e) then
+    if isRace(e) then
       logger.debug(s"$what of $describe raced; retrying: $e")
     else
       unexpectedLog.admit().foreach: held =>

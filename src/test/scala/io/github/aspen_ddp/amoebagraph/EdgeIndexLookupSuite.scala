@@ -112,6 +112,9 @@ class EdgeIndexLookupSuite extends SystemTaskSuite:
       missingRange shouldBe a[IndexNotFound]
       building.asInstanceOf[IndexNotReady].state shouldBe IndexState.Building
       buildingRange shouldBe a[IndexNotReady]
+      // The messages name the kind
+      missing.getMessage should startWith("No edge index on")
+      building.getMessage should startWith("The edge index on")
 
   atest("an edge lookup hides edges whose out or in vertex is being removed durably"):
     given ExecutionContext = executionContext

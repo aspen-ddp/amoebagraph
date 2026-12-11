@@ -133,7 +133,12 @@ private final class EdgeBuildStep(db: GraphDatabase, catalog: LabelIndexes, d: I
     else
       val duplicated = fs.groupBy(f => bytes(f.value)).values.filter(_.size > 1).flatten.toSeq
       if duplicated.nonEmpty then
-        fail("duplicate value", duplicated.flatMap(_.locks))
+        // The register afresh, as `duplicate` reads it: an edge dangling since the step read it holds no value
+        db.reads.removals().flatMap: now =>
+          if duplicated.exists(f => now.names(f.out.pointer) || now.dangling(f.copy)) then
+            Future.failed(Collided("an edge of the batch holding a duplicated value dangles since the step read it"))
+          else
+            fail("duplicate value", duplicated.flatMap(_.locks))
       else
         uniqueInserts(tree, fs, value).flatMap(commit(tree, _, fs, progress)).recoverWith:
           case e: KeyAlreadyExists => duplicate(tree, e, fs)

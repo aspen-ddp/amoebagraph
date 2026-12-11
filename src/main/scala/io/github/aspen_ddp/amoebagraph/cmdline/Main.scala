@@ -120,11 +120,12 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
       c => add_user(c.session, c)),
     Command("remove-user", "Removes a user from a database", removeUserArgs, c => remove_user(c.session, c)),
     Command("list-users", "Lists the users of a database", listUsersArgs, c => list_users(c.session, c)),
-    Command("declare-index", "Declares a vertex property index, or with --edge an edge one, built in the background", declareIndexArgs,
-      c => declare_index(c.session, c)),
+    Command("declare-index", "Declares a vertex property index, or with --edge an edge one, built in the background",
+      declareIndexArgs, c => declare_index(c.session, c)),
     Command("list-indexes", "Lists the property indexes of a database, with their kinds and states", listIndexesArgs,
       c => list_indexes(c.session, c)),
-    Command("drop-index", "Drops a property index", dropIndexArgs, c => drop_index(c.session, c)),
+    Command("drop-index", "Drops a vertex property index, or with --edge an edge one", dropIndexArgs,
+      c => drop_index(c.session, c)),
   )
 
   def create_database(session: ClientSession, args: AmoebagraphArgs): Int =

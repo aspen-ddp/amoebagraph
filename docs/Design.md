@@ -90,9 +90,9 @@ twice. Walks are not isolated: a change committed during a walk may or may not b
 
 One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk
 and commit treats an edge copy whose other end the register names as absent, and every edge index lookup skips an
-entry naming such an end. Such a dangling copy belongs to the
-removal's task alone: a commit never removes or rewrites it, even when its id has been used again for a new edge that
-the commit removes or whose properties it changes in the same vertex.
+entry naming such an end. Such a dangling copy belongs to the removal's task alone: a commit never removes or rewrites
+it, even when its id has been used again for a new edge that the commit removes or whose properties it changes in the
+same vertex.
 
 ### Users
 
@@ -189,9 +189,9 @@ single-edge change always fits.
 
 ### Removing a vertex
 
-A vertex removal is **inline** when it touches at most 1000 objects and the plan fits the budget: its edges' copies in
-every neighbour, their index and label entries, their property index entries (each counted as one object), property
-trees and large values, and the vertex's own objects all go in the one transaction.
+A vertex removal is **inline** when it touches at most 1000 objects (`AttemptPlanner.removalSize`) and the plan fits
+the budget: its edges' copies in every neighbour, their index and label entries, their property index entries (each
+counted as one object), property trees and large values, and the vertex's own objects all go in the one transaction.
 
 Otherwise it is **durable**. The commit tombstones the vertex's index entry, removes its label entry, adds it to the
 register (from which point its edges disappear from every read and commit) and enrolls one Aspen system durable task for
@@ -300,8 +300,9 @@ A property index maps the values of one property key of one vertex label, or of 
 edges holding them, so a lookup by value walks the index instead of scanning the label. Indexes are declared, one per
 (label, property key) of each kind, unique or not, at most 64 per label of each kind
 (`IndexCatalog.MaxIndexesPerLabel`); an index's kind is its `IndexedElement`, `Vertex` or `Edge`. Vertex labels and
-edge labels are apart: a vertex label and an edge label of one name are unrelated. A value is opaque bytes: an exact lookup compares bytes and a range lookup
-orders by unsigned bytes, so the caller encodes equal values identically and, for ranges, in order.
+edge labels are apart: a vertex label and an edge label of one name are unrelated. A value is opaque bytes: an exact
+lookup compares bytes and a range lookup orders by unsigned bytes, so the caller encodes equal values identically and,
+for ranges, in order.
 
 An index is never stale: a commit that changes what an index holds changes the index in its own Aspen transaction.
 Adding or removing an edge, setting or removing an indexed property of one, and removing a vertex inline (its edges go
@@ -382,7 +383,8 @@ no commit reads a large value's object to remove an entry; and it requires the i
 `indexNodeFloor` of the largest non-unique key, `2 * indexedValueLimit + 2 + propertyKeyLimit` bytes (a value whose
 every byte is escaped, the terminator, the longest id), holding the largest edge index entry (three ids of up to
 `propertyKeyLimit` bytes, two pointers and a token; `Limits.requiredIndexNodeFloor`). The defaults fit the 256 KiB
-default nodes; values much over 1 KiB need a smaller key limit or larger nodes.
+default nodes; values much over 1 KiB need a smaller key limit or larger nodes. The default node size is 256 KiB
+because the floor must cover the largest edge index entry at the default 16 KiB key limit.
 
 A commit that gives an indexed property of a `Building` or `Ready` index a larger value, by setting it or by adding a
 vertex with it, fails `IndexedValueTooLarge`: an index never leaves a value out or hashes it, and no retry fixes this.
@@ -573,14 +575,14 @@ exist). It fails `IndexNotFound` if the label has no index on the key. A running
 its next step, or its catalog guard fails, and ends; commits in flight collide on their guards, and their next attempt
 leaves the index alone.
 
-`IndexDropTask` deletes the tree in steps of up to 100 nodes. Its progress is a `DropProgress` record under the host's
-`drop` key: the leftmost node of every tier, the tier being deleted and its next node. The first step finds the
-leftmost nodes by descending from the root. Deletion runs tier by tier along the right links from each tier's leftmost
-node, tier 0 first, then each tier upward, and the host last. The links of tier 0 reach every node there is, a node
-split off but not yet entered in the tier above (its finalization action still pending) included, which a walk down
-from the root would leak; and no step reads a tier again to find another's nodes. A join deletes a node by merging it
-into its left neighbour, which the drop has deleted already, or, if the join committed first, the links the drop reads
-skip it.
+`IndexDropTask` deletes the tree in steps of up to 100 nodes. Its state, fixed at enrolment, names the database, the
+index's host and the element kind. Its progress is a `DropProgress` record under the host's `drop` key: the leftmost
+node of every tier, the tier being deleted and its next node. The first step finds the leftmost nodes by descending from
+the root. Deletion runs tier by tier along the right links from each tier's leftmost node, tier 0 first, then each tier
+upward, and the host last. The links of tier 0 reach every node there is, a node split off but not yet entered in the
+tier above (its finalization action still pending) included, which a walk down from the root would leak; and no step
+reads a tier again to find another's nodes. A join deletes a node by merging it into its left neighbour, which the drop
+has deleted already, or, if the join committed first, the links the drop reads skip it.
 
 Each step deletes its nodes at their revisions as read and writes the next position under `drop` at the key's
 revision as read (absent at the first step): that write is the step's pin, so two runners never apply one step twice,

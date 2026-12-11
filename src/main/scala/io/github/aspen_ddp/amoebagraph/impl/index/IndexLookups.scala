@@ -82,8 +82,8 @@ object IndexLookups:
     given ExecutionContext = db.client.clientContext
     IndexCatalog.read(db.client, db.indexCatalog, element, label).flatMap: read =>
       read.find(key) match
-        case None => Future.failed(IndexNotFound(label, key))
-        case Some(d) if d.state != IndexState.Ready => Future.failed(IndexNotReady(label, key, d.state))
+        case None => Future.failed(IndexNotFound(label, key, element))
+        case Some(d) if d.state != IndexState.Ready => Future.failed(IndexNotReady(label, key, d.state, element))
         case Some(d) =>
           val lower = from.map(IndexKeys.lowerKey(_, d.unique))
           val upper = to.map(IndexKeys.upperKey(_, d.unique))
@@ -106,7 +106,7 @@ object IndexLookups:
       case e: InvalidObject if e.provesDeletion =>
         IndexCatalog.read(db.client, db.indexCatalog, element, label).flatMap: read =>
           if read.find(d.propertyKey).exists(_.uuid == d.uuid) then Future.failed(e)
-          else Future.failed(IndexNotFound(label, d.propertyKey))
+          else Future.failed(IndexNotFound(label, d.propertyKey, element))
     }
 
   /** Whether `value` is within the bounds, in the unsigned byte order the index trees keep values in */

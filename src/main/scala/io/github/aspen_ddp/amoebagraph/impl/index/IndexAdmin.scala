@@ -84,7 +84,7 @@ object IndexAdmin:
     val client = db.client
     IndexCatalog.read(client, db.indexCatalog, element, label).flatMap: read =>
       read.find(key) match
-        case None => Future.failed(IndexNotFound(label, key))
+        case None => Future.failed(IndexNotFound(label, key, element))
         case Some(dropped) =>
           client.transact: tx =>
             given Transaction = tx
@@ -93,7 +93,7 @@ object IndexAdmin:
             // Aspen wraps its refusal (a client without the task's type, say) for its own retry loops
             for
               _ <- client.prepareSystemDurableTask(IndexDropTask.typeUUID,
-                IndexDropTask.initialState(db.uuid, dropped.host), pinned = false,
+                IndexDropTask.initialState(db.uuid, dropped.host, element), pinned = false,
                 taskId = Some(IndexDropTask.taskId(dropped.uuid))).recoverWith:
                   case StopRetrying(reason) => Future.failed(reason)
             yield ()

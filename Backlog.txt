@@ -23,6 +23,18 @@ An index into overflow lists
     move between nodes except when a node is unlinked, so the hint is usually right; on a miss, scan as today.
   - Alternative: a per-vertex KeyValue TKVL from edge id to overflow node, written with every edge insert. Costs one
     more object write per insert.
+  - An edge index build step finds each edge's copy by scanning its outgoing vertex's overflow list from the head
+    (EdgeBuildStep.outCopy), so a batch of a hub's edges reads O(n^2) overflow nodes. The hint would make it one read
+    per edge.
+
+Transaction index lookups re-expand vertex removals per lookup
+  GraphTransaction (the lookups' overlay of buffered writes)
+  A lookup in a transaction (vertex or edge index) expands the transaction's buffered vertex removals into the edges
+  they remove afresh, with committed reads (the cached expansion records its reads, which a lookup must not), reading
+  each removed vertex's edge lists once per lookup. A transaction removing a vertex with many edges and then running
+  many lookups reads those lists again each time.
+  Notes:
+  - Keep a second cached expansion for lookups, made with committed reads, invalidated as the other is.
 
 Changing a database's limits after creation
   DatabaseConfig, impl/Limits

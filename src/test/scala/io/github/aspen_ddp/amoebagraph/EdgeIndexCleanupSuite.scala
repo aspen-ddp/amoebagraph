@@ -116,7 +116,7 @@ class EdgeIndexCleanupSuite extends SystemTaskSuite:
       uBefore <- entryIds(db, "u")
       (v, token) <- removeDurably(db, "v")
       // Several batches
-      _ <- cleanUp(db, v, token, budget = Some(16 * 1024))
+      steps <- cleanUp(db, v, token, budget = Some(16 * 1024))
       register <- db.reads.removals()
       kAfter <- entryIds(db, "k")
       uAfter <- entryIds(db, "u")
@@ -124,6 +124,8 @@ class EdgeIndexCleanupSuite extends SystemTaskSuite:
       _ <- assertExactEdges(db, "e", "u")
       looked <- lookup(db, "k", "x0")
     yield
+      // Each step is one batch
+      steps should be > 1
       kBefore shouldBe removed + id("c")
       uBefore shouldBe removed + id("c")
       register.entries shouldBe empty
@@ -205,6 +207,37 @@ class EdgeIndexCleanupSuite extends SystemTaskSuite:
       lingering shouldBe Set(id("e1"), id("e2"))
       k shouldBe Set()
       k2 shouldBe Set()
+
+  atest("a cleanup batch racing a commit claiming its edge's unique value runs again, and keeps the claim"):
+    given ExecutionContext = executionContext
+    for
+      db <- indexed()
+      _ <- commit(db): tx =>
+        vertices(tx, "a", "v", "b", "c")
+        tx.addEdge(id("A"), "e", id("a"), id("v"), Map("u" -> bytes("x")))
+      (v, token) <- removeDurably(db, "v")
+      register <- db.reads.removals()
+      rv <- db.reads.readVertex(v)
+      batch = new CleanupBatch(db, register, rv, token, db.limits.config.maxTransactionBytes.toLong)
+      prepared <- batch.prepare()
+      // B claims x: it overwrites A's dangling entry at its revision as read
+      _ <- commit(db)(_.addEdge(id("B"), "e", id("b"), id("c"), Map("u" -> bytes("x"))))
+      claimed <- edgeIndexEntries(db, "e", "u")
+      raced <- batch.commit(prepared).failed
+      _ <- waitForTransactionsToComplete()
+      _ <- cleanUp(db, v, token)
+      after <- db.reads.removals()
+      b <- db.reads.edge(id("B")).map(_.getOrElse(fail("no edge B")))
+      left <- edgeIndexEntries(db, "e", "u")
+      looked <- lookup(db, "u", "x")
+      _ <- assertExactEdges(db, "e", "u")
+    yield
+      prepared.plan.works.map(_.copy.edgeId) shouldBe Vector(id("A"))
+      claimed.values.toVector.map(_.id) shouldBe Vector(id("B"))
+      VertexCleanupTask.isRace(raced) shouldBe true
+      after.entries shouldBe empty
+      left.values.toVector.map(e => (e.id, e.token)) shouldBe Vector((id("B"), b.copy.token))
+      looked shouldBe Set(id("B"))
 
   atest("a commit changing an edge's indexed value collides with its end's durable cleanup"):
     given ExecutionContext = executionContext

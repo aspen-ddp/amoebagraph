@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
-import io.github.aspen_ddp.amoebagraph.GraphDatabase
+import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectRevision}
@@ -16,8 +16,9 @@ import scala.util.{Failure, Success}
 
 /** The system durable task that deletes the tree of a dropped property index (`IndexDrop`), enrolled by the drop
   * (`IndexAdmin.drop`) in the transaction that removes the definition. Aspen hosts run it: they load this type from
-  * AmoebaGraph's jar. Its state names the database and the index's host, and never changes; the deletion's progress
-  * is `DropProgress`, kept in the host under `IndexDrop.DropKey`. A type UUID never changes once used.
+  * AmoebaGraph's jar. Its state names the database, the index's host and whether the index is on a vertex or an edge
+  * label, and never changes; the deletion's progress is `DropProgress`, kept in the host under `IndexDrop.DropKey`.
+  * A type UUID never changes once used.
   */
 object IndexDropTask extends DurableTaskFactory:
 
@@ -25,12 +26,17 @@ object IndexDropTask extends DurableTaskFactory:
 
   val DatabaseKey: Key = Key(1)
   val HostKey: Key = Key(2)
+  /** The element kind, encoded as `IndexBuildTask.ElementKey`: the `IndexedElement` case's name. Renaming a case
+    * breaks every task enrolled under the old name
+    */
+  val ElementKey: Key = Key(3)
 
   /** The most nodes a step deletes */
   val Batch: Int = 100
 
-  def initialState(database: UUID, host: KeyValueObjectPointer): Map[Key, Array[Byte]] =
-    Map(DatabaseKey -> uuid2byte(database), HostKey -> host.toArray)
+  def initialState(database: UUID, host: KeyValueObjectPointer, element: IndexedElement): Map[Key, Array[Byte]] =
+    Map(DatabaseKey -> uuid2byte(database), HostKey -> host.toArray,
+      ElementKey -> element.toString.getBytes(UTF_8))
 
   /** The task id of an index's drop: fixed by the index's UUID, so an attempt after one of unknown outcome does not
     * enrol it again. It is not the build's id (the index's UUID), as both tasks can exist at once
@@ -43,7 +49,8 @@ object IndexDropTask extends DurableTaskFactory:
                  state: Map[Key, KeyValueObjectState.ValueState],
                  taskExecutor: TaskExecutor): DurableTask =
     new IndexDropTask(client, pointer, byte2uuid(state(DatabaseKey).value.bytes),
-      KeyValueObjectPointer(state(HostKey).value.bytes))
+      KeyValueObjectPointer(state(HostKey).value.bytes),
+      IndexedElement.valueOf(String(state(ElementKey).value.bytes, UTF_8)))
 
 /** Runs `IndexDrop.step` until one is `Finished`, loading the database `database` through its own client first. A
   * failed load or step is tried again after a random wait of up to a second (`CommitLoop.defaultBackoff`), with no
@@ -51,7 +58,7 @@ object IndexDropTask extends DurableTaskFactory:
   * `completed` with None when done; fails it with `TaskStopped` when stopped.
   */
 class IndexDropTask(client: AspenClient, val taskPointer: DurableTaskPointer, database: UUID,
-                    host: KeyValueObjectPointer) extends DurableTask with Logging:
+                    host: KeyValueObjectPointer, element: IndexedElement) extends DurableTask with Logging:
 
   private given ExecutionContext = client.clientContext
 
@@ -64,7 +71,8 @@ class IndexDropTask(client: AspenClient, val taskPointer: DurableTaskPointer, da
 
   private val unexpectedLog = LogRateLimit(IndexBuildTask.UnexpectedFailureLogPeriod.toMillis)
 
-  private def describe = s"the drop task ${taskPointer.kvPointer.id} of the index tree at ${host.id}"
+  private def describe =
+    s"the drop task ${taskPointer.kvPointer.id} of the ${element.toString.toLowerCase} index tree at ${host.id}"
 
   /** A step's failure that only means it raced: as `IndexBuildTask.isRace`, or a node proved deleted, which another
     * runner of this task (Aspen starts one when a task's state is unchanged for long) deleted first

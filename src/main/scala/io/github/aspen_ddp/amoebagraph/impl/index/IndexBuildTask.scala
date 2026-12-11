@@ -30,7 +30,9 @@ object IndexBuildTask extends DurableTaskFactory:
   val LabelKey: Key = Key(2)
   val PropertyKey: Key = Key(3)
   val IndexKey: Key = Key(4)
-  /** The element kind's name (`IndexedElement`) */
+  /** The element kind, stored as its `IndexedElement` case's name: renaming a case breaks every task enrolled under
+    * the old name
+    */
   val ElementKey: Key = Key(5)
 
   /** The batch of a step after a success */

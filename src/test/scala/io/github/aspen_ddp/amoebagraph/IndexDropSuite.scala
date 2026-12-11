@@ -131,9 +131,13 @@ class IndexDropSuite extends SystemTaskSuite:
       _ <- db.declareIndex("person", "email")
       first <- db.dropIndex("person", "name").failed
       second <- db.dropIndex("ghost", "email").failed
+      edge <- db.dropIndex("person", "email", IndexedElement.Edge).failed
     yield
       first shouldBe a[IndexNotFound]
+      first.getMessage should startWith("No vertex index on")
       second shouldBe a[IndexNotFound]
+      edge.asInstanceOf[IndexNotFound].element shouldBe IndexedElement.Edge
+      edge.getMessage should startWith("No edge index on")
 
   atest("an index declared again after a drop builds afresh"):
     given ExecutionContext = executionContext

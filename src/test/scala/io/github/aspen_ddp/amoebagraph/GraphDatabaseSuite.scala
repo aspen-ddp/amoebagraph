@@ -94,7 +94,7 @@ class GraphDatabaseSuite extends GraphTestSuite:
       kvos.contents.contains(Key("index-catalog")) should be(true)
       KeyValueObjectPointer(kvos.contents(Key("index-catalog")).value.bytes) should be(created.indexCatalog)
       loaded.indexCatalog should be(created.indexCatalog)
-      catalog.contents.keySet should be(Set(Key("generation")))
+      catalog.contents.keySet should be(Set(Key(Array[Byte](0))))
 
   atest("all four index trees start empty"):
     given ExecutionContext = executionContext

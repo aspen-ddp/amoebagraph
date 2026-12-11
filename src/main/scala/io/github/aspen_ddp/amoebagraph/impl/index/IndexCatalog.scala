@@ -33,8 +33,8 @@ final case class LabelIndexes(label: String, definitions: Vector[IndexDefinition
   def find(propertyKey: String): Option[IndexDefinition] = definitions.find(_.propertyKey == propertyKey)
 
 /** The index catalog: one KeyValue object, named by the database root, with a key per label whose value holds the
-  * label's index definitions. A label's definitions change as one key, so a transaction that guards the key at its
-  * revision sees them as they were read.
+  * label's index definitions (`labelKey`). A label's definitions change as one
+  * key, so a transaction that guards the key at its revision sees them as they were read.
   *
   * The catalog also holds a `generation` key, an 8-byte counter created with the catalog. Every write of a label's
   * definitions rewrites it at the revision as read. That requirement pins the transaction, which the label key's own
@@ -45,13 +45,12 @@ object IndexCatalog:
   /** The most indexes a label may have */
   val MaxIndexesPerLabel: Int = 64
 
-  /** The key of the catalog's generation counter. A label cannot be named `generation`: it would share the key */
-  val GenerationKey: Key = Key("generation")
+  /** The key of the catalog's generation counter. Label keys start with 0x01, so no label can share it */
+  val GenerationKey: Key = Key(Array[Byte](0x00))
 
+  /** A label's key: 0x01, then the label's UTF-8 bytes */
   def labelKey(label: String): Key =
-    val key = Key(label.getBytes(StandardCharsets.UTF_8))
-    require(key != GenerationKey, s"'$label' is the key of the catalog's generation")
-    key
+    Key(0x01.toByte +: label.getBytes(StandardCharsets.UTF_8))
 
   /** The generation counter's value */
   def generationValue(counter: Long): Value = Value(ByteBuffer.allocate(8).putLong(counter).array())
@@ -64,8 +63,9 @@ object IndexCatalog:
     given ExecutionContext = client.clientContext
     client.read(catalog).map: kvos =>
       val gen = generation(kvos)
-      kvos.contents.toVector.filter(_._1 != GenerationKey)
-        .map((key, vs) => labelIndexes(String(key.bytes, StandardCharsets.UTF_8), Some(vs), gen))
+      kvos.contents.toVector.filter(_._1.bytes.headOption.contains(0x01.toByte))
+        .map: (key, vs) =>
+          labelIndexes(String(key.bytes, 1, key.bytes.length - 1, StandardCharsets.UTF_8), Some(vs), gen)
         .sortBy(_.label)
 
   private def generation(kvos: KeyValueObjectState): ValueState =

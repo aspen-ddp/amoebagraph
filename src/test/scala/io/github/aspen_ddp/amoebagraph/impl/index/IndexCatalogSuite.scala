@@ -142,3 +142,21 @@ class IndexCatalogSuite extends GraphTestSuite:
       second shouldBe false
       third shouldBe true
       all.map(_.label) shouldBe Vector("A", "B")
+
+  atest("a label named generation round-trips and leaves the generation counter working"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      host = db.removalRegister
+      defs = Vector(definition("k", false, IndexState.Ready, host))
+      before <- IndexCatalog.read(client, db.indexCatalog, "generation")
+      _ <- write(db, "generation", defs)
+      read <- IndexCatalog.read(client, db.indexCatalog, "generation")
+      all <- IndexCatalog.readAll(client, db.indexCatalog)
+      _ <- write(db, "Person", defs)
+      other <- IndexCatalog.read(client, db.indexCatalog, "Person")
+    yield
+      read.definitions shouldBe defs
+      all.map(_.label) shouldBe Vector("generation")
+      read.generationCounter shouldBe before.generationCounter + 1
+      other.generationCounter shouldBe before.generationCounter + 2

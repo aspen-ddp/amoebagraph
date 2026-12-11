@@ -100,7 +100,8 @@ users, unchanged; `DatabaseRoot.decode` treats it as optional, and absent and em
   stored entries.
 - **Hashing.** PBKDF2-HMAC-SHA256 from the JDK, 600 000 iterations, a random 16-byte salt per user and a 32-byte hash,
   compared in constant time (`MessageDigest.isEqual`). One hash takes about 0.3 s of CPU, so `putUser` and
-  `checkUser` hash on a daemon pool of their own (`UserStore`), never on the Aspen client's context.
+  `checkUser` hash on a fixed daemon pool of their own, one thread per processor (`UserStore`), never on the Aspen
+  client's context.
 - **Names and passwords.** A name is 1 to `min(256, propertyKeyLimit)` bytes of UTF-8 with no control characters,
   compared case-sensitively; within the key limit, the users tree's nodes split as the index trees' do. A password is
   1 to 1024 bytes of UTF-8, not normalised. `putUser` refuses others with `InvalidUser` before any I/O.
@@ -108,7 +109,8 @@ users, unchanged; `DatabaseRoot.decode` treats it as optional, and absent and em
   yields whether the user existed, `listUsers()` the sorted names, `users()` a `UserSnapshot` of every entry, whose
   `check(name, password)` hashes in memory with no I/O (what a server polls), and `checkUser(name, password)` reads
   one entry. A check is false for an absent user, a refused name or password, and a credential that cannot be
-  decoded or checked; it never throws. `users()` leaves out (with a warning) an entry that cannot be decoded.
+  decoded or checked; it never throws. `users()` leaves out, with a warning, an entry it cannot decode; `listUsers()`
+  still shows it, so an operator can remove it.
 - **Writes.** Each operation reads the root afresh. The first add is one Aspen transaction: it allocates the host
   already holding the entry and adds the root's `users` key, updating the root at its revision as read (the pin).
   Every later add is a pinned TKVL put (`prepareSetPinned`, checked on the key); a remove deletes the key under its

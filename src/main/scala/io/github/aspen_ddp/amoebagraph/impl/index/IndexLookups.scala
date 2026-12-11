@@ -46,7 +46,8 @@ object IndexLookups:
           if lower.isDefined && upper.isDefined && compare(lower.get, upper.get) >= 0 then Future.unit
           else
             // `TieredKeyValueList` logs a failing callback and goes on, so the first failure is kept here instead,
-            // ends the walk, and fails it
+            // ends the walk, and fails it. Aspen's `foreachInRange` has no `stopWhen`, so after a failure a bounded
+            // walk still reads the rest of its range, its entries skipped (`visit`); `foreachFrom` stops
             val failure = AtomicReference[Option[Throwable]](None)
             def visit(k: Key, bytes: Array[Byte]): Future[Unit] =
               if failure.get.isDefined then Future.unit
@@ -64,4 +65,5 @@ object IndexLookups:
                 case None => tree.foreachFrom(start, onEntry, stopWhen = () => failure.get.isDefined)
             .flatMap(_ => failure.get.fold(Future.unit)(Future.failed))
 
+  /** Unsigned lexicographic order, the `ByteArrayKeyOrdering` of the index trees */
   private def compare(a: Key, b: Key): Int = java.util.Arrays.compareUnsigned(a.bytes, b.bytes)

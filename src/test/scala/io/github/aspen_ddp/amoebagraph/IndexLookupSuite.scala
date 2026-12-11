@@ -1,7 +1,10 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
+import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady}
+
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees}
 
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -170,3 +173,64 @@ class IndexLookupSuite extends SystemTaskSuite:
     yield
       err.getMessage shouldBe "boom"
       seen.get shouldBe 1
+
+  atest("lookups across the nodes of an index tree yield exactly the expected ids, in order"):
+    given ExecutionContext = executionContext
+    // Values 0..59 three vertices each, 180 entries in nodes of 4 KiB
+    val entries = (0 until 60).flatMap: n =>
+      (0 until 3).map(i => (f"n$n%02d-$i", bytes(f"val$n%02d")))
+    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = 4 * 1024, propertyKeyLimit = 64, indexedValueLimit = 64)
+    def idsOf(ns: Range): Vector[String] = ns.toVector.flatMap(n => (0 until 3).map(i => f"n$n%02d-$i"))
+    for
+      db <- newDatabase(config = small)
+      _ <- commitAll(db, vertices("t", entries*))
+      _ <- declareReady(db, "t")
+      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      nodes <- IndexTrees.tree(client, d.host).flatMap(_.foldLeft(Vector.empty[Vector[Key]])((acc, contents) =>
+        acc :+ contents.keys.toVector.sortWith((a, b) =>
+          java.util.Arrays.compareUnsigned(a.bytes, b.bytes) < 0)))
+      // A node's first key opens the node; the value it holds is a node boundary
+      boundaries = nodes.drop(1).map: n =>
+        val k = n.head.bytes
+        ByteString.copyFrom(k, 0, k.indexOf(0.toByte))
+      all <- range(db, "t", None, None)
+      exacts <- Future.sequence((0 until 60).map(n => exact(db, "t", bytes(f"val$n%02d"))))
+      inclusive <- Future.sequence(boundaries.map(b =>
+        range(db, "t", Some(Bound(b, true)), Some(Bound(b, true)))))
+      lowerAtNode <- Future.sequence(boundaries.map(b => range(db, "t", Some(Bound(b, true)), None)))
+      upperAtNode <- Future.sequence(boundaries.map(b => range(db, "t", None, Some(Bound(b, false)))))
+    yield
+      nodes.size should be > 2
+      all shouldBe idsOf(0 until 60)
+      exacts.map(_.map(_.id.bytes.toStringUtf8)) shouldBe (0 until 60).map(n => idsOf(n to n))
+      def num(b: ByteString) = b.toStringUtf8.drop(3).toInt
+      inclusive.zip(boundaries).foreach((got, b) => got shouldBe idsOf(num(b) to num(b)))
+      lowerAtNode.zip(boundaries).foreach((got, b) => got shouldBe idsOf(num(b) until 60))
+      upperAtNode.zip(boundaries).foreach((got, b) => got shouldBe idsOf(0 until num(b)))
+      succeed
+
+  atest("lookups of a unique index across nodes: bounds equal to node minimums"):
+    given ExecutionContext = executionContext
+    val entries = (0 until 150).map(n => (f"u$n%03d", bytes(f"v$n%03d")))
+    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = 4 * 1024, propertyKeyLimit = 64, indexedValueLimit = 64)
+    def names(ns: Range): Vector[String] = ns.toVector.map(n => f"u$n%03d")
+    for
+      db <- newDatabase(config = small)
+      _ <- commitAll(db, vertices("t", entries*))
+      _ <- declareReady(db, "t", unique = true)
+      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      nodes <- IndexTrees.tree(client, d.host).flatMap(_.foldLeft(Vector.empty[Vector[Key]])((acc, contents) =>
+        acc :+ contents.keys.toVector))
+      // The minimum of each node after the first, as a value (a unique entry's key is its value)
+      minimums = nodes.drop(1).map(n => ByteString.copyFrom(n.map(_.bytes).minBy(_.toSeq.map(_ & 0xff))(
+        using Ordering.Implicits.seqOrdering[Seq, Int])))
+      lowers <- Future.sequence(minimums.map(m => range(db, "t", Some(Bound(m, true)), None)))
+      uppers <- Future.sequence(minimums.map(m => range(db, "t", None, Some(Bound(m, false)))))
+      exacts <- Future.sequence(minimums.map(m => exact(db, "t", m)))
+    yield
+      nodes.size should be > 2
+      def num(b: ByteString) = b.toStringUtf8.drop(1).toInt
+      lowers.zip(minimums).foreach((got, m) => got shouldBe names(num(m) until 150))
+      uppers.zip(minimums).foreach((got, m) => got shouldBe names(0 until num(m)))
+      exacts.zip(minimums).foreach((got, m) => got.map(_.id.bytes.toStringUtf8) shouldBe names(num(m) to num(m)))
+      succeed

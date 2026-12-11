@@ -183,7 +183,7 @@ class LabelDeletionSuite extends GraphTestSuite:
     for
       // Long ids in small nodes, so the label's 60 entries take several tier-0 nodes
       db <- newDatabase(config = _.copy(propertyKeyLimit = 256, indexedValueLimit = 8,
-        indexTreeNodeSize = Limits.indexNodeFloor(2 * 8 + 2 + 256)))
+        indexTreeNodeSize = Limits.requiredIndexNodeFloor(8, 256)))
       _ <- commit(db)(tx => (0 until 60).foreach(n => tx.addVertex(id(f"$n%03d" + "x" * 200), "big")))
       state <- stateOf(db, "big")
       tier0 <- {

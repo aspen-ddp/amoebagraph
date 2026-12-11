@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebagraph
 
+import io.github.aspen_ddp.amoebagraph.impl.Limits
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.impl.IndexKind
 import io.github.aspen_ddp.aspen.client.InvalidObject
@@ -14,7 +15,7 @@ import scala.util.chaining.*
   */
 class WalkSuite extends GraphTestSuite:
 
-  private def smallIndexNodes(c: DatabaseConfig): DatabaseConfig = c.copy(indexTreeNodeSize = 1024, propertyKeyLimit = 64, indexedValueLimit = 8)
+  private def smallIndexNodes(c: DatabaseConfig): DatabaseConfig = c.copy(indexTreeNodeSize = Limits.requiredIndexNodeFloor(8, 64), propertyKeyLimit = 64, indexedValueLimit = 8)
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
 

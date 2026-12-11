@@ -355,8 +355,9 @@ already does that. So the tombstone sweep, the queue and `Recognition` leave ind
 `Limits.from` requires it to be at most `embeddedValueLimit`, so a value stored in its own object is never indexed and
 no commit reads a large value's object to remove an entry; and it requires the index node size to be at least
 `indexNodeFloor` of the largest non-unique key, `2 * indexedValueLimit + 2 + propertyKeyLimit` bytes (a value whose
-every byte is escaped, the terminator, the longest id). The defaults fit 128 KiB nodes; values much over 1 KiB need a
-smaller key limit or larger nodes.
+every byte is escaped, the terminator, the longest id), holding the largest edge index entry (three ids of up to
+`propertyKeyLimit` bytes, two pointers and a token; `Limits.requiredIndexNodeFloor`). The defaults fit the 256 KiB
+default nodes; values much over 1 KiB need a smaller key limit or larger nodes.
 
 A commit that gives an indexed property of a `Building` or `Ready` index a larger value, by setting it or by adding a
 vertex with it, fails `IndexedValueTooLarge`: an index never leaves a value out or hashes it, and no retry fixes this.

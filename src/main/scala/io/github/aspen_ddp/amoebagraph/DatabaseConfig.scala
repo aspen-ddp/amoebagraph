@@ -11,7 +11,7 @@ final case class DatabaseConfig(
     vertexEmbeddedPropertiesLimit: Int = 128 * 1024,
     edgeEmbeddedPropertiesLimit: Int = 32 * 1024,
     propertyTreeNodeSize: Int = 256 * 1024,
-    indexTreeNodeSize: Int = 128 * 1024,
+    indexTreeNodeSize: Int = 256 * 1024,
     propertyKeyLimit: Int = 16 * 1024,
     embeddedValueLimit: Int = 64 * 1024,
     absoluteValueLimit: Int = 10 * 1024 * 1024,

@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, IndexWalks, ObjectReads, ReadEdge}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, IndexWalks, ObjectReads, ReadEdge}
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.client.InvalidObject
@@ -565,7 +565,7 @@ class OverflowSuite extends GraphTestSuite:
   atest("a label walk over a label tree of many nodes yields each edge once, reading the list once per tree node"):
     given ExecutionContext = executionContext
     for
-      (found, knows, labelNodes, nodeReads, listNodes) <- knowsWalk(c => smallLimits(c).copy(indexTreeNodeSize = 1024, propertyKeyLimit = 64, indexedValueLimit = 8))
+      (found, knows, labelNodes, nodeReads, listNodes) <- knowsWalk(c => smallLimits(c).copy(indexTreeNodeSize = Limits.requiredIndexNodeFloor(8, 64), propertyKeyLimit = 64, indexedValueLimit = 8))
     yield
       labelNodes should be > 1
       nodeReads should be <= (labelNodes * listNodes)

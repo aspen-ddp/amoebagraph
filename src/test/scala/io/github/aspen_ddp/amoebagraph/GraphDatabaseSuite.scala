@@ -138,10 +138,10 @@ class GraphDatabaseSuite extends GraphTestSuite:
     for
       // The floor of the largest index key, which holds the largest ids and labels too
       db <- newDatabase(config = _.copy(propertyKeyLimit = 1024,
-        indexTreeNodeSize = Limits.indexNodeFloor(2 * 256 + 2 + 1024)))
+        indexTreeNodeSize = Limits.requiredIndexNodeFloor(256, 1024)))
       found <- maxSizeVertices(db, 6, 1024)
     yield
-      db.limits.indexNodeSize should be(Limits.indexNodeFloor(2 * 256 + 2 + 1024))
+      db.limits.indexNodeSize should be(Limits.requiredIndexNodeFloor(256, 1024))
       found.flatten should have size 6
 
   /** The stored size of each tier-0 node of the tree rooted in `host`, leftmost first */
@@ -164,7 +164,7 @@ class GraphDatabaseSuite extends GraphTestSuite:
 
   atest("a transaction putting more than a node of new entries under a new label builds its tree of nodes that fit"):
     given ExecutionContext = executionContext
-    val ids = (0 until 10).map(i => GraphId(ByteString.copyFrom(Array.fill[Byte](16 * 1024)(('a' + i).toByte))))
+    val ids = (0 until 20).map(i => GraphId(ByteString.copyFrom(Array.fill[Byte](16 * 1024)(('a' + i).toByte))))
     for
       db <- newDatabase()
       tx = db.newTransaction()

@@ -182,7 +182,7 @@ class TombstoneSweepSuite extends GraphTestSuite:
     // Long ids in small nodes, so the vertex index spans several nodes
     val ids = (0 until 60).map(i => GraphId(ByteString.copyFromUtf8(f"$i%03d" + "x" * 200))).toVector
     for
-      db <- newDatabase(config = _.copy(indexedValueLimit = 8, indexTreeNodeSize = Limits.indexNodeFloor(2 * 8 + 2 + 256)))
+      db <- newDatabase(config = _.copy(indexedValueLimit = 8, indexTreeNodeSize = Limits.requiredIndexNodeFloor(8, 256)))
       _ <- commit(db)(tx => ids.foreach(tx.addVertex(_, "person")))
       nodes <- tierZeroNodes(db)
       _ <- commit(db)(tx => ids.foreach(tx.removeVertex))

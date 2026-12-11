@@ -18,13 +18,13 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
   test("defaults with unlimited allocators"):
     val l = Limits.from(cfg, None, None).toOption.get
     l.objectLimit shouldBe 10 * 1024 * 1024
-    l.indexNodeSize shouldBe 128 * 1024
+    l.indexNodeSize shouldBe 256 * 1024
 
   test("allocator maxObjectSize below 10 MiB takes precedence"):
     Limits.from(cfg, Some(4 * 1024 * 1024), None).toOption.get.objectLimit shouldBe 4 * 1024 * 1024
 
   test("index node size is capped by the index allocator's KV node limit"):
-    Limits.from(cfg, None, Some(120 * 1024)).toOption.get.indexNodeSize shouldBe 120 * 1024
+    Limits.from(cfg, None, Some(240 * 1024)).toOption.get.indexNodeSize shouldBe 240 * 1024
 
   test("absolute value limit is capped at the object limit"):
     Limits.from(cfg, Some(1024 * 1024), None).toOption.get.config.absoluteValueLimit shouldBe 1024 * 1024
@@ -40,7 +40,7 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
       "propertyKeyLimit")
     // The index allocator's limit lowers the node size the floor applies to
     Limits.from(cfg, None, Some(64 * 1024)).isLeft shouldBe true
-    val floor = Limits.indexNodeFloor(2 * 256 + 2 + 1024)
+    val floor = Limits.requiredIndexNodeFloor(256, 1024)
     floor should be > 4 * 1024
     Limits.from(cfg.copy(propertyKeyLimit = 1024, indexTreeNodeSize = floor), None, None).isRight shouldBe true
     Limits.from(cfg.copy(propertyKeyLimit = 1024, indexTreeNodeSize = floor - 1), None, None).isLeft shouldBe true
@@ -69,7 +69,7 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
   test("an index node size below the floor for the largest index key is refused, naming indexedValueLimit"):
     val keyLimit = 4 * 1024
     val tree = cfg.copy(propertyKeyLimit = keyLimit, indexedValueLimit = 1024, embeddedValueLimit = 2048)
-    val floor = Limits.indexNodeFloor(2 * 1024 + 2 + keyLimit)
+    val floor = Limits.requiredIndexNodeFloor(1024, keyLimit)
     Limits.from(tree.copy(indexTreeNodeSize = floor), None, None).isRight shouldBe true
     // Above the floor for the ids alone, which the old check accepted
     floor should be > Limits.indexNodeFloor(keyLimit)
@@ -90,8 +90,8 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
     DatabaseConfig.decode(bytes).maxTransactionBytes shouldBe 24 * 1024 * 1024
 
   test("a budget below two objects and four index nodes is refused"):
-    val floor = Limits.minTransactionBytes(4 * 1024 * 1024, 128 * 1024)
-    floor shouldBe 2L * 4 * 1024 * 1024 + 4L * 128 * 1024
+    val floor = Limits.minTransactionBytes(4 * 1024 * 1024, 256 * 1024)
+    floor shouldBe 2L * 4 * 1024 * 1024 + 4L * 256 * 1024
     Limits.from(cfg.copy(maxTransactionBytes = (floor - 1).toInt), Some(4 * 1024 * 1024), None)
       .left.toOption.get.shouldBe(a[InvalidConfig])
     Limits.from(cfg.copy(maxTransactionBytes = floor.toInt), Some(4 * 1024 * 1024), None).isRight shouldBe true

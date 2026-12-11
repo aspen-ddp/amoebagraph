@@ -96,21 +96,26 @@ class NodeFloorSuite extends AnyFunSuite with Matchers:
       val tail = Option.when(random.nextBoolean())(1 + random.nextInt(keyLimit))
       fillKeyValue(floor, minimum, tail, Iterator.continually(1 + random.nextInt(keyLimit)))
 
-  test("the default index node size holds splits of the largest edge entry under the largest non-unique key"):
-    val defaults = io.github.aspen_ddp.amoebagraph.DatabaseConfig(
-      io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId(pool), io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId(pool))
-    // Two 255-byte ids, two pointers of the allowance's size and a token
-    def id = ByteString.copyFrom(Array.fill[Byte](255)(5))
-    def pointer = DataObjectPointer(ObjectId(UUID.randomUUID()), pool, Array.fill[Byte](Limits.PointerAllowance - 33)(1))
-    val entry = RecordCodec.encode(EdgeIndexEntry(GraphId(id), GraphId(id), pointer, GraphId(id), pointer, UUID.randomUUID()))
-    val keyLimit = 2 * defaults.indexedValueLimit + 2 + defaults.propertyKeyLimit
-    val value = Value(entry)
-    for
-      minimum <- lengths(keyLimit)
-      tail <- None +: lengths(keyLimit).filter(_ > 0).map(Some(_))
-    do
-      withClue(s"minimum $minimum, link $tail: "):
-        fillKeyValue(defaults.indexTreeNodeSize, minimum, tail, Iterator.continually(keyLimit), value)
+  for (indexedLimit, idLimit) <- Seq((8, 64), (256, 255), (256, 1024), (1024, 4 * 1024), (256, 16 * 1024)) do
+    test(s"index nodes at the floor a config requires split every full node of the largest edge entries, " +
+      s"values of $indexedLimit and ids of $idLimit bytes"):
+      def id = GraphId(ByteString.copyFrom(Array.fill[Byte](idLimit)(5)))
+      def pointer = DataObjectPointer(ObjectId(UUID.randomUUID()), pool, Array[Byte](1, 2, 3, 4))
+      val value = Value(RecordCodec.encode(EdgeIndexEntry(id, id, pointer, id, pointer, UUID.randomUUID())))
+      value.bytes.length should be <= Limits.edgeIndexValueAllowance(idLimit)
+      val keyLimit = 2 * indexedLimit + 2 + idLimit
+      val floor = Limits.requiredIndexNodeFloor(indexedLimit, idLimit)
+      for
+        minimum <- lengths(keyLimit)
+        tail <- None +: lengths(keyLimit).filter(_ > 0).map(Some(_))
+      do
+        withClue(s"minimum $minimum, link $tail: "):
+          fillKeyValue(floor, minimum, tail, Iterator.continually(keyLimit), value)
+      val random = Random(11)
+      for _ <- 1 to 100 do
+        val minimum = random.nextInt(keyLimit + 1)
+        val tail = Option.when(random.nextBoolean())(1 + random.nextInt(keyLimit))
+        fillKeyValue(floor, minimum, tail, Iterator.continually(1 + random.nextInt(keyLimit)), value)
 
   /** Fills a property tree node with entries of the largest key and value until one needs a split, which must be
     * planned; then relinks the full node to a link of the largest key, which must be planned too

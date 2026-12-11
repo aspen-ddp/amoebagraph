@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebagraph
 
+import io.github.aspen_ddp.amoebagraph.impl.Limits
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady, IndexedValueTooLarge}
@@ -181,7 +182,7 @@ class IndexLookupSuite extends SystemTaskSuite:
     // Values 0..59 three vertices each, 180 entries in nodes of 4 KiB
     val entries = (0 until 60).flatMap: n =>
       (0 until 3).map(i => (f"n$n%02d-$i", bytes(f"val$n%02d")))
-    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = 4 * 1024, propertyKeyLimit = 64, indexedValueLimit = 64)
+    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = Limits.requiredIndexNodeFloor(64, 64), propertyKeyLimit = 64, indexedValueLimit = 64)
     def idsOf(ns: Range): Vector[String] = ns.toVector.flatMap(n => (0 until 3).map(i => f"n$n%02d-$i"))
     for
       db <- newDatabase(config = small)
@@ -214,7 +215,7 @@ class IndexLookupSuite extends SystemTaskSuite:
   atest("lookups of a unique index across nodes: bounds equal to node minimums"):
     given ExecutionContext = executionContext
     val entries = (0 until 150).map(n => (f"u$n%03d", bytes(f"v$n%03d")))
-    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = 4 * 1024, propertyKeyLimit = 64, indexedValueLimit = 64)
+    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = Limits.requiredIndexNodeFloor(64, 64), propertyKeyLimit = 64, indexedValueLimit = 64)
     def names(ns: Range): Vector[String] = ns.toVector.map(n => f"u$n%03d")
     for
       db <- newDatabase(config = small)
@@ -445,7 +446,7 @@ class IndexLookupSuite extends SystemTaskSuite:
   atest("a lookup whose index is dropped and its tree deleted during the walk fails IndexNotFound"):
     given ExecutionContext = executionContext
     val entries = (0 until 180).map(n => (f"n$n%03d", bytes(f"val$n%03d")))
-    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = 4 * 1024, propertyKeyLimit = 64, indexedValueLimit = 64)
+    def small(c: DatabaseConfig) = c.copy(indexTreeNodeSize = Limits.requiredIndexNodeFloor(64, 64), propertyKeyLimit = 64, indexedValueLimit = 64)
     for
       db <- newDatabase(config = small)
       _ <- commitAll(db, vertices("t", entries*))

@@ -36,6 +36,21 @@ object Limits:
   /** The protobuf framing of a property tree entry's `StoredValue` around its bytes or its large value's pointer */
   val StoredValueFraming: Int = 16
 
+  /** The largest value of an edge index entry (`EdgeIndexEntry`, of unique and non-unique edge indexes alike) when ids
+    * are up to `idLimit` bytes (`propertyKeyLimit`): three ids and two pointers, each with a tag and a length, and
+    * the 16-byte token with its tag and length
+    */
+  def edgeIndexValueAllowance(idLimit: Int): Int =
+    3 * (1 + prefixed(idLimit)) + 2 * (1 + prefixed(PointerAllowance)) + 2 + 16
+
+  /** The index node floor a configuration needs: that of the largest non-unique index key, an escaped value (each byte
+    * may double), the terminator and an id, holding the largest value of any index entry, a vertex's or an edge's.
+    * It exceeds the floor of the largest id or label, so it covers label trees and the id indexes too
+    */
+  def requiredIndexNodeFloor(indexedValueLimit: Int, propertyKeyLimit: Int): Int =
+    indexNodeFloor(2 * indexedValueLimit + 2 + propertyKeyLimit,
+      math.max(IndexValueAllowance, edgeIndexValueAllowance(propertyKeyLimit)))
+
   private def varint(n: Int): Int = Varint.getUnsignedIntEncodingLength(n)
 
   /** `n` bytes with their length prefix */
@@ -59,10 +74,10 @@ object Limits:
     * the first or last, lies in an interval at least `pair` long, which holds when
     * `floor >= 2 pair + left + right - held`. This covers pairs of every size, not only the largest.
     */
-  def indexNodeFloor(keyLimit: Int): Int =
+  def indexNodeFloor(keyLimit: Int, valueAllowance: Int = IndexValueAllowance): Int =
     val key = prefixed(keyLimit)
     val link = prefixed(key + PointerAllowance)
-    val pair = PairOverhead + key + prefixed(IndexValueAllowance)
+    val pair = PairOverhead + key + prefixed(valueAllowance)
     val left = 1 + key + key + link + CountAllowance
     val right = 1 + key + link + CountAllowance
     // A mask byte, an empty minimum (always counted) and a count of one
@@ -91,7 +106,8 @@ object Limits:
   /** Refuses with `InvalidConfig` a limit that is not positive, a size that does not fit the node allocator's
     * objects, an `indexedValueLimit` over `embeddedValueLimit`, an index node size (`indexNodeSize`, after the index
     * allocator's cap) below `indexNodeFloor` of `propertyKeyLimit` (or of the largest non-unique index key,
-    * `2 * indexedValueLimit + 2 + propertyKeyLimit`), and a property tree node size below `propertyNodeFloor` of
+    * `2 * indexedValueLimit + 2 + propertyKeyLimit`, holding the largest edge index entry,
+    * `edgeIndexValueAllowance`), and a property tree node size below `propertyNodeFloor` of
     * `propertyKeyLimit` and
     * `embeddedValueLimit`. The floors follow Aspen's node encodings, with allowances (`PointerAllowance`,
     * `IndexValueAllowance`, `StoredValueFraming`) for the pointers and protobuf framing they cannot know exactly.
@@ -131,9 +147,7 @@ object Limits:
             Left(InvalidConfig(s"$name of $v bytes exceeds the node allocator's object limit of $objectLimit bytes"))
           case None =>
             val indexNodeSize = NodeAllocator.fittingNodeSize(config.indexTreeNodeSize, indexKvNodeLimit)
-            // The largest non-unique index key: an escaped value (each byte may double), the terminator, an id. It
-            // exceeds the largest id or label, so the floor for it covers label trees and the id indexes too
-            val indexKeyFloor = indexNodeFloor(2 * config.indexedValueLimit + 2 + config.propertyKeyLimit)
+            val indexKeyFloor = requiredIndexNodeFloor(config.indexedValueLimit, config.propertyKeyLimit)
             val treeFloor = propertyNodeFloor(config.propertyKeyLimit, config.embeddedValueLimit)
             if config.indexedValueLimit > config.embeddedValueLimit then
               Left(InvalidConfig(s"indexedValueLimit of ${config.indexedValueLimit} bytes exceeds " +
@@ -141,7 +155,7 @@ object Limits:
             else if indexNodeSize < indexKeyFloor then
               Left(InvalidConfig(s"indexedValueLimit of ${config.indexedValueLimit} bytes and propertyKeyLimit of " +
                 s"${config.propertyKeyLimit} bytes need index and label tree nodes of at least $indexKeyFloor " +
-                s"bytes to split, not $indexNodeSize"))
+                s"bytes (the largest edge index entry included) to split, not $indexNodeSize"))
             else if config.propertyTreeNodeSize < treeFloor then
               Left(InvalidConfig(s"propertyTreeNodeSize of ${config.propertyTreeNodeSize} bytes is below the " +
                 s"$treeFloor bytes a property of the largest key (propertyKeyLimit, ${config.propertyKeyLimit} bytes) " +

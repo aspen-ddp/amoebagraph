@@ -207,6 +207,39 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
   def foreachEdgeWithLabel(label: String)(fn: Edge => Future[Unit]): Future[Unit] =
     walkEdges(db.foreachEdgeWithLabel(label), _ == label)(fn)
 
+  /** As `GraphDatabase.foreachVertexLabel`, with the labels of the vertices the transaction creates merged in. Records
+    * nothing in the read set
+    */
+  def foreachVertexLabel(fn: String => Future[Unit]): Future[Unit] =
+    expanded.flatMap: expansion =>
+      val own = expansion.ops.flatMap(op => op.vertexIds.map(_ -> op)).groupMap(_._1)(_._2)
+      val created = own.toVector.flatMap: (id, ops) =>
+        vertexWalkChange(id, expansion.existingVertices.contains(id), ops).toOption.flatMap(_.created).map(_.label)
+      mergingLabels(db.foreachVertexLabel, created, fn)
+
+  /** As `GraphDatabase.foreachEdgeLabel`, with the labels of the edges the transaction creates merged in. Records
+    * nothing in the read set
+    */
+  def foreachEdgeLabel(fn: String => Future[Unit]): Future[Unit] =
+    expanded.flatMap: expansion =>
+      val own = expansion.ops.flatMap(op => op.edgeId.map(_ -> op)).groupMap(_._1)(_._2)
+      val created = own.toVector.flatMap: (id, ops) =>
+        edgeWalkChange(id, expansion.existingEdges.contains(id), ops).toOption.flatMap(_.created).map(_.label)
+      mergingLabels(db.foreachEdgeLabel, created, fn)
+
+  /** Runs `fn` on each label of the committed listing and of `own`, each once, in unsigned UTF-8 byte order */
+  private def mergingLabels(committed: (String => Future[Unit]) => Future[Unit], own: Vector[String],
+                            fn: String => Future[Unit]): Future[Unit] =
+    def compare(a: String, b: String): Int =
+      java.util.Arrays.compareUnsigned(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8))
+    // Read and written by one step at a time: `committed` runs `fn` on one label at a time
+    var pending = own.distinct.sortWith(compare(_, _) < 0)
+    def runBefore(bound: Option[String]): Future[Unit] =
+      val (due, rest) = pending.span(p => bound.forall(compare(p, _) < 0))
+      pending = bound.fold(rest)(b => rest.filterNot(compare(_, b) == 0))
+      due.foldLeft(Future.unit)((acc, l) => acc.flatMap(_ => fn(l)))
+    committed(l => runBefore(Some(l)).flatMap(_ => fn(l))).flatMap(_ => runBefore(None))
+
   /** As `GraphDatabase.foreachVertexWithValue`, with the transaction's own writes merged in (`vertexLookup`) */
   def foreachVertexWithValue(label: String, key: String, value: ByteString)(fn: Vertex => Future[Unit]): Future[Unit] =
     vertexLookup(label, key, Some(Bound(value, true)), Some(Bound(value, true)))(fn)
@@ -311,19 +344,25 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
                           (fn: Vertex => Future[Unit]): Future[Unit] =
     expanded.flatMap: expansion =>
       val own = expansion.ops.flatMap(op => op.vertexIds.map(_ -> op)).groupMap(_._1)(_._2)
-      walkApplying(committed, _.id, _.label, wanted, own, expansion.existingVertices, fn): (id, existed, ops) =>
-        VertexChange(id, existed, ops) match
-          case Left(e: VertexNotFound) if e.id == id => Right(WalkChange(None, removes = true))
-          case other => other.map(c => WalkChange(c.created.map(Vertex(id, _)), c.removesExisting))
+      walkApplying(committed, _.id, _.label, wanted, own, expansion.existingVertices, fn)(vertexWalkChange)
+
+  private def vertexWalkChange(id: GraphId, existed: Boolean, ops: Vector[Operation])
+      : Either[Exception, WalkChange[Vertex]] =
+    VertexChange(id, existed, ops) match
+      case Left(e: VertexNotFound) if e.id == id => Right(WalkChange(None, removes = true))
+      case other => other.map(c => WalkChange(c.created.map(Vertex(id, _)), c.removesExisting))
 
   private def walkEdges(committed: (Edge => Future[Unit]) => Future[Unit], wanted: String => Boolean)
                        (fn: Edge => Future[Unit]): Future[Unit] =
     expanded.flatMap: expansion =>
       val own = expansion.ops.flatMap(op => op.edgeId.map(_ -> op)).groupMap(_._1)(_._2)
-      walkApplying(committed, _.id, _.label, wanted, own, expansion.existingEdges, fn): (id, existed, ops) =>
-        EdgeChange(id, existed, ops) match
-          case Left(e: EdgeNotFound) if e.id == id => Right(WalkChange(None, removes = true))
-          case other => other.map(c => WalkChange(c.created, c.removesExisting))
+      walkApplying(committed, _.id, _.label, wanted, own, expansion.existingEdges, fn)(edgeWalkChange)
+
+  private def edgeWalkChange(id: GraphId, existed: Boolean, ops: Vector[Operation])
+      : Either[Exception, WalkChange[Edge]] =
+    EdgeChange(id, existed, ops) match
+      case Left(e: EdgeNotFound) if e.id == id => Right(WalkChange(None, removes = true))
+      case other => other.map(c => WalkChange(c.created, c.removesExisting))
 
   /** What a transaction's operations do to a walked element: the element they create, if any, and whether they remove
     * the element as committed

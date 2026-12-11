@@ -109,6 +109,12 @@ class GraphDatabase(val client: AspenClient,
   def foreachEdgeWithLabel(label: String)(fn: Edge => Future[Unit]): Future[Unit] =
     walks.edgesWithLabel(label)(re => fn(re.edge))
 
+  def foreachVertexLabel(fn: String => Future[Unit]): Future[Unit] =
+    walks.labels(IndexKind.VertexLabel)(fn)
+
+  def foreachEdgeLabel(fn: String => Future[Unit]): Future[Unit] =
+    walks.labels(IndexKind.EdgeLabel)(fn)
+
   /** Sweeps the vertex and edge indexes once, deleting every tombstone at least `minAge` old, by `now` (millis), that
     * no removal in progress holds, `batchSize` at a time with `batchPause` between batches; then the vertex and edge
     * label indexes, deleting each label whose tree is empty with its host and index entry, one label per transaction

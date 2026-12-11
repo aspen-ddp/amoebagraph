@@ -6,6 +6,7 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyValueListNode, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectId, Value}
 
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Failure
@@ -78,6 +79,13 @@ class IndexWalks(client: AspenClient, indexes: Indexes, reads: ObjectReads):
           group :+= (ObjectReads.keyId(key), ObjectReads.labelEntry(value).pointer)
           read,
         atEnd = () => readGroup())
+
+  /** Every label the label index of `kind` (`VertexLabel` or `EdgeLabel`) holds, once, in unsigned UTF-8 byte order. A
+    * label whose tree is empty and not yet swept is listed
+    */
+  def labels(kind: IndexKind)(fn: String => Future[Unit]): Future[Unit] =
+    walk(indexes.tree(kind)): (_, key, _) =>
+      fn(String(key.bytes, StandardCharsets.UTF_8))
 
   private def vertexAt(ptr: DataObjectPointer, fn: ReadVertex => Future[Unit]): Future[Unit] =
     unlessRemoved(reads.readVertex(ptr).map(Some(_))).flatMap(_.fold(Future.unit)(fn))

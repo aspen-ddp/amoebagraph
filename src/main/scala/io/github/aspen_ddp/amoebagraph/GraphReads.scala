@@ -54,3 +54,12 @@ trait GraphReads:
 
   /** Runs `fn` on every edge with the label */
   def foreachEdgeWithLabel(label: String)(fn: Edge => Future[Unit]): Future[Unit]
+
+  /** Runs `fn` on each vertex label once, in unsigned UTF-8 byte order, one label at a time. A label whose tree is
+    * empty and not yet swept may be listed. In a transaction, also each label of a vertex the transaction creates.
+    * Records nothing in the read set
+    */
+  def foreachVertexLabel(fn: String => Future[Unit]): Future[Unit]
+
+  /** As `foreachVertexLabel`, for edge labels */
+  def foreachEdgeLabel(fn: String => Future[Unit]): Future[Unit]

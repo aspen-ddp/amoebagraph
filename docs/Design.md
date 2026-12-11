@@ -86,6 +86,12 @@ of every id it wants: a vertex holding many of the label's edges is read once pe
 rather than once per edge. A node deleted under a walk's read is read again from its vertex, and no edge is yielded
 twice. Walks are not isolated: a change committed during a walk may or may not be seen.
 
+`foreachVertexLabel` and `foreachEdgeLabel` list the labels, each once, in unsigned UTF-8 byte order (the order of the
+label index's keys), one label at a time. They walk the label index, so a label whose tree is empty and not yet swept
+may be listed. In a transaction the listing also holds each label of a vertex (edge) the transaction creates that the
+committed listing lacks, merged in order. They record nothing in the read set: a transaction that commits after another
+adds a new label does not conflict.
+
 ### The removal register
 
 One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk

@@ -245,3 +245,47 @@ class WalkSuite extends GraphTestSuite:
       calls.get shouldBe 1
       labelErr shouldBe theSameInstanceAs(thrown)
       labelCalls.get shouldBe 1
+
+  atest("label listings yield each vertex label and each edge label once, in order"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      dbVertex <- collect[String](db.foreachVertexLabel)
+      dbEdge <- collect[String](db.foreachEdgeLabel)
+      tx = db.newTransaction()
+      txVertex <- collect[String](tx.foreachVertexLabel)
+      txEdge <- collect[String](tx.foreachEdgeLabel)
+    yield
+      dbVertex should be(Vector("a", "b", "c"))
+      dbEdge should be(Vector("x", "y"))
+      txVertex should be(Vector("a", "b", "c"))
+      txEdge should be(Vector("x", "y"))
+
+  atest("a transaction's label listing adds the labels of the vertices and edges it creates"):
+    given ExecutionContext = executionContext
+    for
+      db <- populated()
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("new"), "aa")
+      _ = tx.addEdge(id("new-edge"), "z", v(0), v(1))
+      txVertex <- collect[String](tx.foreachVertexLabel)
+      txEdge <- collect[String](tx.foreachEdgeLabel)
+      dbVertex <- collect[String](db.foreachVertexLabel)
+      dbEdge <- collect[String](db.foreachEdgeLabel)
+      _ <- commit(db)(_.addVertex(id("other"), "d"))
+      _ <- tx.commit()
+    yield
+      txVertex should be(Vector("a", "aa", "b", "c"))
+      txEdge should be(Vector("x", "y", "z"))
+      dbVertex should be(Vector("a", "b", "c"))
+      dbEdge should be(Vector("x", "y"))
+
+  atest("a label listing of a new database is empty"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      vertexLabels <- collect[String](db.foreachVertexLabel)
+      edgeLabels <- collect[String](db.foreachEdgeLabel)
+    yield
+      vertexLabels should be(empty)
+      edgeLabels should be(empty)

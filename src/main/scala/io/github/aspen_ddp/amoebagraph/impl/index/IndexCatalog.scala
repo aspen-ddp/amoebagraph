@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
-import io.github.aspen_ddp.amoebagraph.IndexState
+import io.github.aspen_ddp.amoebagraph.{IndexState, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.amoebagraph.impl.records.RecordCodec
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -23,8 +23,8 @@ final case class IndexDefinition(propertyKey: String, unique: Boolean, uuid: UUI
 /** A label's definitions as read, with the catalog key's revision (None: the key was absent), and the catalog's
   * generation key as read in the same object read: its revision, and its counter, which a write advances
   */
-final case class LabelIndexes(label: String, definitions: Vector[IndexDefinition], revision: Option[ObjectRevision],
-                              generation: ObjectRevision, generationCounter: Long):
+final case class LabelIndexes(element: IndexedElement, label: String, definitions: Vector[IndexDefinition],
+                              revision: Option[ObjectRevision], generation: ObjectRevision, generationCounter: Long):
   /** Definitions commits maintain: Building or Ready */
   def maintained: Vector[IndexDefinition] =
     definitions.filter(_.state match
@@ -34,7 +34,8 @@ final case class LabelIndexes(label: String, definitions: Vector[IndexDefinition
   def find(propertyKey: String): Option[IndexDefinition] = definitions.find(_.propertyKey == propertyKey)
 
 /** The index catalog: one KeyValue object, named by the database root, with a key per label whose value holds the
-  * label's index definitions (`labelKey`). A label's definitions change as one
+  * label's index definitions (`labelKey`), in a namespace per kind of element: vertex labels and edge labels of one
+  * name are unrelated. A label's definitions change as one
   * key, so a transaction that guards the key at its revision sees them as they were read.
   *
   * The catalog also holds a `generation` key, an 8-byte counter created with the catalog. Every write of a label's
@@ -46,28 +47,34 @@ object IndexCatalog:
   /** The most indexes a label may have */
   val MaxIndexesPerLabel: Int = 64
 
-  /** The key of the catalog's generation counter. Label keys start with 0x01, so no label can share it */
+  /** The key of the catalog's generation counter. Label keys start with 0x01 or 0x02, so no label can share it */
   val GenerationKey: Key = Key(Array[Byte](0x00))
 
-  /** A label's key: 0x01, then the label's UTF-8 bytes */
-  def labelKey(label: String): Key =
-    Key(0x01.toByte +: label.getBytes(StandardCharsets.UTF_8))
+  private def prefix(element: IndexedElement): Byte = element match
+    case IndexedElement.Vertex => 0x01
+    case IndexedElement.Edge => 0x02
+
+  /** A label's key: 0x01 for a vertex label, 0x02 for an edge label, then the label's UTF-8 bytes */
+  def labelKey(element: IndexedElement, label: String): Key =
+    Key(prefix(element) +: label.getBytes(StandardCharsets.UTF_8))
 
   /** The generation counter's value */
   def generationValue(counter: Long): Value = Value(ByteBuffer.allocate(8).putLong(counter).array())
 
-  def read(client: AspenClient, catalog: KeyValueObjectPointer, label: String): Future[LabelIndexes] =
+  def read(client: AspenClient, catalog: KeyValueObjectPointer, element: IndexedElement,
+           label: String): Future[LabelIndexes] =
     given ExecutionContext = client.clientContext
-    client.read(catalog).map(kvos => labelIndexes(label, kvos.contents.get(labelKey(label)), generation(kvos)))
+    client.read(catalog).map(kvos =>
+      labelIndexes(element, label, kvos.contents.get(labelKey(element, label)), generation(kvos)))
 
   /** As `read`, with the bytes the catalog's other keys take (`pairSize`), the generation key included */
-  def readWithOthers(client: AspenClient, catalog: KeyValueObjectPointer,
+  def readWithOthers(client: AspenClient, catalog: KeyValueObjectPointer, element: IndexedElement,
                      label: String): Future[(LabelIndexes, Int)] =
     given ExecutionContext = client.clientContext
-    val key = labelKey(label)
+    val key = labelKey(element, label)
     client.read(catalog).map: kvos =>
       val others = kvos.contents.iterator.filter(_._1 != key).map((k, vs) => pairSize(k, vs.value.bytes)).sum
-      (labelIndexes(label, kvos.contents.get(key), generation(kvos)), others)
+      (labelIndexes(element, label, kvos.contents.get(key), generation(kvos)), others)
 
   /** The bytes one key of the catalog takes in the object: the key, its value, and what Aspen keeps with each pair
     * (`Limits.PairOverhead`)
@@ -75,28 +82,31 @@ object IndexCatalog:
   def pairSize(key: Key, value: Array[Byte]): Int = key.bytes.length + value.length + Limits.PairOverhead
 
   /** The bytes the label's key takes holding `definitions` */
-  def labelSize(label: String, definitions: Vector[IndexDefinition]): Int =
-    pairSize(labelKey(label), RecordCodec.encodeDefinitions(definitions))
+  def labelSize(element: IndexedElement, label: String, definitions: Vector[IndexDefinition]): Int =
+    pairSize(labelKey(element, label), RecordCodec.encodeDefinitions(definitions))
 
+  /** Every label of both namespaces, vertex labels first, each sorted by label */
   def readAll(client: AspenClient, catalog: KeyValueObjectPointer): Future[Vector[LabelIndexes]] =
     given ExecutionContext = client.clientContext
     client.read(catalog).map: kvos =>
       val gen = generation(kvos)
-      kvos.contents.toVector.filter(_._1.bytes.headOption.contains(0x01.toByte))
-        .map: (key, vs) =>
-          labelIndexes(String(key.bytes, 1, key.bytes.length - 1, StandardCharsets.UTF_8), Some(vs), gen)
-        .sortBy(_.label)
+      IndexedElement.values.toVector.flatMap: element =>
+        kvos.contents.toVector.filter(_._1.bytes.headOption.contains(prefix(element)))
+          .map: (key, vs) =>
+            labelIndexes(element, String(key.bytes, 1, key.bytes.length - 1, StandardCharsets.UTF_8), Some(vs), gen)
+          .sortBy(_.label)
 
   private def generation(kvos: KeyValueObjectState): ValueState =
     kvos.contents.getOrElse(GenerationKey,
       throw IllegalStateException("the index catalog has no generation; create the database again"))
 
-  private def labelIndexes(label: String, stored: Option[ValueState], gen: ValueState): LabelIndexes =
+  private def labelIndexes(element: IndexedElement, label: String, stored: Option[ValueState], gen: ValueState): LabelIndexes =
     val counter = ByteBuffer.wrap(gen.value.bytes).getLong
     stored match
       case Some(vs) =>
-        LabelIndexes(label, RecordCodec.decodeDefinitions(vs.value.bytes), Some(vs.revision), gen.revision, counter)
-      case None => LabelIndexes(label, Vector(), None, gen.revision, counter)
+        LabelIndexes(element, label, RecordCodec.decodeDefinitions(vs.value.bytes), Some(vs.revision), gen.revision,
+          counter)
+      case None => LabelIndexes(element, label, Vector(), None, gen.revision, counter)
 
   /** Guards the label's key at its revision as read, or absent: a standalone `SharedKeyGuard`, `within` None as the
     * catalog is no tree node. Any number of transactions may guard one label, and a change to its definitions
@@ -104,7 +114,7 @@ object IndexCatalog:
     * Aspen's `KVObjectRootManager.prepareGuardEmpty` does
     */
   def guard(catalog: KeyValueObjectPointer, read: LabelIndexes)(using tx: Transaction): Unit =
-    val key = labelKey(read.label)
+    val key = labelKey(read.element, read.label)
     val item = read.revision match
       case Some(revision) => SharedKeyGuard.Item.Present(key, revision)
       case None => SharedKeyGuard.Item.Absent(key)
@@ -118,7 +128,7 @@ object IndexCatalog:
     */
   def stageWrite(catalog: KeyValueObjectPointer, read: LabelIndexes, definitions: Vector[IndexDefinition])
                 (using tx: Transaction): Unit =
-    val key = labelKey(read.label)
+    val key = labelKey(read.element, read.label)
     val requirement = read.revision match
       case Some(revision) => KeyValueUpdate.KeyRevision(key, revision)
       case None => KeyValueUpdate.DoesNotExist(key)

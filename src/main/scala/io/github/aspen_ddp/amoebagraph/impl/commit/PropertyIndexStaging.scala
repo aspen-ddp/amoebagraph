@@ -60,7 +60,7 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
   def stage(plan: AttemptPlan, pointers: Map[GraphId, DataObjectPointer], token: UUID)
            (using tx: Transaction): Future[Unit] =
     plan.catalog.values.foreach: read =>
-      bytes.add(IndexCatalog.labelKey(read.label).bytes.length + Limits.PairOverhead)
+      bytes.add(IndexCatalog.labelKey(read.element, read.label).bytes.length + Limits.PairOverhead)
       IndexCatalog.guard(db.indexCatalog, read)
     // A transaction holds one requirement per object: an object it updates (a durably removed vertex losing copies),
     // or that the read set's checks lock or guard, is held by that already, at the revision the plan read, or the

@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.cmdline
 
-import io.github.aspen_ddp.amoebagraph.{IndexState, PropertyIndex}
+import io.github.aspen_ddp.amoebagraph.{IndexState, IndexedElement, PropertyIndex}
 import io.github.aspen_ddp.aspen.cmdline.CommandLineProgramTests
 
 import java.io.{ByteArrayOutputStream, PrintStream}
@@ -39,13 +39,13 @@ class MainSuite extends CommandLineProgramTests:
     parseClientCommand(Main, "list-indexes").isEmpty shouldBe true
 
   test("an index is listed as label, key, uniqueness and state, tab separated"):
-    Main.indexLine(PropertyIndex("Person", "email", true, IndexState.Ready, None)) shouldBe
+    Main.indexLine(PropertyIndex(IndexedElement.Vertex, "Person", "email", true, IndexState.Ready, None)) shouldBe
       "Person\temail\tunique\tReady"
-    Main.indexLine(PropertyIndex("Päge", "ключ", false, IndexState.Building, Some(42L))) shouldBe
+    Main.indexLine(PropertyIndex(IndexedElement.Vertex, "Päge", "ключ", false, IndexState.Building, Some(42L))) shouldBe
       "Päge\tключ\tnon-unique\tBuilding (42 indexed)"
-    Main.indexLine(PropertyIndex("A", "b", false, IndexState.Building, None)) shouldBe
+    Main.indexLine(PropertyIndex(IndexedElement.Vertex, "A", "b", false, IndexState.Building, None)) shouldBe
       "A\tb\tnon-unique\tBuilding (0 indexed)"
-    Main.indexLine(PropertyIndex("A", "b", false, IndexState.Failed("duplicate value"), None)) shouldBe
+    Main.indexLine(PropertyIndex(IndexedElement.Vertex, "A", "b", false, IndexState.Failed("duplicate value"), None)) shouldBe
       "A\tb\tnon-unique\tFailed: duplicate value"
 
   test("add-user and remove-user take a database and a user, and no password"):

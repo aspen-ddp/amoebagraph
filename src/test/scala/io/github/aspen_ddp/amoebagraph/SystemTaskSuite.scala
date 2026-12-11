@@ -87,7 +87,7 @@ abstract class SystemTaskSuite extends GraphTestSuite:
   /** The definition of the index on (label, key), as the catalog holds it */
   protected def definition(db: GraphDatabase, label: String, key: String)
                           (using ExecutionContext): Future[IndexDefinition] =
-    IndexCatalog.read(client, db.indexCatalog, label).map(_.find(key).getOrElse(fail(s"no index on $label.$key")))
+    IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, label).map(_.find(key).getOrElse(fail(s"no index on $label.$key")))
 
   /** Every entry of the index tree hosted at `host` */
   protected def treeEntries(host: KeyValueObjectPointer)(using ExecutionContext): Future[Map[Key, Array[Byte]]] =

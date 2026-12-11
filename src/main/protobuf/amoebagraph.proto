@@ -166,6 +166,17 @@ message UniqueEntry {
   bytes token   = 3;
 }
 
+// The value of an edge index entry, unique or not: the edge's id, its outgoing and incoming vertices' ids and pointers,
+// and the token of the graph transaction that created the edge, a UUID as 16 bytes
+message EdgeIndexEntry {
+  bytes id     = 1;
+  bytes out_id = 2;
+  bytes out    = 3;
+  bytes in_id  = 4;
+  bytes in     = 5;
+  bytes token  = 6;
+}
+
 // An index build's progress, kept in the index host under `build`. `label_host` is the host of the label's tree, empty
 // when the label had none; `last_key` is the last vertex id key processed, when `has_last_key`
 message BuildProgress {

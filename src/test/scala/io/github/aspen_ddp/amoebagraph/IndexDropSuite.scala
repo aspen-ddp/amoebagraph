@@ -156,7 +156,7 @@ class IndexDropSuite extends SystemTaskSuite:
     yield
       again._1.uuid should not be first.uuid
       again._2 shouldBe 60
-      again._3 shouldBe Vector(PropertyIndex("person", "email", false, IndexState.Ready, None))
+      again._3 shouldBe Vector(PropertyIndex(IndexedElement.Vertex, "person", "email", false, IndexState.Ready, None))
 
   atest("steps of a few nodes delete the whole tree, the host last"):
     given ExecutionContext = executionContext

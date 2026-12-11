@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebagraph.impl.records
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.GraphId
+import io.github.aspen_ddp.amoebagraph.{GraphId, IndexedElement}
+import io.github.aspen_ddp.amoebagraph.impl.index.{HeldEntry, IndexKeys}
 import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
@@ -50,6 +51,25 @@ class RecordCodecSuite extends AnyFunSuite with Matchers:
     RecordCodec.decodeLabelEntry(RecordCodec.encode(LabelEntry(p, t))) shouldBe LabelEntry(p, t)
     RecordCodec.encode(IndexEntry.Live(p, t)).length should be <= Limits.IndexValueAllowance
     RecordCodec.encode(LabelEntry(p, t)).length should be <= Limits.IndexValueAllowance
+
+  test("EdgeIndexEntry round-trips"):
+    val e = EdgeIndexEntry(gid("e1"), gid("out"), dptr(), gid("in"), dptr(), UUID.randomUUID())
+    RecordCodec.decodeEdgeIndexEntry(RecordCodec.encode(e)) shouldBe e
+
+  test("HeldEntry.of gives the id, token and pointers of a vertex or an edge entry"):
+    val p = dptr()
+    val q = dptr()
+    val t = UUID.randomUUID()
+    val id = gid("v1")
+    val labelKey = IndexKeys.entryKey(ByteString.copyFromUtf8("value"), id)
+    HeldEntry.of(IndexedElement.Vertex, false, labelKey, RecordCodec.encode(LabelEntry(p, t))) shouldBe
+      HeldEntry(id, t, Vector(p))
+    HeldEntry.of(IndexedElement.Vertex, true, IndexKeys.uniqueKey(ByteString.copyFromUtf8("value")),
+      RecordCodec.encode(UniqueEntry(id, p, t))) shouldBe HeldEntry(id, t, Vector(p))
+    val edge = EdgeIndexEntry(gid("e1"), gid("out"), p, gid("in"), q, t)
+    for unique <- Seq(false, true) do
+      HeldEntry.of(IndexedElement.Edge, unique, IndexKeys.uniqueKey(ByteString.copyFromUtf8("value")),
+        RecordCodec.encode(edge)) shouldBe HeldEntry(gid("e1"), t, Vector(p, q))
 
   test("overflow edges with no heads round-trip"):
     val v = VertexRecord(gid("v"), "", PropertySet.Embedded(Map.empty), EdgeSet.Overflow(None, None), UUID.randomUUID())

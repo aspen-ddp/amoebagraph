@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
+import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, PropertyTree, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
@@ -130,7 +130,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
             edgeHosts <- labelHosts(IndexKind.EdgeLabel,
               edgePlans.flatMap(e => e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label)))
             catalog <- Future.sequence(vertices.flatMap(indexedLabels).distinct.map: label =>
-              IndexCatalog.read(db.client, db.indexCatalog, label).map(label -> _)).map(_.toMap)
+              IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).map(label -> _)).map(_.toMap)
             planned <- Future.sequence(vertices.map(v => indexChanges(v, catalog)))
             _ <- Future.fromTry(Try(checkIndexedValues(planned.flatMap(_._1))))
             indexChanges <- indexEntries(planned.flatMap(_._1))

@@ -48,6 +48,15 @@ object RecordCodec:
   def encode(e: UniqueEntry): Array[Byte] =
     pb.UniqueEntry(e.id.bytes, bytes(e.pointer.toArray), uuidToBytes(e.token)).toByteArray
 
+  def encode(e: EdgeIndexEntry): Array[Byte] =
+    pb.EdgeIndexEntry(e.id.bytes, e.outId.bytes, bytes(e.out.toArray), e.inId.bytes, bytes(e.in.toArray),
+      uuidToBytes(e.token)).toByteArray
+
+  def decodeEdgeIndexEntry(a: Array[Byte]): EdgeIndexEntry =
+    val e = pb.EdgeIndexEntry.parseFrom(a)
+    EdgeIndexEntry(GraphId(e.id), GraphId(e.outId), DataObjectPointer(e.out.toByteArray), GraphId(e.inId),
+      DataObjectPointer(e.in.toByteArray), uuidFromBytes(e.token))
+
   def decodeUniqueEntry(a: Array[Byte]): UniqueEntry =
     val u = pb.UniqueEntry.parseFrom(a)
     UniqueEntry(GraphId(u.id), DataObjectPointer(u.pointer.toByteArray), uuidFromBytes(u.token))

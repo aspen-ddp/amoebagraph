@@ -116,9 +116,9 @@ class IndexBuildSuite extends SystemTaskSuite:
       steps <- runSteps(db, "ghost", "name", 100)
       after <- db.listIndexes()
     yield
-      before shouldBe Vector(PropertyIndex("ghost", "name", false, IndexState.Building, Some(0)))
+      before shouldBe Vector(PropertyIndex(IndexedElement.Vertex, "ghost", "name", false, IndexState.Building, Some(0)))
       steps shouldBe 1
-      after shouldBe Vector(PropertyIndex("ghost", "name", false, IndexState.Ready, None))
+      after shouldBe Vector(PropertyIndex(IndexedElement.Vertex, "ghost", "name", false, IndexState.Ready, None))
 
   atest("a unique index over distinct values builds to Ready"):
     given ExecutionContext = executionContext
@@ -296,10 +296,10 @@ class IndexBuildSuite extends SystemTaskSuite:
       entries <- treeEntries(d.host)
     yield
       Vector(start, first, second) shouldBe Vector.fill(3)(BuildOutcome.Continue)
-      midway shouldBe Vector(PropertyIndex("item", "sku", false, IndexState.Building, Some(20)))
+      midway shouldBe Vector(PropertyIndex(IndexedElement.Vertex, "item", "sku", false, IndexState.Building, Some(20)))
       // Three batches of ten, then the walk's end
       steps shouldBe 4
-      done shouldBe Vector(PropertyIndex("item", "sku", false, IndexState.Ready, None))
+      done shouldBe Vector(PropertyIndex(IndexedElement.Vertex, "item", "sku", false, IndexState.Ready, None))
       entries.size shouldBe 50
 
   // ---- Builds racing commits: each ends with the index Ready and exact ----

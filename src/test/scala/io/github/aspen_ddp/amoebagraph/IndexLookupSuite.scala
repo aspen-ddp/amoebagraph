@@ -187,7 +187,7 @@ class IndexLookupSuite extends SystemTaskSuite:
       db <- newDatabase(config = small)
       _ <- commitAll(db, vertices("t", entries*))
       _ <- declareReady(db, "t")
-      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      d <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "t").map(_.find("k").get)
       nodes <- IndexTrees.tree(client, d.host).flatMap(_.foldLeft(Vector.empty[Vector[Key]])((acc, contents) =>
         acc :+ contents.keys.toVector.sortWith((a, b) =>
           java.util.Arrays.compareUnsigned(a.bytes, b.bytes) < 0)))
@@ -220,7 +220,7 @@ class IndexLookupSuite extends SystemTaskSuite:
       db <- newDatabase(config = small)
       _ <- commitAll(db, vertices("t", entries*))
       _ <- declareReady(db, "t", unique = true)
-      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      d <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "t").map(_.find("k").get)
       nodes <- IndexTrees.tree(client, d.host).flatMap(_.foldLeft(Vector.empty[Vector[Key]])((acc, contents) =>
         acc :+ contents.keys.toVector))
       // The minimum of each node after the first, as a value (a unique entry's key is its value)
@@ -419,7 +419,7 @@ class IndexLookupSuite extends SystemTaskSuite:
     given ExecutionContext = executionContext
     val big = ByteString.copyFrom(Array.fill[Byte](65)('b'.toByte))
     def writeDefinitions(db: GraphDatabase, defs: Vector[IndexDefinition]): Future[Unit] =
-      IndexCatalog.read(client, db.indexCatalog, "t").flatMap: read =>
+      IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "t").flatMap: read =>
         client.transact: tx =>
           given Transaction = tx
           IndexCatalog.stageWrite(db.indexCatalog, read, defs)
@@ -429,7 +429,7 @@ class IndexLookupSuite extends SystemTaskSuite:
       db <- newDatabase(config = smallIndexed)
       _ <- commitAll(db, vertices("t", ("a", bytes("x"))))
       _ <- declareReady(db, "t")
-      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      d <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "t").map(_.find("k").get)
       // b gets a value over the limit while the index is out of the catalog, so the Ready index has no entry of it
       _ <- writeDefinitions(db, Vector())
       _ <- commitAll(db, vertices("t", ("b", big)))
@@ -450,7 +450,7 @@ class IndexLookupSuite extends SystemTaskSuite:
       db <- newDatabase(config = small)
       _ <- commitAll(db, vertices("t", entries*))
       _ <- declareReady(db, "t")
-      d <- IndexCatalog.read(client, db.indexCatalog, "t").map(_.find("k").get)
+      d <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "t").map(_.find("k").get)
       nodes <- IndexTrees.tree(client, d.host).flatMap(_.foldLeft(0)((n, _) => n + 1))
       // At the first entry, the index is dropped and its drop task's steps, run here, delete the whole tree: the walk
       // then reads the next node, deleted

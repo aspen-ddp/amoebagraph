@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
-import io.github.aspen_ddp.amoebagraph.{GraphTestSuite, IndexState}
+import io.github.aspen_ddp.amoebagraph.{GraphTestSuite, IndexState, IndexedElement}
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 
@@ -14,9 +14,10 @@ class IndexCatalogSuite extends GraphTestSuite:
 
   /** Stages `definitions` for the label read, and commits */
   private def write(db: io.github.aspen_ddp.amoebagraph.GraphDatabase, label: String,
-                    definitions: Vector[IndexDefinition])(using ExecutionContext): Future[Unit] =
+                    definitions: Vector[IndexDefinition], element: IndexedElement = IndexedElement.Vertex)
+                   (using ExecutionContext): Future[Unit] =
     for
-      read <- IndexCatalog.read(client, db.indexCatalog, label)
+      read <- IndexCatalog.read(client, db.indexCatalog, element, label)
       _ <- client.transact: tx =>
         given Transaction = tx
         IndexCatalog.stageWrite(db.indexCatalog, read, definitions)
@@ -28,7 +29,7 @@ class IndexCatalogSuite extends GraphTestSuite:
     given ExecutionContext = executionContext
     for
       db <- newDatabase()
-      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      read <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       all <- IndexCatalog.readAll(client, db.indexCatalog)
     yield
       read.definitions shouldBe Vector()
@@ -43,7 +44,7 @@ class IndexCatalogSuite extends GraphTestSuite:
       defs = Vector(definition("name", true, IndexState.Failed("x"), host), definition("age", false, IndexState.Ready, host),
         definition("zip", false, IndexState.Building, host))
       _ <- write(db, "Person", defs)
-      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      read <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       all <- IndexCatalog.readAll(client, db.indexCatalog)
     yield
       read.definitions shouldBe defs
@@ -53,13 +54,42 @@ class IndexCatalogSuite extends GraphTestSuite:
       read.find("none") shouldBe None
       all shouldBe Vector(read)
 
+  test("a vertex label and an edge label of one name have separate keys"):
+    val vertex = IndexCatalog.labelKey(IndexedElement.Vertex, "x")
+    val edge = IndexCatalog.labelKey(IndexedElement.Edge, "x")
+    vertex.bytes.head shouldBe 0x01
+    edge.bytes.head shouldBe 0x02
+    vertex should not equal edge
+
+  atest("a vertex label and an edge label of one name hold separate definitions"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      host = db.removalRegister
+      vertexDefs = Vector(definition("a", false, IndexState.Ready, host))
+      edgeDefs = Vector(definition("b", true, IndexState.Building, host))
+      _ <- write(db, "x", vertexDefs)
+      edgeBefore <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Edge, "x")
+      _ <- write(db, "x", edgeDefs, IndexedElement.Edge)
+      vertexRead <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "x")
+      edgeRead <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Edge, "x")
+      all <- IndexCatalog.readAll(client, db.indexCatalog)
+    yield
+      edgeBefore.definitions shouldBe Vector()
+      edgeBefore.revision shouldBe None
+      edgeBefore.element shouldBe IndexedElement.Edge
+      vertexRead.definitions shouldBe vertexDefs
+      edgeRead.definitions shouldBe edgeDefs
+      all.map(l => (l.element, l.label, l.definitions)) shouldBe
+        Vector((IndexedElement.Vertex, "x", vertexDefs), (IndexedElement.Edge, "x", edgeDefs))
+
   atest("writing no definitions deletes the label's key"):
     given ExecutionContext = executionContext
     for
       db <- newDatabase()
       _ <- write(db, "Person", Vector(definition("name", false, IndexState.Ready, db.removalRegister)))
       _ <- write(db, "Person", Vector())
-      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      read <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       all <- IndexCatalog.readAll(client, db.indexCatalog)
     yield
       read.definitions shouldBe Vector()
@@ -72,7 +102,7 @@ class IndexCatalogSuite extends GraphTestSuite:
       db <- newDatabase()
       host = db.removalRegister
       _ <- write(db, "Person", Vector(definition("a", false, IndexState.Ready, host)))
-      stale <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      stale <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       _ <- write(db, "Person", Vector(definition("b", false, IndexState.Ready, host)))
       outcome <- client.transact: tx =>
         given Transaction = tx
@@ -80,7 +110,7 @@ class IndexCatalogSuite extends GraphTestSuite:
         Future.unit
       .map(_ => "committed").recover { case _: TransactionAborted => "aborted" }
       _ <- waitForTransactionsToComplete()
-      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      read <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
     yield
       outcome shouldBe "aborted"
       read.definitions.map(_.propertyKey) shouldBe Vector("b")
@@ -90,7 +120,7 @@ class IndexCatalogSuite extends GraphTestSuite:
     for
       db <- newDatabase()
       host = db.removalRegister
-      stale <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      stale <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       _ <- write(db, "Person", Vector(definition("b", false, IndexState.Ready, host)))
       outcome <- client.transact: tx =>
         given Transaction = tx
@@ -113,11 +143,11 @@ class IndexCatalogSuite extends GraphTestSuite:
     given ExecutionContext = executionContext
     for
       db <- newDatabase()
-      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      read <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       // An unpinned transaction is refused when built, so committing shows the generation key pinned it
       ok <- commits(db, read, Vector(definition("a", false, IndexState.Ready, db.removalRegister)))
       _ <- waitForTransactionsToComplete()
-      after <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      after <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
     yield
       ok shouldBe true
       after.generationCounter shouldBe read.generationCounter + 1
@@ -128,12 +158,12 @@ class IndexCatalogSuite extends GraphTestSuite:
     for
       db <- newDatabase()
       host = db.removalRegister
-      a <- IndexCatalog.read(client, db.indexCatalog, "A")
-      b <- IndexCatalog.read(client, db.indexCatalog, "B")
+      a <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "A")
+      b <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "B")
       first <- commits(db, a, Vector(definition("x", false, IndexState.Ready, host)))
       _ <- waitForTransactionsToComplete()
       second <- commits(db, b, Vector(definition("y", false, IndexState.Ready, host)))
-      fresh <- IndexCatalog.read(client, db.indexCatalog, "B")
+      fresh <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "B")
       third <- commits(db, fresh, Vector(definition("y", false, IndexState.Ready, host)))
       _ <- waitForTransactionsToComplete()
       all <- IndexCatalog.readAll(client, db.indexCatalog)
@@ -149,12 +179,12 @@ class IndexCatalogSuite extends GraphTestSuite:
       db <- newDatabase()
       host = db.removalRegister
       defs = Vector(definition("k", false, IndexState.Ready, host))
-      before <- IndexCatalog.read(client, db.indexCatalog, "generation")
+      before <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "generation")
       _ <- write(db, "generation", defs)
-      read <- IndexCatalog.read(client, db.indexCatalog, "generation")
+      read <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "generation")
       all <- IndexCatalog.readAll(client, db.indexCatalog)
       _ <- write(db, "Person", defs)
-      other <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      other <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
     yield
       read.definitions shouldBe defs
       all.map(_.label) shouldBe Vector("generation")
@@ -181,7 +211,7 @@ class IndexCatalogSuite extends GraphTestSuite:
     for
       db <- newDatabase()
       _ <- write(db, "Person", Vector(definition("a", false, IndexState.Ready, db.removalRegister)))
-      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      read <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       ok <- guardCommits(db, read)
     yield ok shouldBe true
 
@@ -191,7 +221,7 @@ class IndexCatalogSuite extends GraphTestSuite:
       db <- newDatabase()
       host = db.removalRegister
       _ <- write(db, "Person", Vector(definition("a", false, IndexState.Ready, host)))
-      stale <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      stale <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       _ <- write(db, "Person", Vector(definition("b", false, IndexState.Ready, host)))
       ok <- guardCommits(db, stale)
     yield ok shouldBe false
@@ -200,7 +230,7 @@ class IndexCatalogSuite extends GraphTestSuite:
     given ExecutionContext = executionContext
     for
       db <- newDatabase()
-      stale <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      stale <- IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "Person")
       _ <- write(db, "Person", Vector(definition("a", false, IndexState.Ready, db.removalRegister)))
       ok <- guardCommits(db, stale)
     yield ok shouldBe false

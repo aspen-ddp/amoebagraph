@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.{Bound, GraphDatabase, IndexState, Vertex}
+import io.github.aspen_ddp.amoebagraph.{Bound, GraphDatabase, IndexState, IndexedElement, Vertex}
 import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady}
 import io.github.aspen_ddp.amoebagraph.impl.records.RecordCodec
 import io.github.aspen_ddp.aspen.client.InvalidObject
@@ -39,7 +39,7 @@ object IndexLookups:
   def entries(db: GraphDatabase, label: String, key: String, from: Option[Bound], to: Option[Bound])
              (start: IndexDefinition => Future[(Key, Vertex) => Future[Unit]]): Future[IndexDefinition] =
     given ExecutionContext = db.client.clientContext
-    IndexCatalog.read(db.client, db.indexCatalog, label).flatMap: read =>
+    IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: read =>
       read.find(key) match
         case None => Future.failed(IndexNotFound(label, key))
         case Some(d) if d.state != IndexState.Ready => Future.failed(IndexNotReady(label, key, d.state))
@@ -60,7 +60,7 @@ object IndexLookups:
     given ExecutionContext = db.client.clientContext
     {
       case e: InvalidObject if e.provesDeletion =>
-        IndexCatalog.read(db.client, db.indexCatalog, label).flatMap: read =>
+        IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: read =>
           if read.find(d.propertyKey).exists(_.uuid == d.uuid) then Future.failed(e)
           else Future.failed(IndexNotFound(label, d.propertyKey))
     }

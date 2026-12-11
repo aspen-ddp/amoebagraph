@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState}
+import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, PropertyTree, ReadVertex}
 import io.github.aspen_ddp.amoebagraph.impl.commit.Collided
 import io.github.aspen_ddp.amoebagraph.impl.records.{BuildProgress, LabelEntry, PropertySet, RecordCodec, StoredValue, UniqueEntry}
@@ -46,7 +46,7 @@ object IndexBuild:
                                    beforeFailure: () => Future[Unit],
                                    beforeCommit: () => Future[Unit] = () => Future.unit): Future[BuildOutcome] =
     given ExecutionContext = db.client.clientContext
-    IndexCatalog.read(db.client, db.indexCatalog, label).flatMap: catalog =>
+    IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: catalog =>
       catalog.definitions.find(_.uuid == uuid) match
         case Some(d) if d.state == IndexState.Building =>
           IndexTrees.readProgress(db.client, d.host).flatMap: read =>

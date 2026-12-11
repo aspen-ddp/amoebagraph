@@ -626,7 +626,7 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
   atest("a vertex not yet indexed changing a value an indexed vertex holds does not delete that vertex's entry"):
     given ExecutionContext = executionContext
     def writeDefinitions(db: GraphDatabase, defs: LabelIndexes => Vector[IndexDefinition]): Future[Unit] =
-      IndexCatalog.read(client, db.indexCatalog, "person").flatMap: read =>
+      IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "person").flatMap: read =>
         client.transact: tx =>
           given Transaction = tx
           IndexCatalog.stageWrite(db.indexCatalog, read, defs(read))
@@ -638,7 +638,7 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       host <- client.transact: tx =>
         given Transaction = tx
         IndexTrees.newHost(client, db.indexAllocator, db.limits.indexNodeSize).flatMap: host =>
-          IndexCatalog.read(client, db.indexCatalog, "person").map: read =>
+          IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, "person").map: read =>
             IndexCatalog.stageWrite(db.indexCatalog, read,
               Vector(IndexDefinition("email", true, UUID.randomUUID(), host, IndexState.Building)))
             host

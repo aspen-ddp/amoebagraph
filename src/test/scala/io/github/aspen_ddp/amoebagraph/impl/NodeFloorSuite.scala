@@ -1,5 +1,8 @@
 package io.github.aspen_ddp.amoebagraph.impl
 
+import com.google.protobuf.ByteString
+import io.github.aspen_ddp.amoebagraph.GraphId
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeIndexEntry, RecordCodec}
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.tkvl.{DataObjectNodeEncoding, KeyValueListNode, KeyValueListPointer, NodeLink, PutRequirement}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
@@ -35,7 +38,8 @@ class NodeFloorSuite extends AnyFunSuite with Matchers:
   /** Fills a KeyValue node of `floor` bytes with entries of `sizes` in turn, inserting each through `planInsert` until
     * one splits the node; the split must be planned. Returns how many entries the node held before
     */
-  private def fillKeyValue(floor: Int, minimum: Int, tail: Option[Int], sizes: Iterator[Int]): Int =
+  private def fillKeyValue(floor: Int, minimum: Int, tail: Option[Int], sizes: Iterator[Int],
+                           value: Value = indexValue): Int =
     val shapeOf = (contents: Map[Key, ValueState]) =>
       KeyValueListNode.NodeShape(kvPointer, ida, ByteArrayKeyOrdering, key(1, minimum), tail.map(key(250, _)),
         tail.map(t => KeyValueListPointer(key(250, t), kvPointer)), contents)
@@ -44,8 +48,8 @@ class NodeFloorSuite extends AnyFunSuite with Matchers:
     var split = false
     while !split do
       val k = key(rank, sizes.next())
-      KeyValueListNode.planInsert(shapeOf(contents), k, indexValue, floor, PutRequirement.Checked) match
-        case _: KeyValueListNode.InPlace => contents += k -> state(indexValue)
+      KeyValueListNode.planInsert(shapeOf(contents), k, value, floor, PutRequirement.Checked) match
+        case _: KeyValueListNode.InPlace => contents += k -> state(value)
         case _ => split = true
       rank += 1
     contents.size
@@ -91,6 +95,22 @@ class NodeFloorSuite extends AnyFunSuite with Matchers:
       val minimum = random.nextInt(keyLimit + 1)
       val tail = Option.when(random.nextBoolean())(1 + random.nextInt(keyLimit))
       fillKeyValue(floor, minimum, tail, Iterator.continually(1 + random.nextInt(keyLimit)))
+
+  test("the default index node size holds splits of the largest edge entry under the largest non-unique key"):
+    val defaults = io.github.aspen_ddp.amoebagraph.DatabaseConfig(
+      io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId(pool), io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId(pool))
+    // Two 255-byte ids, two pointers of the allowance's size and a token
+    def id = ByteString.copyFrom(Array.fill[Byte](255)(5))
+    def pointer = DataObjectPointer(ObjectId(UUID.randomUUID()), pool, Array.fill[Byte](Limits.PointerAllowance - 33)(1))
+    val entry = RecordCodec.encode(EdgeIndexEntry(GraphId(id), GraphId(id), pointer, GraphId(id), pointer, UUID.randomUUID()))
+    val keyLimit = 2 * defaults.indexedValueLimit + 2 + defaults.propertyKeyLimit
+    val value = Value(entry)
+    for
+      minimum <- lengths(keyLimit)
+      tail <- None +: lengths(keyLimit).filter(_ > 0).map(Some(_))
+    do
+      withClue(s"minimum $minimum, link $tail: "):
+        fillKeyValue(defaults.indexTreeNodeSize, minimum, tail, Iterator.continually(keyLimit), value)
 
   /** Fills a property tree node with entries of the largest key and value until one needs a split, which must be
     * planned; then relinks the full node to a link of the largest key, which must be planned too

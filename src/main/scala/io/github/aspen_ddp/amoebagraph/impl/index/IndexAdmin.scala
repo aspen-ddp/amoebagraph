@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
-import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState, PropertyIndex}
+import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState, IndexedElement, PropertyIndex}
 import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, IndexAlreadyExists, IndexCatalogFull, IndexNotFound, LabelTooLarge, PropertyKeyTooLarge}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
@@ -41,7 +41,7 @@ object IndexAdmin:
   private def attempt(db: GraphDatabase, label: String, key: String, unique: Boolean, uuid: UUID)
                      (using ExecutionContext): Future[Unit] =
     val client = db.client
-    IndexCatalog.readWithOthers(client, db.indexCatalog, label).flatMap: (read, others) =>
+    IndexCatalog.readWithOthers(client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: (read, others) =>
       if read.find(key).isDefined then
         Future.failed(IndexAlreadyExists(label, key))
       else if read.definitions.size >= IndexCatalog.MaxIndexesPerLabel then
@@ -52,7 +52,7 @@ object IndexAdmin:
           for
             host <- IndexTrees.newHost(client, db.indexAllocator, db.limits.indexNodeSize)
             definitions = read.definitions :+ IndexDefinition(key, unique, uuid, host, IndexState.Building)
-            size = others + IndexCatalog.labelSize(label, definitions)
+            size = others + IndexCatalog.labelSize(IndexedElement.Vertex, label, definitions)
             _ <- catalogLimit(db) match
               case Some(max) if size > max => Future.failed(IndexCatalogFull(size, max))
               case _ => Future.unit
@@ -78,7 +78,7 @@ object IndexAdmin:
 
   private def dropAttempt(db: GraphDatabase, label: String, key: String)(using ExecutionContext): Future[Unit] =
     val client = db.client
-    IndexCatalog.read(client, db.indexCatalog, label).flatMap: read =>
+    IndexCatalog.read(client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: read =>
       read.find(key) match
         case None => Future.failed(IndexNotFound(label, key))
         case Some(dropped) =>
@@ -112,11 +112,11 @@ object IndexAdmin:
     IndexCatalog.readAll(db.client, db.indexCatalog).flatMap: labels =>
       Future.sequence(labels.flatMap: li =>
         li.definitions.map: d =>
-          def listed(indexed: Option[Long]) = PropertyIndex(li.label, d.propertyKey, d.unique, d.state, indexed)
+          def listed(indexed: Option[Long]) = PropertyIndex(li.element, li.label, d.propertyKey, d.unique, d.state, indexed)
           d.state match
             case IndexState.Building =>
               IndexTrees.readProgress(db.client, d.host).map(p => listed(Some(p.progress.indexed)))
                 // A host deleted under the read: the index was dropped since
                 .recover { case e: InvalidObject if e.provesDeletion => listed(None) }
             case _ => Future.successful(listed(None)))
-      .map(_.sortBy(i => (i.label, i.key)))
+      .map(_.sortBy(i => (i.element.ordinal, i.label, i.key)))

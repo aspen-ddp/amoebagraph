@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebagraph.cmdline
 
+import io.github.aspen_ddp.amoebagraph.{IndexState, PropertyIndex}
 import io.github.aspen_ddp.aspen.cmdline.CommandLineProgramTests
 
 import java.io.{ByteArrayOutputStream, PrintStream}
@@ -9,9 +10,43 @@ class MainSuite extends CommandLineProgramTests:
 
   programTests(Main)
 
-  test("the commands are create, list, sweep-tombstones, add-user, remove-user and list-users"):
+  test("the commands are create, list, sweep-tombstones, the user commands and the index commands"):
     Main.Commands.map(_.name) shouldBe
-      List("create", "list", "sweep-tombstones", "add-user", "remove-user", "list-users")
+      List("create", "list", "sweep-tombstones", "add-user", "remove-user", "list-users",
+        "declare-index", "list-indexes", "drop-index")
+
+  test("declare-index takes a database, a label and a key, and an optional --unique"):
+    val plain = parseClientCommand(Main, "declare-index", "g", "Person", "email")
+      .getOrElse(fail("declare-index did not parse"))
+    plain.name shouldBe "g"
+    plain.label shouldBe "Person"
+    plain.key shouldBe "email"
+    plain.unique shouldBe false
+    parseClientCommand(Main, "declare-index", "--unique", "g", "Person", "email")
+      .getOrElse(fail("--unique did not parse")).unique shouldBe true
+    parseClientCommand(Main, "declare-index", "g", "Person").isEmpty shouldBe true
+    parseClientCommand(Main, "declare-index", "g", "Person", "email", "x").isEmpty shouldBe true
+
+  test("drop-index takes a database, a label and a key"):
+    val parsed = parseClientCommand(Main, "drop-index", "g", "Person", "email")
+      .getOrElse(fail("drop-index did not parse"))
+    (parsed.name, parsed.label, parsed.key) shouldBe ("g", "Person", "email")
+    parseClientCommand(Main, "drop-index", "g", "Person").isEmpty shouldBe true
+    parseClientCommand(Main, "drop-index", "--unique", "g", "Person", "email").isEmpty shouldBe true
+
+  test("list-indexes takes a database"):
+    parseClientCommand(Main, "list-indexes", "g").getOrElse(fail("list-indexes did not parse")).name shouldBe "g"
+    parseClientCommand(Main, "list-indexes").isEmpty shouldBe true
+
+  test("an index is listed as label, key, uniqueness and state, tab separated"):
+    Main.indexLine(PropertyIndex("Person", "email", true, IndexState.Ready, None)) shouldBe
+      "Person\temail\tunique\tReady"
+    Main.indexLine(PropertyIndex("Päge", "ключ", false, IndexState.Building, Some(42L))) shouldBe
+      "Päge\tключ\tnon-unique\tBuilding (42 indexed)"
+    Main.indexLine(PropertyIndex("A", "b", false, IndexState.Building, None)) shouldBe
+      "A\tb\tnon-unique\tBuilding (0 indexed)"
+    Main.indexLine(PropertyIndex("A", "b", false, IndexState.Failed("duplicate value"), None)) shouldBe
+      "A\tb\tnon-unique\tFailed: duplicate value"
 
   test("add-user and remove-user take a database and a user, and no password"):
     for command <- List("add-user", "remove-user") do

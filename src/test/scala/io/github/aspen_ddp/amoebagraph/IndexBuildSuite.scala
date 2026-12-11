@@ -2,28 +2,19 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{IndexAlreadyExists, IndexCatalogFull}
-import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexCatalog, IndexDefinition, IndexKeys, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexCatalog, IndexDefinition, IndexKeys, IndexTrees}
 import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, PropertySet, RecordCodec, UniqueEntry}
-import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
-import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
-import io.github.aspen_ddp.aspen.compute.ServiceEntry
-import io.github.aspen_ddp.aspen.compute.impl.SimpleDurableServiceExecutor
-import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskRunner}
+import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskRunner
 
 import scala.concurrent.duration.{Duration, MILLISECONDS}
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, Future}
 
 /** Declaring a property index builds it over the label's existing vertices: a system durable task
   * (`IndexBuildTask`), run here by a `SystemTaskRunner` as an Aspen host runs it, or steps run directly. Commits do
   * not maintain indexes yet, so the data does not change during a build
   */
-class IndexBuildSuite extends GraphTestSuite:
-
-  /** The system task service runs the build tasks */
-  override def userTypeFactories: List[RegisteredTypeFactory] =
-    SystemTaskExecutorService :: GraphDatabase.typeFactories
+class IndexBuildSuite extends SystemTaskSuite:
 
   /** Small enough that a vertex with a few KiB of properties keeps them in a property tree */
   private def smallLimits(c: DatabaseConfig): DatabaseConfig =
@@ -59,41 +50,6 @@ class IndexBuildSuite extends GraphTestSuite:
       val rv = o.getOrElse(fail(s"no vertex $v"))
       LabelEntry(rv.pointer, rv.record.token)
 
-  // ---- Running system tasks, as DurableRemovalSuite does ----
-
-  private def newExecutor(): SimpleDurableServiceExecutor =
-    new SimpleDurableServiceExecutor(client, HostId.BootstrapHostId, client.backgroundTaskManager,
-      leaseDuration = Duration(2000, MILLISECONDS), renewalInterval = Duration(200, MILLISECONDS),
-      minScanInterval = Duration(40, MILLISECONDS), maxScanInterval = Duration(80, MILLISECONDS),
-      claimDelayPerService = Duration(0, MILLISECONDS))
-
-  private def serviceStatePtr(exec: SimpleDurableServiceExecutor)
-                             (using ExecutionContext): Future[KeyValueObjectPointer] =
-    exec.servicesTkvl.get(Key(SystemTaskExecutorService.ServiceUUID))
-      .map(vs => ServiceEntry.decode(vs.get.value.bytes).statePointer)
-
-  private def sleep(d: Duration): Future[Unit] =
-    val p = Promise[Unit]()
-    client.backgroundTaskManager.schedule(d)(p.success(()))
-    p.future
-
-  /** Runs `f` with the system task service running and a runner executing what it dispatches */
-  private def withTaskRunner[T](f: SystemTaskRunner => Future[T])(using ExecutionContext): Future[T] =
-    SystemTaskExecutorService.reconcilePeriod = Duration(100, MILLISECONDS)
-    SystemTaskExecutorService.monitorPeriod = Duration(100, MILLISECONDS)
-    SystemTaskExecutorService.firstCheckDelay = Duration(200, MILLISECONDS)
-    SystemTaskExecutorService.stallTimeout = Duration(1000, MILLISECONDS)
-    val exec = newExecutor()
-    val result = serviceStatePtr(exec).flatMap: statePtr =>
-      val runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
-      f(runner).andThen(_ => runner.shutdown())
-    result.andThen: _ =>
-      exec.shutdown()
-      SystemTaskExecutorService.reconcilePeriod = SystemTaskExecutorService.DefaultReconcilePeriod
-      SystemTaskExecutorService.monitorPeriod = SystemTaskExecutorService.DefaultMonitorPeriod
-      SystemTaskExecutorService.firstCheckDelay = SystemTaskExecutorService.DefaultFirstCheckDelay
-      SystemTaskExecutorService.stallTimeout = SystemTaskExecutorService.DefaultStallTimeout
-
   /** Polls `listIndexes`, handing the runner the tasks the service dispatches, until the index of (label, key) has a
     * state `matches` holds for, for at most 30 s. Yields the index as then listed
     */
@@ -101,9 +57,7 @@ class IndexBuildSuite extends GraphTestSuite:
                         (matches: IndexState => Boolean)(using ExecutionContext): Future[PropertyIndex] =
     val deadline = System.nanoTime() + Duration(30, "s").toNanos
     def loop(): Future[PropertyIndex] =
-      net.takeCapturedHostMessages().foreach:
-        case m: ExecuteSystemTask => runner.receive(m)
-        case _ => ()
+      deliverTasks(runner)
       db.listIndexes().flatMap: all =>
         val found = all.find(i => i.label == label && i.key == key)
         found match
@@ -248,6 +202,56 @@ class IndexBuildSuite extends GraphTestSuite:
       listed <- db.listIndexes()
     yield
       listed.head.state.asInstanceOf[IndexState.Failed].reason should include("600")
+
+  atest("a value over the limit changed before the Failed write does not fail the index"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, Vector(tx =>
+        tx.addVertex(id("d"), "doc")
+        tx.setVertexProperty(id("d"), "body", filled(300, 1))))
+      _ <- db.declareIndex("doc", "body")
+      d <- definition(db, "doc", "body")
+      start <- IndexBuild.step(db, "doc", "body", d.uuid, 100)
+      // The step reads the 300 bytes; a commit makes the value small before the step writes Failed
+      raced <- IndexBuild.runStep(db, "doc", "body", d.uuid, 100, () =>
+        commitAll(db, Vector(tx => tx.setVertexProperty(id("d"), "body", bytes("small"))))).failed
+      building <- db.listIndexes()
+      _ <- runSteps(db, "doc", "body", 100)
+      ready <- db.listIndexes()
+      entries <- treeEntries(d.host)
+    yield
+      start shouldBe BuildOutcome.Continue
+      IndexBuildTask.isRace(raced) shouldBe true
+      building.head.state shouldBe IndexState.Building
+      ready.head.state shouldBe IndexState.Ready
+      entries.keySet shouldBe Set(IndexKeys.entryKey(bytes("small"), id("d")))
+
+  atest("a unique value held by another vertex that changed before the Failed write is a race"):
+    given ExecutionContext = executionContext
+    val ops = (0 until 10).toVector.map[GraphTransaction => Unit]: i =>
+      tx =>
+        tx.addVertex(id(s"u$i"), "user")
+        tx.setVertexProperty(id(s"u$i"), "login", bytes(if i == 7 then "login2" else s"login$i"))
+    def changeU2(db: GraphDatabase) =
+      commitAll(db, Vector(tx => tx.setVertexProperty(id("u2"), "login", bytes("renamed"))))
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, ops)
+      _ <- db.declareIndex("user", "login", unique = true)
+      d <- definition(db, "user", "login")
+      // The start, then u0 to u6 one at a time: u2's entry is in the tree
+      _ <- (0 until 8).foldLeft(Future.unit)((done, _) =>
+        done.flatMap(_ => IndexBuild.step(db, "user", "login", d.uuid, 1).map(_ => ())))
+      // u7's step finds u2's entry and u2 holding the value; u2 changes before the Failed write
+      raced <- IndexBuild.runStep(db, "user", "login", d.uuid, 1, () => changeU2(db)).failed
+      // Commits do not maintain indexes yet: u2's stale entry stays, and the next step finds u2 without the value
+      stale <- IndexBuild.step(db, "user", "login", d.uuid, 1).failed
+      listed <- db.listIndexes()
+    yield
+      IndexBuildTask.isRace(raced) shouldBe true
+      IndexBuildTask.isRace(stale) shouldBe true
+      listed.head.state shouldBe IndexState.Building
 
   atest("declaring an index twice fails IndexAlreadyExists"):
     given ExecutionContext = executionContext

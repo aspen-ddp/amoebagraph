@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.index
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState}
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, ObjectReads, PropertyTree, ReadVertex}
+import io.github.aspen_ddp.amoebagraph.impl.commit.Collided
 import io.github.aspen_ddp.amoebagraph.impl.records.{BuildProgress, LabelEntry, PropertySet, RecordCodec, StoredValue, UniqueEntry}
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
@@ -24,7 +25,9 @@ enum BuildOutcome:
   * property tree node holding the value, at its revision as read, so it commits only if the values are still those
   * read; guards the label's catalog key, so a drop or a failure of the index stops it; and updates the `build` key at
   * its revision as read, its pin, so two runners never apply one step twice. A write of the definition's state
-  * (Ready, Failed) is a transaction of its own, the catalog write its pin.
+  * (Ready, Failed) is a transaction of its own, the catalog write its pin. A Failed write also shared-locks the
+  * objects holding the values that failed the index, at their revisions as read, so a value changed since it was read
+  * aborts it: the step then raced, and is run again.
   *
   * Commits made during the build are not seen here: they maintain the index themselves, and an entry the build writes
   * again is the same entry.
@@ -33,12 +36,19 @@ object IndexBuild:
 
   /** One step of the build of index `uuid` of (label, key) in database `db`, indexing at most `batch` vertices */
   def step(db: GraphDatabase, label: String, key: String, uuid: UUID, batch: Int): Future[BuildOutcome] =
+    runStep(db, label, key, uuid, batch, () => Future.unit)
+
+  /** `step`, running `beforeFailure` before the transaction that writes the index Failed is staged: tests change a
+    * value there
+    */
+  private[amoebagraph] def runStep(db: GraphDatabase, label: String, key: String, uuid: UUID, batch: Int,
+                                   beforeFailure: () => Future[Unit]): Future[BuildOutcome] =
     given ExecutionContext = db.client.clientContext
     IndexCatalog.read(db.client, db.indexCatalog, label).flatMap: catalog =>
       catalog.definitions.find(_.uuid == uuid) match
         case Some(d) if d.state == IndexState.Building =>
           IndexTrees.readProgress(db.client, d.host).flatMap: read =>
-            if read.progress.started then new BuildStep(db, catalog, d, read, batch).run()
+            if read.progress.started then new BuildStep(db, catalog, d, read, batch, beforeFailure).run()
             else start(db, catalog, d, read)
         case _ => Future.successful(BuildOutcome.Finished)
 
@@ -55,11 +65,15 @@ object IndexBuild:
           Future.unit
         .map(_ => BuildOutcome.Continue)
 
-  /** Writes the definition's state at the catalog key's revision as read, in a transaction of its own */
-  private[index] def setState(db: GraphDatabase, catalog: LabelIndexes, d: IndexDefinition, state: IndexState)
+  /** Writes the definition's state at the catalog key's revision as read, in a transaction of its own, which also
+    * shared-locks each of `locks` at its revision: the objects holding what the state was decided from
+    */
+  private[index] def setState(db: GraphDatabase, catalog: LabelIndexes, d: IndexDefinition, state: IndexState,
+                              locks: Seq[(ObjectPointer, ObjectRevision)] = Nil)
                              (using ExecutionContext): Future[BuildOutcome] =
     db.client.transact: tx =>
       given Transaction = tx
+      locks.foreach((p, r) => tx.sharedLockRevision(p, r))
       IndexCatalog.stageWrite(db.indexCatalog, catalog,
         catalog.definitions.map(x => if x.uuid == d.uuid then x.copy(state = state) else x))
       Future.unit
@@ -69,11 +83,13 @@ object IndexBuild:
   * holding the value when its properties are in a tree
   */
 private final case class Found(vertex: ReadVertex, entry: LabelEntry, value: StoredValue,
-                               node: Option[(ObjectPointer, ObjectRevision)])
+                               node: Option[(ObjectPointer, ObjectRevision)]):
+  /** The objects holding the value, each at its revision as read */
+  def locks: Seq[(ObjectPointer, ObjectRevision)] = (vertex.pointer -> vertex.state.revision) +: node.toSeq
 
 /** A step of a started build, `read` its progress */
 private final class BuildStep(db: GraphDatabase, catalog: LabelIndexes, d: IndexDefinition, read: ReadProgress,
-                              batch: Int)(using ExecutionContext):
+                              batch: Int, beforeFailure: () => Future[Unit])(using ExecutionContext):
 
   private val client = db.client
   private val limit = db.config.indexedValueLimit
@@ -88,12 +104,15 @@ private final class BuildStep(db: GraphDatabase, catalog: LabelIndexes, d: Index
           val fs = founds.flatten
           fs.find(f => tooLarge(f.value)) match
             case Some(f) =>
-              IndexBuild.setState(db, catalog, d,
-                IndexState.Failed(s"value of ${size(f.value)} bytes over the limit of $limit bytes"))
+              fail(s"value of ${size(f.value)} bytes over the limit of $limit bytes", f.locks)
             case None =>
               val progress = read.progress.copy(lastKey = Some(ByteString.copyFrom(taken.last._1.bytes)),
                 indexed = read.progress.indexed + fs.size)
               IndexTrees.tree(client, d.host).flatMap(tree => enter(tree, fs, progress))
+
+  /** Writes the index Failed, locking `locks`, the objects holding the values that failed it, as read */
+  private def fail(reason: String, locks: Seq[(ObjectPointer, ObjectRevision)]): Future[BuildOutcome] =
+    beforeFailure().flatMap(_ => IndexBuild.setState(db, catalog, d, IndexState.Failed(reason), locks))
 
   /** The next entries of the label's tree after the last one done, at most `batch`. A label tree found deleted has
     * none: the sweep deletes only an empty tree, and a newer tree of the label holds only vertices added since the
@@ -155,9 +174,9 @@ private final class BuildStep(db: GraphDatabase, catalog: LabelIndexes, d: Index
           Value(RecordCodec.encode(LabelEntry(f.vertex.pointer, f.vertex.record.token))))
       commit(tree, inserts, fs, progress)
     else
-      val values = fs.map(f => bytes(f.value))
-      if values.distinct.size < values.size then
-        IndexBuild.setState(db, catalog, d, IndexState.Failed("duplicate value"))
+      val duplicated = fs.groupBy(f => bytes(f.value)).values.filter(_.size > 1).flatten.toSeq
+      if duplicated.nonEmpty then
+        fail("duplicate value", duplicated.flatMap(_.locks))
       else
         uniqueInserts(tree, fs).flatMap(commit(tree, _, fs, progress)).recoverWith:
           case e: KeyAlreadyExists => duplicate(tree, e, fs)
@@ -177,14 +196,24 @@ private final class BuildStep(db: GraphDatabase, catalog: LabelIndexes, d: Index
   private def names(e: UniqueEntry, f: Found): Boolean =
     e.id == f.vertex.record.id && e.token == f.vertex.record.token
 
-  /** The unique key `e` names is held: by another vertex, the index fails; otherwise the step raced, and fails */
+  /** The unique key `e` names is held. When the entry names another vertex that, read afresh, holds the value, the
+    * index fails, locking both vertices' values as read. Otherwise (the entry is gone, is this vertex's, or names a
+    * vertex that no longer holds the value) the step raced: it fails `Collided`, and is run again
+    */
   private def duplicate(tree: TieredKeyValueList, e: KeyAlreadyExists, fs: Vector[Found]): Future[BuildOutcome] =
-    tree.get(e.key).flatMap: held =>
-      val ours = fs.find(f => IndexKeys.uniqueKey(bytes(f.value)) == e.key)
-      val other = held.map(vs => RecordCodec.decodeUniqueEntry(vs.value.bytes))
-        .exists(entry => !ours.exists(names(entry, _)))
-      if other then IndexBuild.setState(db, catalog, d, IndexState.Failed("duplicate value"))
-      else Future.failed(e)
+    def raced = Future.failed(Collided(s"the unique index key the build inserts is held: ${e.getMessage}"))
+    fs.find(f => IndexKeys.uniqueKey(bytes(f.value)) == e.key) match
+      case None => raced
+      case Some(ours) =>
+        tree.get(e.key).flatMap: held =>
+          held.map(vs => RecordCodec.decodeUniqueEntry(vs.value.bytes)).filterNot(names(_, ours)) match
+            case None => raced
+            case Some(entry) =>
+              found(LabelEntry(entry.pointer, entry.token)).flatMap:
+                case Some(other) if other.vertex.record.id == entry.id && !tooLarge(other.value) &&
+                    bytes(other.value) == bytes(ours.value) =>
+                  fail("duplicate value", ours.locks ++ other.locks)
+                case _ => raced
 
   private def commit(tree: TieredKeyValueList, inserts: Vector[TKVLInsert], fs: Vector[Found],
                      progress: BuildProgress): Future[BuildOutcome] =

@@ -6,34 +6,25 @@ import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Limits, ObjectReads, Rem
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry}
 import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
-import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
-import io.github.aspen_ddp.aspen.common.metadata.HostId
-import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyValueObjectPointer, ObjectPointer}
-import io.github.aspen_ddp.aspen.compute.ServiceEntry
-import io.github.aspen_ddp.aspen.compute.impl.SimpleDurableServiceExecutor
-import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskExecutorService, SystemTaskRunner, SystemTaskServiceState}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.aspen.compute.systemtask.{SystemTaskRunner, SystemTaskServiceState}
 import org.scalatest.Assertion
 
 import java.util.UUID
 import scala.concurrent.duration.{Duration, MILLISECONDS}
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, Future}
 
 /** A vertex removal over the object limit or the byte budget commits durably: the vertex is gone at once, its edges
   * hidden by the removal register, and a system durable task (`VertexCleanupTask`), run here by a
   * `SystemTaskRunner` as an Aspen host runs it, removes them. The limits are those of `RemovalSuite`.
   */
-class DurableRemovalSuite extends GraphTestSuite:
+class DurableRemovalSuite extends SystemTaskSuite:
 
   import RemovalTestSupport.{beginRemoval, edges}
 
   private given GraphTestSuite = this
 
   override def testPoolMaxSliceSize: Option[Int] = Some(8 * 1024)
-
-  /** The system task service runs the cleanup tasks */
-  override def userTypeFactories: List[RegisteredTypeFactory] =
-    SystemTaskExecutorService :: GraphDatabase.typeFactories
 
   private def smallLimits(c: DatabaseConfig): DatabaseConfig =
     c.copy(vertexEmbeddedPropertiesLimit = 2 * 1024, edgeEmbeddedPropertiesLimit = 1024,
@@ -79,50 +70,12 @@ class DurableRemovalSuite extends GraphTestSuite:
 
   private val vEdges = Vector("e1", "e2", "e3", "e4")
 
-  // ---- Running system tasks, as Aspen's SystemTaskExecutorServiceSuite does ----
-
-  private def newExecutor(): SimpleDurableServiceExecutor =
-    new SimpleDurableServiceExecutor(client, HostId.BootstrapHostId, client.backgroundTaskManager,
-      leaseDuration = Duration(2000, MILLISECONDS), renewalInterval = Duration(200, MILLISECONDS),
-      minScanInterval = Duration(40, MILLISECONDS), maxScanInterval = Duration(80, MILLISECONDS),
-      claimDelayPerService = Duration(0, MILLISECONDS))
-
-  /** The state object of the system task service, which holds the enrolled tasks */
-  private def serviceStatePtr(exec: SimpleDurableServiceExecutor)
-                             (using ExecutionContext): Future[KeyValueObjectPointer] =
-    exec.servicesTkvl.get(Key(SystemTaskExecutorService.ServiceUUID))
-      .map(vs => ServiceEntry.decode(vs.get.value.bytes).statePointer)
-
-  private def sleep(d: Duration): Future[Unit] =
-    val p = Promise[Unit]()
-    client.backgroundTaskManager.schedule(d)(p.success(()))
-    p.future
-
-  /** Runs `f` with the system task service running and a runner executing what it dispatches */
-  private def withTaskRunner[T](f: SystemTaskRunner => Future[T])(using ExecutionContext): Future[T] =
-    SystemTaskExecutorService.reconcilePeriod = Duration(100, MILLISECONDS)
-    SystemTaskExecutorService.monitorPeriod = Duration(100, MILLISECONDS)
-    SystemTaskExecutorService.firstCheckDelay = Duration(200, MILLISECONDS)
-    SystemTaskExecutorService.stallTimeout = Duration(1000, MILLISECONDS)
-    val exec = newExecutor()
-    val result = serviceStatePtr(exec).flatMap: statePtr =>
-      val runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
-      f(runner).andThen(_ => runner.shutdown())
-    result.andThen: _ =>
-      exec.shutdown()
-      SystemTaskExecutorService.reconcilePeriod = SystemTaskExecutorService.DefaultReconcilePeriod
-      SystemTaskExecutorService.monitorPeriod = SystemTaskExecutorService.DefaultMonitorPeriod
-      SystemTaskExecutorService.firstCheckDelay = SystemTaskExecutorService.DefaultFirstCheckDelay
-      SystemTaskExecutorService.stallTimeout = SystemTaskExecutorService.DefaultStallTimeout
-
   /** Hands the runner the tasks the service dispatches until the removal register is empty */
   private def driveUntilNoRemovals(db: GraphDatabase, runner: SystemTaskRunner, timeout: Duration)
                                   (using ExecutionContext): Future[Unit] =
     val deadline = System.nanoTime() + timeout.toNanos
     def loop(): Future[Unit] =
-      net.takeCapturedHostMessages().foreach:
-        case m: ExecuteSystemTask => runner.receive(m)
-        case _ => ()
+      deliverTasks(runner)
       db.reads.removals().flatMap: register =>
         if register.entries.isEmpty then Future.unit
         else if System.nanoTime() > deadline then Future.failed(AssertionError(s"still removing: ${register.entries}"))

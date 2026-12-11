@@ -444,9 +444,10 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
   // ---- Unique indexes ----
 
   /** A database with a Ready unique index on (`person`, `email`), declared over no vertices */
-  private def uniqueIndexed()(using ExecutionContext): Future[GraphDatabase] =
+  private def uniqueIndexed(config: DatabaseConfig => DatabaseConfig = identity)
+                           (using ExecutionContext): Future[GraphDatabase] =
     for
-      db <- newDatabase()
+      db <- newDatabase(config = config)
       _ <- db.declareIndex("person", "email", unique = true)
       _ <- withTaskRunner(awaitState(db, "person", "email", IndexState.Ready, _))
     yield
@@ -598,7 +599,9 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       host shouldBe d.host
       found shouldBe Map("x" -> "y", "z" -> "x")
 
-  atest("a retry after an unknown outcome recognises its own unique entry"):
+  // Through Recognition: an add's retry finds its vertex's token and stages nothing, a set's finds the value unchanged.
+  // The own-entry rule itself (id and creating token) is covered by `UniqueWritesSuite`
+  atest("a retry after an unknown outcome leaves its unique entries as they are"):
     given ExecutionContext = executionContext
     val addToken = UUID.randomUUID()
     val setToken = UUID.randomUUID()
@@ -624,3 +627,64 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       after shouldBe before
       raw shouldBe Map("a@y" -> UniqueEntry(id("a"), a.get.pointer, a.get.record.token),
         "v@x" -> UniqueEntry(id("v"), v.get.pointer, addToken))
+
+  atest("removing a unique key deletes the vertex's entry"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x")))
+        tx.addVertex(id("b"), "person", Map("email" -> bytes("b@x")))
+      _ <- commit(db)(_.removeVertexProperty(id("a"), "email"))
+      found <- uniqueEntries(db)
+      // The value is free again
+      _ <- commit(db)(_.setVertexProperty(id("b"), "email", bytes("a@x")))
+      taken <- uniqueEntries(db)
+    yield
+      found shouldBe Map("b@x" -> "b")
+      taken shouldBe Map("a@x" -> "b")
+
+  atest("removing a vertex durably deletes its unique entry in the removal's commit"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x")))
+        tx.addVertex(id("b"), "person", Map("email" -> bytes("b@x")))
+      // No task runner runs here, so the cleanup task is held: only the commit has run
+      outcome <- new CommitAttempt(db, Vector(Operation.RemoveVertex(id("a"))), UUID.randomUUID(), false,
+        maxObjectsPerRemoval = 0).run()
+      _ <- waitForTransactionsToComplete()
+      register <- db.reads.removals()
+      found <- uniqueEntries(db)
+    yield
+      outcome shouldBe AttemptOutcome.Committed
+      register.entries should not be empty
+      found shouldBe Map("b@x" -> "b")
+
+  atest("a vertex whose properties are in a property tree is maintained in a unique index like an embedded one"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed(smallLimits)
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person")
+        (0 until 6).foreach(n => tx.setVertexProperty(id("a"), s"bio$n", filled(400, n)))
+      inTree <- db.reads.vertex(id("a"))
+      own = UniqueEntry(id("a"), inTree.get.pointer, inTree.get.record.token)
+      _ <- commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@x")))
+      set <- uniqueRaw(db)
+      _ <- commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@y")))
+      changed <- uniqueRaw(db)
+      _ <- commit(db)(_.removeVertexProperty(id("a"), "email"))
+      removedKey <- uniqueRaw(db)
+      _ <- commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@z")))
+      again <- uniqueRaw(db)
+      _ <- commit(db)(_.removeVertex(id("a")))
+      removedVertex <- uniqueRaw(db)
+    yield
+      inTree.get.record.properties shouldBe a[PropertySet.Tree]
+      set shouldBe Map("a@x" -> own)
+      changed shouldBe Map("a@y" -> own)
+      removedKey shouldBe Map()
+      again shouldBe Map("a@z" -> own)
+      removedVertex shouldBe Map()

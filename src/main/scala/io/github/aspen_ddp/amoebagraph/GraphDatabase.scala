@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
-import io.github.aspen_ddp.amoebagraph.impl.index.IndexCatalog
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexAdmin, IndexCatalog}
 import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, LabelSweep, TombstoneSweep}
 import io.github.aspen_ddp.amoebagraph.impl.users.UserStore
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction, TransactionAborted, TransactionOutcomeUnknown}
@@ -169,6 +169,19 @@ class GraphDatabase(val client: AspenClient,
 
   /** Whether `name` is a user whose password is `password`, reading that user's entry */
   def checkUser(name: String, password: String): Future[Boolean] = userStore.check(name, password)
+
+  /** Declares an index on property `key` of the vertices of label `label`, unique or not. Completes once declared:
+    * the index is then `Building`, and a system task run by Aspen's hosts (`impl.index.IndexBuildTask`) enters the
+    * label's existing vertices, after which it is `Ready`, or `Failed` with the reason (a value over
+    * `DatabaseConfig.indexedValueLimit`, or, for a unique index, a value two vertices hold). Fails `LabelTooLarge` or
+    * `PropertyKeyTooLarge` before any I/O, `IndexAlreadyExists` if the label has an index on the key, and
+    * `IndexCatalogFull` if the label has 64 indexes or the catalog is full
+    */
+  def declareIndex(label: String, key: String, unique: Boolean = false): Future[Unit] =
+    IndexAdmin.declare(this, label, key, unique)
+
+  /** Every property index, sorted by label and key; a `Building` one with the vertices its build has indexed */
+  def listIndexes(): Future[Vector[PropertyIndex]] = IndexAdmin.list(this)
 
   /** Queues the index keys the committed transaction `token` wrote as tombstones, when the cleanup runs */
   private[amoebagraph] def offerTombstones(token: UUID, keys: Vector[(IndexKind, GraphId)]): Unit =

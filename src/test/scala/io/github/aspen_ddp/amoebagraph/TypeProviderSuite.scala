@@ -1,12 +1,13 @@
 package io.github.aspen_ddp.amoebagraph
 
 import io.github.aspen_ddp.amoebagraph.impl.{AmoebaGraphTypes, LabelTreeRootManager, PropertyTreeRootManager}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexBuildTask, IndexTreeRootManager}
 import io.github.aspen_ddp.amoebagraph.impl.removal.VertexCleanupTask
 import io.github.aspen_ddp.aspen.client.AspenTypeProvider
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
-import java.util.ServiceLoader
+import java.util.{ServiceLoader, UUID}
 import scala.jdk.CollectionConverters.*
 
 /** Aspen hosts started with `--load-jars` find AmoebaGraph's types through Java's ServiceLoader */
@@ -33,3 +34,10 @@ class TypeProviderSuite extends AnyFunSuite with Matchers:
     VertexCleanupTask.isRace(Collided("raced")) shouldBe true
     VertexCleanupTask.isRace(IllegalArgumentException("a bug")) shouldBe false
     VertexCleanupTask.isRace(java.util.NoSuchElementException("no database")) shouldBe false
+
+  test("the provider yields the index tree root manager and the index build task, under their own type UUIDs"):
+    val factories = new AmoebaGraphTypes().factories
+    factories should contain(IndexTreeRootManager)
+    factories should contain(IndexBuildTask)
+    IndexTreeRootManager.typeUUID shouldBe UUID.fromString("5b0f6f9e-3c0a-4f3e-9d6e-2a7c1e4b8d10")
+    IndexBuildTask.typeUUID shouldBe UUID.fromString("9a4d2c71-6e8b-4b52-a1f3-0c5e7d9b2f64")

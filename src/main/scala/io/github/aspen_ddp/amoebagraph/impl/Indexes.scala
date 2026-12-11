@@ -57,16 +57,22 @@ object Indexes:
     * a root manager's `createInitialNode` does, each node after the first is entered into tier 1 by a
     * `SplitFinalizationAction`, which needs the tree's root manager, `manager` of the host. The host's pointer is only
     * known once it is allocated, after the nodes, so those actions are added then. The caller stores the host's
-    * pointer in the same transaction
+    * pointer in the same transaction.
+    *
+    * `hostEntries` are further keys of the host, beside the root. With `firstNode`, a tree of no entries gets its
+    * first node, empty, all the same: a tier's first node is never removed, so writes into the tree never update the
+    * host (only finalization actions do, in transactions of their own), and a transaction writing into the tree may
+    * also update the host's other keys
     */
   def newTreeHost(client: AspenClient, allocator: ObjectAllocator, nodeSize: Int, kind: TreeKind,
-                  ordering: KeyOrdering, entries: Map[Key, Value], manager: KeyValueObjectPointer => RootManager)
+                  ordering: KeyOrdering, entries: Map[Key, Value], manager: KeyValueObjectPointer => RootManager,
+                  hostEntries: Map[Key, Value] = Map(), firstNode: Boolean = false)
                  (using tx: Transaction): Future[KeyValueObjectPointer] =
     given ExecutionContext = client.clientContext
     val nodeAllocator = new NodeAllocator(client, List(allocator.allocatorId -> nodeSize))
     val laterNodes = AtomicReference(Vector.empty[(Key, ObjectPointer)])
     def chain(): Future[Option[ObjectPointer]] =
-      if entries.isEmpty then
+      if entries.isEmpty && !firstNode then
         Future.successful(None)
       else
         nodeAllocator.getAllocatorForTier(0, kind).flatMap: tier0 =>
@@ -78,7 +84,7 @@ object Indexes:
       _ <- nodeAllocator.validate(kind)
       head <- chain()
       root = Root(0, ordering, head, nodeAllocator, kind)
-      host <- allocator.allocateKeyValueObject(Map(RootKey -> Value(root.encode())))
+      host <- allocator.allocateKeyValueObject(hostEntries + (RootKey -> Value(root.encode())))
     yield
       val mgr = manager(host)
       laterNodes.get.foreach((minimum, node) => SplitFinalizationAction.addToTransaction(mgr, 1, minimum, node, tx))

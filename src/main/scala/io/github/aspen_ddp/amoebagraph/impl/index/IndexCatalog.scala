@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
 import io.github.aspen_ddp.amoebagraph.IndexState
+import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.amoebagraph.impl.records.RecordCodec
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{AspenClient, KeyValueObjectState, ConflictingRequirements, Transaction}
@@ -58,6 +59,24 @@ object IndexCatalog:
   def read(client: AspenClient, catalog: KeyValueObjectPointer, label: String): Future[LabelIndexes] =
     given ExecutionContext = client.clientContext
     client.read(catalog).map(kvos => labelIndexes(label, kvos.contents.get(labelKey(label)), generation(kvos)))
+
+  /** As `read`, with the bytes the catalog's other keys take (`pairSize`), the generation key included */
+  def readWithOthers(client: AspenClient, catalog: KeyValueObjectPointer,
+                     label: String): Future[(LabelIndexes, Int)] =
+    given ExecutionContext = client.clientContext
+    val key = labelKey(label)
+    client.read(catalog).map: kvos =>
+      val others = kvos.contents.iterator.filter(_._1 != key).map((k, vs) => pairSize(k, vs.value.bytes)).sum
+      (labelIndexes(label, kvos.contents.get(key), generation(kvos)), others)
+
+  /** The bytes one key of the catalog takes in the object: the key, its value, and what Aspen keeps with each pair
+    * (`Limits.PairOverhead`)
+    */
+  def pairSize(key: Key, value: Array[Byte]): Int = key.bytes.length + value.length + Limits.PairOverhead
+
+  /** The bytes the label's key takes holding `definitions` */
+  def labelSize(label: String, definitions: Vector[IndexDefinition]): Int =
+    pairSize(labelKey(label), RecordCodec.encodeDefinitions(definitions))
 
   def readAll(client: AspenClient, catalog: KeyValueObjectPointer): Future[Vector[LabelIndexes]] =
     given ExecutionContext = client.clientContext

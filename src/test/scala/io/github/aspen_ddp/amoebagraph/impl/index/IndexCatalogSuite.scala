@@ -99,3 +99,46 @@ class IndexCatalogSuite extends GraphTestSuite:
       .map(_ => "committed").recover { case _: TransactionAborted => "aborted" }
     yield
       outcome shouldBe "aborted"
+
+  /** Whether a transaction staging `definitions` for `read` commits */
+  private def commits(db: io.github.aspen_ddp.amoebagraph.GraphDatabase, read: LabelIndexes,
+                      definitions: Vector[IndexDefinition])(using ExecutionContext): Future[Boolean] =
+    client.transact: tx =>
+      given Transaction = tx
+      IndexCatalog.stageWrite(db.indexCatalog, read, definitions)
+      Future.unit
+    .map(_ => true).recover { case _: TransactionAborted => false }
+
+  atest("a write of an absent label commits without being marked replay-safe"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      read <- IndexCatalog.read(client, db.indexCatalog, "Person")
+      // An unpinned transaction is refused when built, so committing shows the generation key pinned it
+      ok <- commits(db, read, Vector(definition("a", false, IndexState.Ready, db.removalRegister)))
+      _ <- waitForTransactionsToComplete()
+      after <- IndexCatalog.read(client, db.indexCatalog, "Person")
+    yield
+      ok shouldBe true
+      after.generationCounter shouldBe read.generationCounter + 1
+      after.generation should not be read.generation
+
+  atest("writes of two labels from the same generation: the second aborts, a fresh read commits"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      host = db.removalRegister
+      a <- IndexCatalog.read(client, db.indexCatalog, "A")
+      b <- IndexCatalog.read(client, db.indexCatalog, "B")
+      first <- commits(db, a, Vector(definition("x", false, IndexState.Ready, host)))
+      _ <- waitForTransactionsToComplete()
+      second <- commits(db, b, Vector(definition("y", false, IndexState.Ready, host)))
+      fresh <- IndexCatalog.read(client, db.indexCatalog, "B")
+      third <- commits(db, fresh, Vector(definition("y", false, IndexState.Ready, host)))
+      _ <- waitForTransactionsToComplete()
+      all <- IndexCatalog.readAll(client, db.indexCatalog)
+    yield
+      first shouldBe true
+      second shouldBe false
+      third shouldBe true
+      all.map(_.label) shouldBe Vector("A", "B")

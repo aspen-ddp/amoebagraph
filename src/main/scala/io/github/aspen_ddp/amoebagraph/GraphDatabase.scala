@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, NoSuchDatabase, ReadConflict, TooManyCollisions, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
+import io.github.aspen_ddp.amoebagraph.impl.index.IndexCatalog
 import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, LabelSweep, TombstoneSweep}
 import io.github.aspen_ddp.amoebagraph.impl.users.UserStore
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction, TransactionAborted, TransactionOutcomeUnknown}
@@ -224,8 +225,9 @@ object GraphDatabase:
             (fm, kind) => fm.flatMap(m => newHost().map(host => m + (kind -> host)))
           // Before the root, which holds its pointer
           register <- indexAllocator.allocateKeyValueObject(Map())
-          // Empty: the property indexes' definitions, a key a label (`IndexCatalog`)
-          catalog <- indexAllocator.allocateKeyValueObject(Map())
+          // The property indexes' definitions, a key a label, and the generation (`IndexCatalog`)
+          catalog <- indexAllocator.allocateKeyValueObject(
+            Map(IndexCatalog.GenerationKey -> IndexCatalog.generationValue(0)))
           rootPointer <- indexAllocator.allocateKeyValueObject(
             DatabaseRoot(uuid, limits.config, hosts, register, None, catalog).content)
           _ <- client.prepareRegisterObject(uuid, rootPointer)

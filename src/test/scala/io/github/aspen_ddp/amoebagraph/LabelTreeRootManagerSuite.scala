@@ -129,18 +129,23 @@ class LabelTreeRootManagerSuite extends GraphTestSuite:
       _ <- waitForTransactionsToComplete()
       mgr <- stateOf(db, "empty").map(s => new LabelTreeRootManager(client, host(s)))
       vertices <- Future.sequence(Seq("a", "b").map(v => db.reads.vertex(id(v)).map(_.get)))
-      // Each guards the empty tree, its pin a version bump of a vertex of its own; both commit together
+      // Each guards the empty tree, its pin a version bump of a vertex of its own; both commit together, their Accepts
+      // held until both have committed, so neither can wait for the other
       staged <- Future.sequence(vertices.map: rv =>
         val tx = client.newTransaction()
         given Transaction = tx
         mgr.prepareGuardEmpty().map: guarded =>
           tx.bumpVersion(rv.pointer, rv.state.revision)
           tx -> guarded)
+      hold = AcceptHold()
+      _ = hold.start()
       _ <- Future.sequence(staged.map(_._1.commit()))
+      together = hold.release()
       _ <- waitForTransactionsToComplete()
       after <- Future.sequence(vertices.map(rv => client.readMetadata(rv.pointer).map(_.revision)))
     yield
       staged.map(_._2) should be (Seq(true, true))
+      together should be (true)
       after.zip(vertices.map(_.state.revision)).count(_ == _) should be (0)
 
   atest("label trees are opened and created with the label tree root manager"):

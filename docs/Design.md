@@ -144,8 +144,8 @@ read set). `commit`:
 3. Stages one Aspen transaction: one update per object at the revision read, allocations with their pointers stored,
    one batch per index or tree, deletions. It always contains a pin, and is held to the byte budget. The read set is
    checked in it: each object read and not written gets a shared lock at its revision as read, and each index or
-   label tree key read and not written a shared key guard, at its revision or absent; so transactions that read the
-   same vertex do not collide over it.
+   label tree key read and not written a shared key guard, at its revision or absent, as does the root key of each
+   property tree read empty; so transactions that read the same vertex do not collide over it.
 4. On a collision, re-reads and replays the buffered operations (up to 10 attempts, randomized backoff), unless a
    read-set object changed, which fails `ReadConflict` so the caller reruns its logic (`withRetries` does that).
    A collision is an attempt that lost a race on what it only writes: its Aspen transaction aborted at commit; an

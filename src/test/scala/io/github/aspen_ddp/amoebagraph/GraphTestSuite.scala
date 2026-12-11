@@ -3,6 +3,10 @@ package io.github.aspen_ddp.amoebagraph
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{PoolObjectAllocatorId, RegisteredTypeFactory}
 
+import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
+
+import java.util.concurrent.{CompletableFuture, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future}
 
 /** Runs each test against a fresh in-memory Aspen system, in which `newDatabase` creates databases */
@@ -28,3 +32,37 @@ class GraphTestSuite extends IntegrationTestSuite:
       _ <- waitForTransactionsToComplete()
     yield
       db
+
+  /** Holds back every Accept from `start` until `release`: no store learns a transaction's outcome, so each commit
+    * vote keeps its locks, while each client still completes its commit from the votes alone. A commit whose locks
+    * collide with a held one's cannot take its turn behind it, and waits; so 10 seconds after `start` the Accepts are
+    * delivered regardless. Created before the commits it holds
+    */
+  final class AcceptHold(using ec: ExecutionContext):
+    private val lock = new Object
+    private var holding = false
+    private var held = List.empty[TxMessage]
+    private val released = AtomicBoolean(false)
+    net.dropTxMessage = m => lock.synchronized:
+      m match
+        case a: TxAccept if holding =>
+          held = held :+ a
+          true
+        case _ => false
+
+    def start(): Unit =
+      lock.synchronized { holding = true }
+      // On the test's context, as the network's events must be
+      CompletableFuture.delayedExecutor(10, TimeUnit.SECONDS, ec.execute(_)).execute(() => release())
+
+    /** Delivers the Accepts held, once. Yields whether they were still held: false if the deadline released them */
+    def release(): Boolean =
+      if released.compareAndSet(false, true) then
+        val toDeliver = lock.synchronized:
+          holding = false
+          net.dropTxMessage = _ => false
+          held
+        toDeliver.foreach(net.deliverTransactionMessage)
+        true
+      else
+        false

@@ -3,8 +3,8 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import io.github.aspen_ddp.amoebagraph.GraphDatabase
 import io.github.aspen_ddp.amoebagraph.error.ReadConflict
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, Indexes}
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
+import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAbsent, KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyAlreadyExists, KeyValueObjectPointer, ObjectId, ObjectPointer, ObjectRevision}
 
@@ -87,16 +87,12 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
     * counted in `bytes`. A key read that changed since fails `ReadConflict`; other failures of the batch are left to
     * the caller
     *
-    * @param requireAtRevision keys the caller requires at a revision, alongside those the read set adds; one the read
-    *                          set or the batch's writes already cover is left to them. A `KeyNotAtRevision` on such a
-    *                          key is left to the caller
     * @param guardAtRevision keys the caller guards at a revision, shared, alongside those the read set adds; one the
-    *                        read set, the batch's writes or `requireAtRevision` already cover is left to them. A
-    *                        `KeyNotAtRevision` on such a key is left to the caller
+    *                        read set or the batch's writes already cover is left to them. A `KeyNotAtRevision` on
+    *                        such a key is left to the caller
     */
   def stageBatch(ref: IndexRef, tree: TieredKeyValueList, inserts: List[TKVLInsert], deletes: List[Key],
-                 bytes: StagedBytes, requireAtRevision: List[(Key, ObjectRevision)] = Nil,
-                 guardAtRevision: List[(Key, ObjectRevision)] = Nil)
+                 bytes: StagedBytes, guardAtRevision: List[(Key, ObjectRevision)] = Nil)
                 (using Transaction): Future[Unit] =
     val read = keys.getOrElse(ref, Map())
     def mismatch = throw ReadConflict()
@@ -121,21 +117,19 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
     // Deleting a key read absent is a requirement that it stays absent: there is nothing to delete
     val absentDeletes = plainDeletes.filter(k => read.get(k).contains(None)).toSet
     // A guard may not name a key the batch writes or requires: each key read and unwritten is guarded, and the
-    // caller's keys go to whichever of them does not cover them already
+    // caller's keys only where the read set and the writes do not cover them already
     val unwritten = read.filter((k, _) => !written.contains(k) && !deletes.contains(k))
-    def uncovered(k: Key) = !read.contains(k) && !written.contains(k) && !deletes.contains(k)
-    val required = requireAtRevision.filter((k, _) => uncovered(k))
     val requireAbsent = absentDeletes.toList
-    val guarded = guardAtRevision.filter((k, _) => uncovered(k) && !required.exists(_._1 == k))
+    val guarded = guardAtRevision.filter((k, _) => !read.contains(k) && !written.contains(k) && !deletes.contains(k))
     val guardAt = unwritten.collect { case (k, Some(rev)) => k -> rev }.toList ++ guarded
     val guardAbsent = unwritten.collect { case (k, None) => k }.toList
-    if checkedInserts.isEmpty && deletes.isEmpty && required.isEmpty && guardAt.isEmpty && guardAbsent.isEmpty then
+    if checkedInserts.isEmpty && deletes.isEmpty && guardAt.isEmpty && guardAbsent.isEmpty then
       Future.unit
     else
-      bytes.add((required ++ guardAt).map(_._1.bytes.length.toLong).sum +
+      bytes.add(guardAt.map(_._1.bytes.length.toLong).sum +
         (requireAbsent ++ guardAbsent).map(_.bytes.length.toLong).sum)
       tree.prepareUpdates(checkedInserts, plainDeletes.filterNot(absentDeletes.contains), deletesAtRevision,
-        required, requireAbsent, guardAt, guardAbsent)
+        requireAbsent = requireAbsent, guardAtRevision = guardAt, guardAbsent = guardAbsent)
       .recoverWith:
         case _: KeyNotAbsent => Future.failed(ReadConflict())
         case e: KeyNotAtRevision if read.contains(e.key) => Future.failed(ReadConflict())
@@ -143,8 +137,9 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
 
   /** Checks each object read, after everything else is staged: an object at a revision other than the one read fails
     * `ReadConflict`, as does one deleted since; one the transaction does not update gets a shared lock at its revision.
-    * The root key of each property tree read empty is checked alike, with a requirement-only update of its host. A
-    * host the transaction updates needs none: every update of a host requires its root key at the revision the
+    * The root key of each property tree read empty is checked alike, with a shared guard on its host's root key at
+    * the revision read, so transactions that read one empty tree do not collide over it. A host the transaction
+    * updates needs none: every update of a host requires its root key at the revision the
     * attempt read (a root manager's root change, `Allocation.deleteTreeHost`), which equals the caller's.
     *
     * @param writtenTrees the hosts of the property trees the attempt writes into. After an unknown outcome, a tree
@@ -168,7 +163,10 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
       trees.zip(treesNow).foreach:
         case ((host, rev), now) =>
           check(host, rev, now, tx.updates(host) || writtenTrees.contains(host.id)):
-            tx.update(host, None, None, KeyValueUpdate.KeyRevision(Indexes.RootKey, rev) :: Nil, Nil)
+            // Aborts if refused (another guard of the host by this transaction contradicts it), as Aspen's
+            // `KVObjectRootManager.prepareGuardEmpty` does
+            try tx.guardKeys(host, None, List(SharedKeyGuard.Item.Present(Indexes.RootKey, rev)))
+            catch case err: ConflictingRequirements => tx.abortAndThrow(err)
 
 private[commit] object ReadValidation:
 

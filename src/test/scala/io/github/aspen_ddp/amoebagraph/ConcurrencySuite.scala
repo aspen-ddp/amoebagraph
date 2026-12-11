@@ -9,11 +9,10 @@ import io.github.aspen_ddp.amoebagraph.impl.tombstones.LabelDeletion
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
 import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, ObjectPointer, ObjectRevision}
 
 import java.util.UUID
-import java.util.concurrent.{CompletableFuture, ThreadLocalRandom, TimeUnit}
+import java.util.concurrent.{ThreadLocalRandom, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.duration.Duration
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -54,37 +53,19 @@ class ConcurrencySuite extends GraphTestSuite:
       new CommitAttempt(db, ops, tx.token, may.isDefined, afterPlan, readSet = tx.readSet).run())
 
   /** Commits each transaction's operations with the commit loop, all at once. Every first attempt waits, staged and
-    * validated, until all of them are, so they commit together. From then until every first attempt has settled, every
-    * Accept is held back: no store learns an outcome, so each commit vote keeps its locks, and a commit whose locks
-    * collide with another's cannot take its turn behind it. Such a commit waits on the held locks, so the Accepts are
-    * delivered after 10 seconds regardless. Later attempts neither wait nor find anything held.
+    * validated, until all of them are, so they commit together, and their Accepts are held (`AcceptHold`) until every
+    * first attempt has settled. Later attempts neither wait nor find anything held.
     *
     * Yields each commit's attempt count, and whether every first attempt settled while the Accepts were held: false
     * when a commit had to wait for another to finish
     */
   private def commitTogether(db: GraphDatabase, commits: Vector[(GraphTransaction, Vector[Operation])])
                             (using ExecutionContext): Future[(Vector[Int], Boolean)] =
-    val lock = new Object
-    var holding = false
-    var held = List.empty[TxMessage]
-    net.dropTxMessage = m => lock.synchronized:
-      m match
-        case a: TxAccept if holding =>
-          held = held :+ a
-          true
-        case _ => false
+    val hold = AcceptHold()
     val staged = AtomicInteger()
     val allStaged = Promise[Unit]()
     val settled = AtomicInteger()
-    val allSettled = AtomicBoolean(false)
-    val released = AtomicBoolean(false)
-    def release(): Unit =
-      if released.compareAndSet(false, true) then
-        val toDeliver = lock.synchronized:
-          holding = false
-          net.dropTxMessage = _ => false
-          held
-        toDeliver.foreach(net.deliverTransactionMessage)
+    val together = AtomicBoolean(false)
     val loops = commits.map: (tx, ops) =>
       val attempts = AtomicInteger()
       CommitLoop.run(10, _ => Duration.Zero, may =>
@@ -92,10 +73,7 @@ class ConcurrencySuite extends GraphTestSuite:
         val barrier = () =>
           if first then
             if staged.incrementAndGet() == commits.size then
-              lock.synchronized { holding = true }
-              // On the test's context, as the network's events must be
-              val ec = summon[ExecutionContext]
-              CompletableFuture.delayedExecutor(10, TimeUnit.SECONDS, ec.execute(_)).execute(() => release())
+              hold.start()
               allStaged.success(())
             allStaged.future
           else Future.unit
@@ -103,12 +81,10 @@ class ConcurrencySuite extends GraphTestSuite:
           beforeCommit = barrier).run()
         if first then
           attempt.onComplete: _ =>
-            if settled.incrementAndGet() == commits.size then
-              allSettled.set(!released.get)
-              release()
+            if settled.incrementAndGet() == commits.size then together.set(hold.release())
         attempt)
       .map(_ => attempts.get)
-    Future.sequence(loops).map(_ -> allSettled.get)
+    Future.sequence(loops).map(_ -> together.get)
 
   atest("concurrent commits adding vertices to one existing label all commit at their first attempt"):
     given ExecutionContext = executionContext
@@ -144,6 +120,32 @@ class ConcurrencySuite extends GraphTestSuite:
     yield
       seen1.isDefined should be(true)
       seen2.isDefined should be(true)
+      together should be(true)
+      attempts should be(Vector(1, 1))
+      b should be(Some(str("1")))
+      c should be(Some(str("2")))
+
+  atest("two readers of one empty property tree, each writing another vertex, both commit at their first attempt"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commit(db): tx =>
+        Seq("a", "b", "c").foreach(v => tx.addVertex(id(v), "person"))
+      _ <- withEmptyTree(db, id("a"))
+      tx1 = db.newTransaction()
+      tx2 = db.newTransaction()
+      seen1 <- tx1.vertexProperty(id("a"), "k")
+      seen2 <- tx2.vertexProperty(id("a"), "k")
+      (attempts, together) <- commitTogether(db, Vector(
+        tx1 -> Vector(Operation.SetVertexProperty(id("b"), "p", str("1"))),
+        tx2 -> Vector(Operation.SetVertexProperty(id("c"), "p", str("2")))))
+      _ <- waitForTransactionsToComplete()
+      b <- db.vertexProperty(id("b"), "p")
+      c <- db.vertexProperty(id("c"), "p")
+    yield
+      seen1 should be(None)
+      seen2 should be(None)
+      tx1.readSet.emptyTrees.size should be(1)
       together should be(true)
       attempts should be(Vector(1, 1))
       b should be(Some(str("1")))

@@ -295,7 +295,7 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       attempts.get shouldBe 2
       found shouldBe Set(("a@x", "a"))
 
-  atest("an edge-only commit does not read the catalog"):
+  atest("an edge-only commit reads no vertex label's catalog key"):
     given ExecutionContext = executionContext
     val attempts = AtomicInteger()
     for

@@ -7,9 +7,7 @@ import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttemp
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
-/** Committed lookups of edge indexes. Each test creates its edges first, then declares and builds the index (commits
-  * do not maintain edge indexes yet)
-  */
+/** Committed lookups of edge indexes. Each test creates its edges first, then declares and builds the index */
 class EdgeIndexLookupSuite extends SystemTaskSuite:
 
   private val Kind = IndexedElement.Edge

@@ -1,10 +1,10 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
-import io.github.aspen_ddp.amoebagraph.{GraphDatabase, GraphId}
+import io.github.aspen_ddp.amoebagraph.{GraphDatabase, GraphId, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.{Indexes, Limits}
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees}
 import io.github.aspen_ddp.amoebagraph.error.UniqueValueInUse
-import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, RecordCodec, UniqueEntry}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeIndexEntry, LabelEntry, RecordCodec, UniqueEntry}
 import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAbsent, KeyNotAtRevision, TKVLInsert}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, KeyValueObjectPointer,
@@ -14,8 +14,9 @@ import io.github.aspen_ddp.aspen.common.transaction.SharedKeyGuard
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
 
-/** Stages a commit's changes to its vertices' property indexes (`AttemptPlan.indexChanges`), and guards the catalog key
-  * of each label the plan read (`AttemptPlan.catalog`). Used for one staging pass.
+/** Stages a commit's changes to its vertices' and edges' property indexes (`AttemptPlan.indexChanges`), and guards the
+  * catalog key of each label the plan read (`AttemptPlan.catalog`), vertex and edge labels alike. Used for one staging
+  * pass.
   *
   * The guard is a standalone shared guard, at the key's revision as read or absent (`IndexCatalog.guard`): any number
   * of commits of one label proceed together, while a declaration, a drop or a build's change of state, which write
@@ -24,7 +25,8 @@ import scala.concurrent.{ExecutionContext, Future}
   * maintains the indexes it then finds.
   *
   * Each index tree gets one batch. A non-unique index deletes the key of the old value and inserts that of the new
-  * value, its entry the vertex's pointer and creating token. Every old value's key is bound as the planner read it,
+  * value, its entry the vertex's pointer and creating token (`LabelEntry`), or the edge's id, its ends' ids and
+  * pointers, and its creating token (`EdgeIndexEntry`). Every old value's key is bound as the planner read it,
   * in the batch: deleted at its revision as read, or guarded absent when it was read absent. The vertex's property
   * changes are serialised by the object holding the property, written at its revision as read, but a build step only
   * shared-locks that object and writes no revision of it: a step that read the vertex before the commit and enters
@@ -34,7 +36,10 @@ import scala.concurrent.{ExecutionContext, Future}
   * deletes it; a commit committing first fails the step's lock. A durable removal writes neither the vertex nor its
   * tree: it shared-locks what holds its indexed values instead (`AttemptPlan.indexLocks`), and a property change
   * guards the vertex's key in the vertex index (`AttemptPlan.vertexIndexGuards`), so the two collide whichever
-  * commits first. A vertex removed and created again under one label with one value deletes nothing: the insert
+  * commits first. An edge's values are serialised the same way, by its copies or its property tree, and a change of
+  * them guards the edge's key in the edge index (`AttemptPlan.edgeIndexGuards`, staged with the edge index's batch),
+  * which its removal and its durable cleanup tombstone. A vertex or edge removed and created again under one label
+  * with one value deletes nothing: the insert
   * overwrites its entry, and that key carries no other requirement. An index tree is created with its first node, so
   * a batch never rewrites the tree's host.
   *
@@ -55,10 +60,11 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
   private given ExecutionContext = db.client.clientContext
 
   /** @param pointers the pointer of each vertex the plan creates, or changes and does not remove
-    * @param token the commit's token: the creating token of the vertices it creates
+    * @param token the commit's token: the creating token of the vertices and edges it creates
     */
   def stage(plan: AttemptPlan, pointers: Map[GraphId, DataObjectPointer], token: UUID)
            (using tx: Transaction): Future[Unit] =
+    val entries = Entries(plan, pointers, token)
     plan.catalog.values.foreach: read =>
       bytes.add(IndexCatalog.labelKey(read.element, read.label).bytes.length + Limits.PairOverhead)
       IndexCatalog.guard(db.indexCatalog, read)
@@ -78,7 +84,7 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
     val byTree = plan.indexChanges.groupBy(_.definition.host)
     sequentially(byTree.toVector.sortBy(_._1.id.toString)): (host, changes) =>
       if changes.head.definition.unique then stageUnique(host, changes, pointers, token)
-      else stageNonUnique(host, changes, pointers, token)
+      else stageNonUnique(host, changes, entries)
     .map(_ => ())
     .recoverWith:
       // A key read at a revision, or absent, and changed since: a build step entering an old value after the plan
@@ -87,13 +93,25 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
       case e @ (_: KeyNotAtRevision | _: KeyNotAbsent) =>
         Future.failed(Collided(s"a property index changed under the commit: $e"))
 
-  private def stageNonUnique(host: KeyValueObjectPointer, changes: Vector[IndexChange],
-                             pointers: Map[GraphId, DataObjectPointer], token: UUID)
+  /** The entry a non-unique index holds for a change's new value. An edge's ends' pointers are the plan's, for a vertex
+    * it creates or changes, or else those of the edge as read: its outgoing vertex, and its copy's other end
+    */
+  private final case class Entries(plan: AttemptPlan, pointers: Map[GraphId, DataObjectPointer], token: UUID):
+    private val edgesRead = plan.edges.flatMap(e => e.found.map(e.change.id -> _)).toMap
+
+    def apply(c: IndexChange): Value = c.element match
+      case IndexedElement.Vertex => Value(RecordCodec.encode(LabelEntry(pointers(c.id), c.entryToken(token))))
+      case IndexedElement.Edge =>
+        val (outId, inId) = c.ends.get
+        val read = edgesRead.get(c.id)
+        val out = pointers.get(outId).orElse(read.map(_.outVertex.pointer)).get
+        val in = pointers.get(inId).orElse(read.map(_.copy.other)).get
+        Value(RecordCodec.encode(EdgeIndexEntry(c.id, outId, out, inId, in, c.entryToken(token))))
+
+  private def stageNonUnique(host: KeyValueObjectPointer, changes: Vector[IndexChange], entries: Entries)
                             (using Transaction): Future[Unit] =
     val inserts = changes.flatMap: c =>
-      c.newValue.map: value =>
-        val entry = LabelEntry(pointers(c.id), c.entryToken(token))
-        TKVLInsert(IndexKeys.entryKey(value, c.id), Value(RecordCodec.encode(entry)))
+      c.newValue.map(value => TKVLInsert(IndexKeys.entryKey(value, c.id), entries(c)))
     val inserted = inserts.map(_.key).toSet
     val old = changes.flatMap(c => c.oldKey.map(_ -> c.oldRevision)).filterNot((k, _) => inserted(k)).distinct
     val deletes = old.collect { case (k, Some(revision)) => k -> revision }

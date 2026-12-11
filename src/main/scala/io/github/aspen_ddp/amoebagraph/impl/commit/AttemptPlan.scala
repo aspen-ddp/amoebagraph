@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.{Edge, GraphId}
+import io.github.aspen_ddp.amoebagraph.{Edge, GraphId, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.{LabelHost, ReadEdge, ReadIndexEntry, ReadNode, ReadTree, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, IndexKeys, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{PropertyPlan, ValueDecision}
@@ -71,10 +71,15 @@ final case class DurableRemoval(read: ReadVertex, index: ReadIndexEntry,
                                 in: CopiesRead = CopiesRead.Embedded(Vector())):
   def id: GraphId = read.record.id
 
-/** An edge's removal as planned: the edge, its key's entry in the edge index, and what its properties hold, which
-  * both copies share and which are deleted once
+/** An edge's removal as planned: the edge, its key's entry in the edge index, what its properties hold, which both
+  * copies share and which are deleted once, and the copy as read (in its outgoing vertex, or in a vertex removed
+  * inline with it)
   */
-final case class EdgeRemoval(edge: Edge, index: ReadIndexEntry, props: OwnedObjects)
+final case class EdgeRemoval(edge: Edge, index: ReadIndexEntry, props: OwnedObjects, copy: EdgeCopy):
+  /** Every property the edge holds, as read: embedded in the copy, or in its property tree, read whole */
+  def held: Map[String, StoredValue] = copy.properties match
+    case PropertySet.Embedded(entries) => entries
+    case PropertySet.Tree(_) => props.tree.fold(Map())(_.values)
 
 /** One vertex's change as planned.
   *
@@ -129,25 +134,29 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
   def writesExisting: Boolean =
     (change.created.isEmpty && !change.removesExisting && props.changesProperties) || (writesIndex && index.isDefined)
 
-/** One vertex's change in one property index, of label `label`: the entry of its old value goes, and one of its new
-  * value comes. old/new are the raw values; None: the vertex did not / will not hold the key. A vertex the
+/** One vertex's or edge's change in one property index, of label `label`: the entry of its old value goes, and one of
+  * its new value comes. old/new are the raw values; None: the vertex or edge did not / will not hold the key. One the
   * transaction removes and creates again has two: its removal, under the label read, and its creation
   *
-  * @param token the creating token of a vertex that exists (or is removed), which its entries hold; None for a vertex
-  *              the transaction creates, whose creating token is the commit's
+  * @param token the creating token of a vertex or edge that exists (or is removed), which its entries hold; None for
+  *              one the transaction creates, whose creating token is the commit's
   * @param oldEntry for a unique index, the entry of the old value's key and the key's revision, as read; None when
   *                 the key was absent or there is no old value
   * @param newEntry for a unique index, the entry of the new value's key and the key's revision, as read; None when
   *                 the key was absent or there is no new value
   * @param oldRevision for a non-unique index, the revision of the old value's key (`oldKey`) as read; None when the
   *                    key was absent or there is no old value
+  * @param element whether `id` is a vertex's or an edge's, the index one of the label's vertices or edges
+  * @param ends for an edge, its outgoing and incoming vertices' ids: a new entry names them
   */
 final case class IndexChange(definition: IndexDefinition, label: String, id: GraphId,
                              oldValue: Option[ByteString], newValue: Option[ByteString],
                              token: Option[UUID] = None,
                              oldEntry: Option[(UniqueEntry, ObjectRevision)] = None,
                              newEntry: Option[(UniqueEntry, ObjectRevision)] = None,
-                             oldRevision: Option[ObjectRevision] = None):
+                             oldRevision: Option[ObjectRevision] = None,
+                             element: IndexedElement = IndexedElement.Vertex,
+                             ends: Option[(GraphId, GraphId)] = None):
   /** The creating token of the vertex's new entry: its own, or the commit's for a vertex the commit creates */
   def entryToken(commitToken: UUID): UUID = token.getOrElse(commitToken)
 
@@ -187,14 +196,19 @@ enum IndexLock:
   * @param edgeLabelHosts the same for each label of a new or removed edge
   * @param register the removal register as the attempt read it: whenever an operation names an edge or removes a
   *                 vertex
-  * @param catalog the index catalog's key of each label of a vertex the plan adds, removes or whose properties it
-  *                changes, as read; the commit guards each at its revision as read, or absent
-  * @param indexChanges each vertex's change in each index of its label that commits maintain (Building or Ready),
-  *                     only those whose old and new values differ
+  * @param catalog the index catalog's key of each label of a vertex or edge the plan adds, removes or whose
+  *                properties it changes, by element and label, as read; the commit guards each at its revision as
+  *                read, or absent
+  * @param indexChanges each vertex's and edge's change in each index of its label that commits maintain (Building or
+  *                     Ready), only those whose old and new values differ
   * @param vertexIndexGuards the revision of the vertex index key, as read, of each vertex that exists, is not removed
   *                          and has index changes: the commit guards it there, shared, so a durable removal of the
   *                          vertex, which tombstones the key and writes nothing else a property change writes,
   *                          collides with the change rather than leave an entry of a removed vertex
+  * @param edgeIndexGuards the revision of the edge index key, as read, of each edge that exists, is not removed and
+  *                        has index changes: the commit guards it there, shared, so its removal or its durable
+  *                        cleanup, which tombstone the key, collide with the change rather than leave an entry of a
+  *                        removed edge
   * @param indexLocks the objects holding the indexed values of each vertex removed durably, as read: the commit
   *                   shared-locks them, so a change of those values racing the removal collides with it
   */
@@ -202,10 +216,11 @@ final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePla
                              vertexLabelHosts: Map[String, Option[LabelHost]],
                              edgeLabelHosts: Map[String, Option[LabelHost]],
                              register: Option[RemovalRegister] = None,
-                             catalog: Map[String, LabelIndexes] = Map(),
+                             catalog: Map[(IndexedElement, String), LabelIndexes] = Map(),
                              indexChanges: Vector[IndexChange] = Vector(),
                              vertexIndexGuards: Map[GraphId, ObjectRevision] = Map(),
-                             indexLocks: Vector[IndexLock] = Vector()):
+                             indexLocks: Vector[IndexLock] = Vector(),
+                             edgeIndexGuards: Map[GraphId, ObjectRevision] = Map()):
   /** Whether any object that exists is written. Exact: the commit's pin depends on it */
   def writesExisting: Boolean = vertices.exists(_.writesExisting) || edges.exists(_.writesExisting)
 

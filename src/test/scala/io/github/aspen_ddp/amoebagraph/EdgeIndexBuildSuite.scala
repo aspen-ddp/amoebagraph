@@ -16,8 +16,8 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
 /** Declaring an index on an edge label builds it over the label's existing edges (`IndexBuild`'s edge step), run by
-  * the build task (`IndexBuildTask`) or by steps run directly. Commits do not maintain edge indexes yet: these tests
-  * change nothing after a build but inside a step's window.
+  * the build task (`IndexBuildTask`) or by steps run directly. Commits maintain edge indexes
+  * (`EdgeIndexMaintenanceSuite`).
   *
   * As in `OverflowSuite`, the node allocator's objects are 8 KiB (`testPoolMaxSliceSize`), so a vertex with some
   * tens of edges overflows to lists, and the limits are lowered with it

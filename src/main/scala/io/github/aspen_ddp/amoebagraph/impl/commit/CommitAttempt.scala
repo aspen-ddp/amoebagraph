@@ -21,8 +21,8 @@ import scala.concurrent.{ExecutionContext, Future}
   * (`VertexChange`, `EdgeChange`) and plans each object's new state with the pure planners. Only then is the Aspen
   * transaction staged: new objects allocated pointer first, one update per object, one `prepareUpdates` batch per tree.
   * The vertices removed durably (`DurableRemoval`) are added to the removal register, and one cleanup task enrolled
-  * for them, in the same transaction, as are the vertices' property index entries (`PropertyIndexStaging`), with a
-  * guard of each label's index catalog key the plan read. Last, the transaction's read set is validated
+  * for them, in the same transaction, as are the vertices' and edges' property index entries (`PropertyIndexStaging`),
+  * with a guard of each label's index catalog key the plan read. Last, the transaction's read set is validated
   * (`ReadValidation`): a change to what the caller read fails `ReadConflict`, while a change to what the attempt only
   * writes is a collision, replayed by the next attempt.
   *
@@ -315,7 +315,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         plan.vertexIndexGuards.toList.map((id, revision) => ObjectReads.idKey(id) -> revision))
       _ <- indexes.stageIdIndex(IndexKind.Edge, plan.edges.filter(_.writesIndex).map: e =>
         indexWrite(e.change.id, e.index,
-          e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId), token))))
+          e.change.created.fold(IndexEntry.Removed(token))(ed => IndexEntry.Live(pointers(ed.outId), token))),
+        plan.edgeIndexGuards.toList.map((id, revision) => ObjectReads.idKey(id) -> revision))
       _ <- indexes.stageLabels(IndexKind.VertexLabel, plan.vertexLabelHosts,
         plan.vertices.flatMap(v =>
           v.change.created.map(l => (l, v.change.id, LabelEntry(pointers(v.change.id), token)))),
@@ -324,7 +325,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       _ <- indexes.stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts,
         newEdges.map(e => (e.label, e.id, LabelEntry(pointers(e.outId), token))),
         removedEdges.map(r => (r.edge.label, r.edge.id)))
-      // The vertices' property index entries, in the transaction that changes their values
+      // The vertices' and edges' property index entries, in the transaction that changes their values
       _ <- PropertyIndexStaging(db, indexes.validation, summon[StagedBytes]).stage(plan, pointers, token)
       _ <- stageDurableRemovals(plan.register, durableVertices)
       _ <- indexes.stageReadsElsewhere()

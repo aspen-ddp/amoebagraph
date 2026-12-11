@@ -67,6 +67,19 @@ object IndexCatalog:
     client.read(catalog).map(kvos =>
       labelIndexes(element, label, kvos.contents.get(labelKey(element, label)), generation(kvos)))
 
+  /** As `read`, for each of `labels`, in one read of the catalog; no read when `labels` is empty */
+  def readLabels(client: AspenClient, catalog: KeyValueObjectPointer, labels: Vector[(IndexedElement, String)])
+      : Future[Map[(IndexedElement, String), LabelIndexes]] =
+    given ExecutionContext = client.clientContext
+    if labels.isEmpty then
+      Future.successful(Map())
+    else
+      client.read(catalog).map: kvos =>
+        val gen = generation(kvos)
+        labels.distinct.map: (element, label) =>
+          (element, label) -> labelIndexes(element, label, kvos.contents.get(labelKey(element, label)), gen)
+        .toMap
+
   /** As `read`, with the bytes the catalog's other keys take (`pairSize`), the generation key included */
   def readWithOthers(client: AspenClient, catalog: KeyValueObjectPointer, element: IndexedElement,
                      label: String): Future[(LabelIndexes, Int)] =

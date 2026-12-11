@@ -189,8 +189,8 @@ single-edge change always fits.
 ### Removing a vertex
 
 A vertex removal is **inline** when it touches at most 1000 objects and the plan fits the budget: its edges' copies in
-every neighbour, their index and label entries, property trees and large values, and the vertex's own objects all go in
-the one transaction.
+every neighbour, their index and label entries, their property index entries (each counted as one object), property
+trees and large values, and the vertex's own objects all go in the one transaction.
 
 Otherwise it is **durable**. The commit tombstones the vertex's index entry, removes its label entry, adds it to the
 register (from which point its edges disappear from every read and commit) and enrolls one Aspen system durable task for
@@ -367,13 +367,18 @@ reached, has no entry: commits treat it as unindexed, and the build fails the in
 ### Commits
 
 Each attempt of a commit that adds or removes a vertex, or sets or removes a vertex's property, reads the catalog key of
-each such vertex's label (the label it is created with, or the label read), once per label. Edge-only commits read no
-catalog key. For each `Building` or `Ready` index of the label the planner works out the vertex's old and new value,
-and plans a change only where they differ:
+each such vertex's label (the label it is created with, or the label read), once per label. Likewise a commit that adds
+an edge, removes one (directly, or with a vertex it removes inline), or sets or removes an edge's property reads the
+edge catalog key of each such edge's label. The keys come from one read of the catalog; a commit with none of these
+operations reads none. For each `Building` or `Ready` index of the label the planner works out the vertex's (or
+edge's) old and new value, and plans a change only where they differ. Edges are maintained as vertices are, below,
+with "vertex" read as "edge", but for the differences noted; commits maintain only non-unique edge indexes so far:
 
 - The old value comes from the vertex as read, and from its property tree as read when its properties are in one: the
   whole tree for an inline removal, the changed keys for a property change. A large value, or one over the limit,
-  counts as no value.
+  counts as no value. An edge's comes from its copy as read (the copy the commit rewrites, or the removed vertex's
+  copy for an edge removed with it), or from its property tree as read: whole for a removal, the changed keys for a
+  property change.
 - The new value comes from the operations.
 
 The commit then stages, beside its other writes:
@@ -391,11 +396,16 @@ The commit then stages, beside its other writes:
   staging) would leave its entry behind, naming a value the vertex no longer holds or a removed vertex. Bound, the key
   makes the two collide whichever commits first (see "A build racing a commit" below). A vertex removed and created
   again in one transaction, under one label with one value, deletes nothing: the insert overwrites its entry, and the
-  key gets no other requirement. Each key gets one requirement per transaction. Unique indexes are below.
+  key gets no other requirement. Each key gets one requirement per transaction. Unique indexes are below. An edge's
+  entry is an `EdgeIndexEntry`: its id, its ends' ids and pointers (the commit's for a vertex it creates or changes,
+  otherwise as the edge was read) and its creating token. An edge's property changes are serialised by both its
+  copies, or by its property tree node, as the build step's locks assume.
 - **A guard of the vertex's id-index key**, for an existing vertex the commit does not remove whose indexed values it
   changes: shared, at the key's revision as read, in the vertex index batch (a key the batch writes is covered by
   that write). A durable removal tombstones the key but writes neither the vertex nor its property tree, so without
   the guard a commit that read the vertex before the removal could insert an entry of a removed vertex after it.
+  Likewise **a guard of the edge's id-index key**, for an existing edge the commit does not remove whose indexed
+  values it changes, in the edge index batch: the edge's removal and the durable cleanup of an end both tombstone it.
 - **For a vertex removed durably**, its entries are deleted in the removal's own commit, not by the cleanup task, so
   lookups never see a removed vertex. The commit reads each indexed key's value from the vertex, or from the property
   tree node holding it (or where it would go), and shared-locks the vertex and each such node at its revision as read;
@@ -403,7 +413,10 @@ The commit then stages, beside its other writes:
   checks for its read set is left to that. A change of an indexed value racing the removal therefore collides with it
   whichever commits first: the removal's lock fails if the change committed first, the change's id-key guard fails
   if the removal did. An inline removal needs no locks: it deletes the objects the values were read from, at their
-  revisions as read.
+  revisions as read. A durable removal plans no change of its edges' entries: those edges dangle, hidden from
+  lookups, and their entries are left to the cleanup task (open work of the edge property indexes plan: it does not
+  delete them yet). The edges the operations name, which the commit removes
+  inline beside the durable removal, have their entries deleted in the commit, as it tombstones their id-index keys.
 
 A replay after an unknown outcome reads afresh and computes the same deletes and inserts, which are idempotent, but for
 a unique insert, below.
@@ -510,8 +523,9 @@ removal, rewrites both copies; a change in its tree rewrites the node; a copy mo
 node it leaves. It guards each edge's id-index key at its revision as read, shared, and the edge catalog key, and
 updates the `build` key, its pin. In a unique index a key held by a dangling edge is overwritten at its revision as
 read, as a commit claims it; a key held by a live edge that, read afresh with the register read afresh, holds the value
-fails the index. Commits do not maintain edge indexes yet (open work of the edge property indexes plan), so an edge
-index is exact only over edges unchanged since its declaration.
+fails the index. Commits maintain non-unique edge indexes (below, "Commits"); they do not maintain unique edge indexes
+yet (open work of the edge property indexes plan), so a unique edge index is exact only over edges unchanged since its
+declaration.
 
 `listIndexes()` yields each definition's element kind, label, key, unique flag and state, vertex indexes first, and for
 a `Building` index the vertices or edges indexed so far, read from its host (none if the host was deleted under the

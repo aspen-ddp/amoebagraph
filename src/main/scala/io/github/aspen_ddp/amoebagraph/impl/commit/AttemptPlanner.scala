@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, PropertyTree, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees, LabelIndexes}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexDefinition, IndexKeys, IndexTrees, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue,
   VertexRecord}
@@ -21,9 +21,9 @@ import scala.util.Try
   * read in part and needed further is read on from where the first read stopped.
   *
   * An edge with an end whose durable removal runs (the removal register names it) does not exist for the plans: its
-  * copies left in the other end are neither found, removed nor counted, and its index entries are left to the
-  * removal. The register is read once, only when an operation names an edge or removes a vertex, and nothing is
-  * required of it: the transaction's own reads of it are in its read set
+  * copies left in the other end are neither found, removed nor counted, and its entries, in the edge and label
+  * indexes and in property indexes, are left to the removal. The register is read once, only when an operation names
+  * an edge or removes a vertex, and nothing is required of it: the transaction's own reads of it are in its read set
   *
   * A removed vertex is removed inline, with its objects and every edge, or durably (`DurableRemoval`): only its index
   * and label entries change, and a task removes the rest. It is removed durably when it is in `durable`, or when its
@@ -33,11 +33,13 @@ import scala.util.Try
   * with its objects, as when it is removed during the task. The register names the vertex removed durably from the
   * same commit on, so no read sees them
   *
-  * The index catalog's key of each label of a vertex the operations add, remove or whose properties they change is
-  * read once per attempt, and each such vertex's change in every index of its label that commits maintain is planned
-  * (`IndexChange`). Edge-only operations read no catalog key. The key of each old value is read too, for the commit
-  * to bind as read, and for a unique index that of each new value, a value another vertex holds failing
-  * `UniqueValueInUse` here, before anything is staged.
+  * The index catalog's key of each label of a vertex or edge the operations add, remove (an edge directly, or with
+  * a vertex removed inline) or whose properties they change is read once per attempt, in one read of the catalog,
+  * and each such vertex's or edge's change in every index of its label that commits maintain is planned
+  * (`IndexChange`). Operations of none of these kinds read no catalog key. A vertex removed durably plans no change of
+  * its dangling edges, left to its cleanup; the edges the operations name, which the commit removes inline, plan
+  * theirs. The key of each old value is read too, for the commit to bind as read, and for a unique index that of each
+  * new value, a value another vertex holds failing `UniqueValueInUse` here, before anything is staged.
   *
   * @param token the commit's token: the creating token of the vertices it creates
   * @param maxObjectsPerRemoval the most objects the inline removal of one vertex may touch (`removalSize`)
@@ -119,7 +121,11 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
       edgePlans <- Future.sequence(changes.map(c => planEdge(c, named.get(c.id), removedCopies.get(c.id),
         existingEdges.get(c.id))))
       _ <- confirmRemovedCopies(edgePlans, byId, removals)
-      tooLarge = oversized(vertices, edgePlans)
+      // Before the size check, which counts the property index entries of the edges an inline removal removes
+      catalog <- IndexCatalog.readLabels(db.client, db.indexCatalog,
+        vertices.flatMap(indexedLabels).map(IndexedElement.Vertex -> _) ++
+          edgePlans.flatMap(indexedLabels).map(IndexedElement.Edge -> _))
+      tooLarge = oversized(vertices, edgePlans, catalog)
       plan <-
         if tooLarge.nonEmpty then
           planWith(durable ++ tooLarge, () => Future.unit)
@@ -129,16 +135,15 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
               v.removal.map(_.read.record.label) ++ v.durable.map(_.read.record.label)))
             edgeHosts <- labelHosts(IndexKind.EdgeLabel,
               edgePlans.flatMap(e => e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label)))
-            catalog <- Future.sequence(vertices.flatMap(indexedLabels).distinct.map: label =>
-              IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).map(label -> _)).map(_.toMap)
             planned <- Future.sequence(vertices.map(v => indexChanges(v, catalog)))
-            _ <- Future.fromTry(Try(checkIndexedValues(planned.flatMap(_._1))))
-            indexChanges <- indexEntries(planned.flatMap(_._1))
+            edgeChanges = edgePlans.flatMap(e => indexChanges(e, catalog))
+            _ <- Future.fromTry(Try(checkIndexedValues(planned.flatMap(_._1) ++ edgeChanges)))
+            indexChanges <- indexEntries(planned.flatMap(_._1) ++ edgeChanges)
             _ <- Future.fromTry(Try(checkUnique(indexChanges)))
             vertexIndexGuards <- vertexIndexGuards(vertices, indexChanges)
           yield
             AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register, catalog, indexChanges,
-              vertexIndexGuards, planned.flatMap(_._2))
+              vertexIndexGuards, planned.flatMap(_._2), edgeIndexGuards(edgePlans, indexChanges))
     yield
       plan
 
@@ -325,7 +330,8 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
         index.filter(_.entry.live.isDefined) match
           case None => Future.failed(Collided("a removed edge's index entry changed"))
           case Some(live) =>
-            ownedObjects(copy.properties).map(o => Some(EdgeRemoval(Edge(change.id, copy.label, outId, inId), live, o)))
+            ownedObjects(copy.properties).map: o =>
+              Some(EdgeRemoval(Edge(change.id, copy.label, outId, inId), live, o, copy))
     yield
       EdgePlan(change, found, index, props, removal)
 
@@ -382,10 +388,20 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
       !holds(r.edge.inId, r.edge.id, false))
     missing.fold(Future.unit)(_ => Future.failed(Collided("an endpoint of a removed edge lacks its copy")))
 
-  /** The vertices whose inline removal touches more than `maxObjectsPerRemoval` objects: they are removed durably */
-  private def oversized(vertices: Vector[VertexPlan], edges: Vector[EdgePlan]): Set[GraphId] =
+  /** The vertices whose inline removal touches more than `maxObjectsPerRemoval` objects: they are removed durably. A
+    * removed edge's property index entries are those of the indexes of its label in `catalog` that commits maintain
+    * whose key it holds
+    */
+  private def oversized(vertices: Vector[VertexPlan], edges: Vector[EdgePlan],
+                        catalog: Map[(IndexedElement, String), LabelIndexes]): Set[GraphId] =
     val edgeRemovals = edges.flatMap(e => e.removal.map(e.change.id -> _)).toMap
-    vertices.flatMap(_.removal).filter(r => AttemptPlanner.removalSize(r, edgeRemovals) > maxObjectsPerRemoval)
+    val limit = db.config.indexedValueLimit
+    def indexEntries(edge: GraphId) = edgeRemovals.get(edge).fold(0): r =>
+      val held = r.held
+      catalog.get((IndexedElement.Edge, r.edge.label)).fold(0)(_.maintained.count(d =>
+        held.get(d.propertyKey).flatMap(IndexKeys.indexable(_, limit)).isDefined))
+    vertices.flatMap(_.removal)
+      .filter(r => AttemptPlanner.removalSize(r, edgeRemovals, indexEntries) > maxObjectsPerRemoval)
       .map(_.id).toSet
 
   private def labelHosts(kind: IndexKind, labels: Vector[String]): Future[Map[String, Option[LabelHost]]] =
@@ -410,11 +426,11 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
     * neither, so it reads each indexed key from the node holding it and returns what to lock (`durableHeld`). A large
     * value, or one over `indexedValueLimit`, is never in an index, so it counts as no value
     */
-  private def indexChanges(v: VertexPlan, catalog: Map[String, LabelIndexes])
+  private def indexChanges(v: VertexPlan, catalog: Map[(IndexedElement, String), LabelIndexes])
       : Future[(Vector[IndexChange], Vector[IndexLock])] =
     val id = v.change.id
     val limit = db.config.indexedValueLimit
-    def maintained(label: String) = catalog.get(label).fold(Vector())(_.maintained)
+    def maintained(label: String) = catalog.get((IndexedElement.Vertex, label)).fold(Vector())(_.maintained)
     def indexable(sv: StoredValue) = IndexKeys.indexable(sv, limit)
     def held(rv: ReadVertex, keys: Set[String]): Future[(Map[String, StoredValue], Vector[IndexLock])] =
       (v.removal, rv.record.properties) match
@@ -441,6 +457,55 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
         val now = v.change.properties(d.propertyKey)
         Option.when(old != now)(IndexChange(d, label, id, old, now, Some(rv.record.token)))
     removed.map((changes, locks) => (changes ++ created ++ changed, locks))
+
+  /** The labels whose indexes an edge's change may touch: the label it is created with, the label read when it is
+    * removed, and the label read when its properties change
+    */
+  private def indexedLabels(e: EdgePlan): Vector[String] =
+    e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label) ++
+      e.found.filter(_ => !e.writesIndex && e.props.changesProperties).map(_.copy.label)
+
+  /** An edge's changes in the maintained non-unique indexes of its labels, as read in `catalog`, those whose value
+    * changes, as for a vertex (`indexChanges`):
+    *  - removed, directly or with a vertex removed inline: each indexed value it held goes, under the label read;
+    *  - created, an edge removed in the same transaction included: each value it is created with comes;
+    *  - its properties changed: each changed indexed key goes from the value read to the new one.
+    *
+    * The old value comes from the edge's copy as read, or from its property tree as read: whole for a removal
+    * (`EdgeRemoval.held`), the changed keys for a property change (`PropertiesPlan.current`). Each of those reads is
+    * bound by the commit's write of the object holding the value: both copies, or the tree. Unique edge indexes are
+    * not maintained yet (Task 5 of the edge index plan adds them)
+    */
+  private def indexChanges(e: EdgePlan, catalog: Map[(IndexedElement, String), LabelIndexes]): Vector[IndexChange] =
+    val id = e.change.id
+    val limit = db.config.indexedValueLimit
+    def maintained(label: String) =
+      catalog.get((IndexedElement.Edge, label)).fold(Vector())(_.maintained.filterNot(_.unique))
+    def change(d: IndexDefinition, label: String, old: Option[ByteString], now: Option[ByteString],
+               token: Option[UUID], ends: (GraphId, GraphId)) =
+      IndexChange(d, label, id, old, now, token, element = IndexedElement.Edge, ends = Some(ends))
+    val removed = e.removal.toVector.flatMap: r =>
+      val held = r.held
+      maintained(r.edge.label).flatMap(d => held.get(d.propertyKey).flatMap(IndexKeys.indexable(_, limit))
+        .map(value => change(d, r.edge.label, Some(value), None, Some(r.copy.token), (r.edge.outId, r.edge.inId))))
+    val created = e.change.created.toVector.flatMap: edge =>
+      maintained(edge.label).flatMap(d => e.change.properties.get(d.propertyKey).flatten
+        .map(value => change(d, edge.label, None, Some(value), None, (edge.outId, edge.inId))))
+    val changed = e.found.filter(_ => !e.writesIndex && e.props.changesProperties).toVector.flatMap: re =>
+      val label = re.copy.label
+      maintained(label).filter(d => e.change.properties.contains(d.propertyKey)).flatMap: d =>
+        val old = e.props.current.get(d.propertyKey).flatMap(IndexKeys.indexable(_, limit))
+        val now = e.change.properties(d.propertyKey)
+        Option.when(old != now)(change(d, label, old, now, Some(re.copy.token), (re.edge.outId, re.edge.inId)))
+    removed ++ created ++ changed
+
+  /** The edge index key's revision as read of each edge that exists, is not removed, and has index changes
+    * (`AttemptPlan.edgeIndexGuards`): such an edge is one an operation names, read through the edge index
+    */
+  private def edgeIndexGuards(edges: Vector[EdgePlan], changes: Vector[IndexChange]): Map[GraphId, ObjectRevision] =
+    val changed = changes.filter(_.element == IndexedElement.Edge).map(_.id).toSet
+    edges.filter(e => changed(e.change.id) && !e.writesIndex)
+      .flatMap(e => e.index.map(e.change.id -> _.revision)).toMap
 
   /** The values of `keys` a vertex removed durably holds, and the objects holding them as read (`IndexLock`): the
     * vertex, and when its properties are in a tree, each node holding a key or where it would go, read as the build
@@ -520,13 +585,15 @@ object AttemptPlanner:
   /** The objects the removal of a vertex touches, at most: the vertex, its overflow nodes, its property tree's host
     * and nodes, its large values, its vertex and vertex label index entries; and for each of its edges, the edge's
     * index and label index entries, its property tree's host and nodes, its large values, and, but for a self-loop,
-    * the neighbour's vertex or overflow node holding the other copy. Each index entry counts as one object, the index
-    * tree node holding it, though entries often share a node
+    * the neighbour's vertex or overflow node holding the other copy, and each of its property index entries. Each
+    * index entry counts as one object, the index tree node holding it, though entries often share a node
     *
     * @param edges the removal of each edge, by id
+    * @param indexEntries the number of property index entries of each edge, by id: one per index of its label that
+    *                     commits maintain whose key it holds
     */
-  def removalSize(r: VertexRemoval, edges: Map[GraphId, EdgeRemoval]): Int =
+  def removalSize(r: VertexRemoval, edges: Map[GraphId, EdgeRemoval], indexEntries: GraphId => Int): Int =
     val perEdge = (r.out ++ r.in).map(_.edgeId).distinct.map: e =>
       val selfLoop = r.out.exists(c => c.edgeId == e && c.otherId == r.id)
-      2 + edges.get(e).fold(0)(_.props.count) + (if selfLoop then 0 else 1)
+      2 + edges.get(e).fold(0)(_.props.count) + (if selfLoop then 0 else 1) + indexEntries(e)
     1 + r.nodes.size + r.props.count + 2 + perEdge.sum

@@ -234,3 +234,87 @@ class IndexLookupSuite extends SystemTaskSuite:
       uppers.zip(minimums).foreach((got, m) => got shouldBe names(0 until num(m)))
       exacts.zip(minimums).foreach((got, m) => got.map(_.id.bytes.toStringUtf8) shouldBe names(num(m) to num(m)))
       succeed
+
+  private def txExact(tx: GraphTransaction, label: String, value: ByteString)
+                     (using ExecutionContext): Future[Vector[String]] =
+    var found = Vector.empty[Vertex]
+    tx.foreachVertexWithValue(label, "k", value)(v => Future.successful { found :+= v })
+      .map(_ => found.map(_.id.bytes.toStringUtf8))
+
+  private def txRange(tx: GraphTransaction, label: String, from: Option[Bound], to: Option[Bound])
+                     (using ExecutionContext): Future[Vector[String]] =
+    var found = Vector.empty[Vertex]
+    tx.foreachVertexInRange(label, "k", from, to)(v => Future.successful { found :+= v })
+      .map(_ => found.map(_.id.bytes.toStringUtf8))
+
+  atest("a transaction's lookup shows its created vertex, hides its removed one, and moves a changed one"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, vertices("t", ("a", bytes("x")), ("b", bytes("x")), ("c", bytes("y")), ("e", bytes("x"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("d"), "t", Map("k" -> bytes("x")))
+      _ = tx.addVertex(id("o"), "other", Map("k" -> bytes("x")))
+      _ = tx.removeVertex(id("b"))
+      _ = tx.setVertexProperty(id("c"), "k", bytes("x"))
+      _ = tx.setVertexProperty(id("a"), "k", bytes("z"))
+      // An unchanged value with another property set stays where it is
+      _ = tx.setVertexProperty(id("e"), "other", bytes("1"))
+      x <- txExact(tx, "t", bytes("x"))
+      y <- txExact(tx, "t", bytes("y"))
+      z <- txExact(tx, "t", bytes("z"))
+      committed <- exact(db, "t", bytes("x"))
+    yield
+      x shouldBe Vector("c", "d", "e")
+      y shouldBe Vector()
+      z shouldBe Vector("a")
+      committed shouldBe v("t", "a", "b", "e")
+
+  atest("a transaction's range lookup merges its own vertices in value then id order"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, vertices("t", ("a1", bytes("b")), ("a3", bytes("d")), ("a5", bytes("f"))))
+      _ <- commitAll(db, vertices("u", ("u1", bytes("b"))))
+      _ <- declareReady(db, "t")
+      _ <- declareReady(db, "u", unique = true)
+      tx = db.newTransaction()
+      _ = tx.addVertex(id("n2"), "t", Map("k" -> bytes("c")))
+      _ = tx.addVertex(id("n0"), "t", Map("k" -> bytes("d")))
+      _ = tx.setVertexProperty(id("a5"), "k", bytes("a"))
+      _ = tx.addVertex(id("z"), "t", Map("k" -> bytes("e")))
+      _ = tx.addVertex(id("g"), "t", Map("k" -> bytes("g")))
+      _ = tx.addVertex(id("u2"), "u", Map("k" -> bytes("c")))
+      _ = tx.addVertex(id("u0"), "u", Map("k" -> bytes("a")))
+      bounded <- txRange(tx, "t", Some(Bound(bytes("a"), true)), Some(Bound(bytes("f"), false)))
+      open <- txRange(tx, "t", None, None)
+      unique <- txRange(tx, "u", None, None)
+      uniqueFrom <- txRange(tx, "u", Some(Bound(bytes("b"), false)), None)
+    yield
+      bounded shouldBe Vector("a5", "a1", "n2", "a3", "n0", "z")
+      open shouldBe Vector("a5", "a1", "n2", "a3", "n0", "z", "g")
+      unique shouldBe Vector("u0", "u1", "u2")
+      uniqueFrom shouldBe Vector("u2")
+
+  atest("a transaction's lookup records nothing in its read set"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, vertices("t", ("a", bytes("x")), ("b", bytes("x"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.setVertexProperty(id("a"), "other", bytes("1"))
+      x <- txExact(tx, "t", bytes("x"))
+      all <- txRange(tx, "t", None, None)
+      recorded = tx.readSet.isEmpty
+      // Concurrent changes to both looked-up vertices, the one the transaction writes included
+      _ <- commitAll(db, Vector(_.setVertexProperty(id("b"), "k", bytes("y")),
+        _.setVertexProperty(id("a"), "k", bytes("w"))))
+      _ <- tx.commit()
+      after <- exact(db, "t", bytes("w"))
+    yield
+      x shouldBe Vector("a", "b")
+      all shouldBe Vector("a", "b")
+      recorded shouldBe true
+      after shouldBe v("t", "a")

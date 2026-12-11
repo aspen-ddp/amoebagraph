@@ -125,3 +125,11 @@ message LabelEntry {
   bytes pointer = 1;
   bytes token   = 2;
 }
+
+// A database user's stored password credential: a salted, iterated password hash
+message UserCredential {
+  string algorithm  = 1;
+  uint32 iterations = 2;
+  bytes  salt       = 3;
+  bytes  hash       = 4;
+}

@@ -26,7 +26,8 @@ class TombstoneSweepSuite extends GraphTestSuite:
 
   override def defaultConfig: DatabaseConfig =
     super.defaultConfig.copy(vertexEmbeddedPropertiesLimit = 2 * 1024, edgeEmbeddedPropertiesLimit = 1024,
-      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 256)
+      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 256,
+      indexedValueLimit = 8)
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
 
@@ -181,7 +182,7 @@ class TombstoneSweepSuite extends GraphTestSuite:
     // Long ids in small nodes, so the vertex index spans several nodes
     val ids = (0 until 60).map(i => GraphId(ByteString.copyFromUtf8(f"$i%03d" + "x" * 200))).toVector
     for
-      db <- newDatabase(config = _.copy(indexTreeNodeSize = Limits.indexNodeFloor(256)))
+      db <- newDatabase(config = _.copy(indexedValueLimit = 8, indexTreeNodeSize = Limits.indexNodeFloor(2 * 8 + 2 + 256)))
       _ <- commit(db)(tx => ids.foreach(tx.addVertex(_, "person")))
       nodes <- tierZeroNodes(db)
       _ <- commit(db)(tx => ids.foreach(tx.removeVertex))

@@ -34,6 +34,7 @@ class GraphDatabase(val client: AspenClient,
                     private[amoebagraph] val nodeAllocator: ObjectAllocator,
                     private[amoebagraph] val indexAllocator: ObjectAllocator,
                     private[amoebagraph] val removalRegister: KeyValueObjectPointer,
+                    private[amoebagraph] val indexCatalog: KeyValueObjectPointer,
                     private[amoebagraph] val rootPointer: KeyValueObjectPointer) extends GraphReads:
 
   private given ExecutionContext = client.clientContext
@@ -209,7 +210,8 @@ object GraphDatabase:
 
     // The name, the objects and the root's registration commit together, so no name resolves to nothing
     def createAll(indexAllocator: ObjectAllocator, limits: Limits)
-        : Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer, KeyValueObjectPointer)] =
+        : Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer, KeyValueObjectPointer,
+          KeyValueObjectPointer)] =
       client.transact: t =>
         given Transaction = t
         def newHost(): Future[KeyValueObjectPointer] =
@@ -222,11 +224,13 @@ object GraphDatabase:
             (fm, kind) => fm.flatMap(m => newHost().map(host => m + (kind -> host)))
           // Before the root, which holds its pointer
           register <- indexAllocator.allocateKeyValueObject(Map())
+          // Empty: the property indexes' definitions, a key a label (`IndexCatalog`)
+          catalog <- indexAllocator.allocateKeyValueObject(Map())
           rootPointer <- indexAllocator.allocateKeyValueObject(
-            DatabaseRoot(uuid, limits.config, hosts, register, None).content)
+            DatabaseRoot(uuid, limits.config, hosts, register, None, catalog).content)
           _ <- client.prepareRegisterObject(uuid, rootPointer)
         yield
-          (hosts, register, rootPointer)
+          (hosts, register, catalog, rootPointer)
 
     // An aborted attempt left nothing behind (its allocations are never applied), so it is tried again: most often it
     // lost the registry node to another registration, of this name (the next attempt's name check then fails
@@ -234,10 +238,10 @@ object GraphDatabase:
     // a second would strand its allocations: the registry says whether it committed, or another create took the name.
     def attempt(n: Int, limits: Limits, indexAllocator: ObjectAllocator, nodeAllocator: ObjectAllocator)
         : Future[GraphDatabase] =
-      createAll(indexAllocator, limits).map: (hosts, register, rootPointer) =>
+      createAll(indexAllocator, limits).map: (hosts, register, catalog, rootPointer) =>
         new GraphDatabase(client, uuid, limits.config, limits,
           new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator, register,
-          rootPointer)
+          catalog, rootPointer)
       .recoverWith:
         case _: KeyAlreadyExists => Future.failed(new DatabaseNameInUse(name))
         case _: TransactionAborted if n < CreateAttempts =>
@@ -273,7 +277,7 @@ object GraphDatabase:
     yield
       new GraphDatabase(client, root.uuid, limits.config, limits,
         new Indexes(client, root.indexHosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator,
-        root.removalRegister, rootPointer)
+        root.removalRegister, root.indexCatalog, rootPointer)
 
   /** The names of every database */
   def list(client: AspenClient): Future[List[String]] =

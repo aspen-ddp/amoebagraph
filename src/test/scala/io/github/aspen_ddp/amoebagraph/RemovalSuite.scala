@@ -23,7 +23,8 @@ class RemovalSuite extends GraphTestSuite:
 
   private def smallLimits(c: DatabaseConfig): DatabaseConfig =
     c.copy(vertexEmbeddedPropertiesLimit = 2 * 1024, edgeEmbeddedPropertiesLimit = 1024,
-      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 256)
+      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 256,
+      indexedValueLimit = 8)
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
   private def str(s: String): ByteString = ByteString.copyFromUtf8(s)

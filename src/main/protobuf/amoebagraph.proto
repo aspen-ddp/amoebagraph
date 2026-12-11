@@ -30,6 +30,8 @@ message DatabaseConfig {
   uint32 embedded_value_limit              = 8;
   uint32 absolute_value_limit              = 9;
   uint32 max_transaction_bytes             = 10;
+  // 0 in a config stored before property indexes: the default, 256
+  uint32 indexed_value_limit               = 11;
 }
 
 // A property value: inline bytes, or the pointer (DataObjectPointer encoding) and byte size of a separate object
@@ -132,4 +134,44 @@ message UserCredential {
   uint32 iterations = 2;
   bytes  salt       = 3;
   bytes  hash       = 4;
+}
+
+// One property index of a label, as the index catalog stores it. `host` is the KeyValue object (DatabaseRoot's
+// KeyValueObjectPointer encoding) hosting the index tree and its build progress; `failure` is set when the state is
+// FAILED
+message IndexDefinition {
+  enum State {
+    BUILDING = 0;
+    READY    = 1;
+    FAILED   = 2;
+  }
+  string property_key = 1;
+  bool   unique       = 2;
+  bytes  uuid         = 3;
+  bytes  host         = 4;
+  State  state        = 5;
+  string failure      = 6;
+}
+
+// The value of an index catalog key: a label's index definitions
+message IndexDefinitions {
+  repeated IndexDefinition definitions = 1;
+}
+
+// The value of a unique index entry: the vertex's id and pointer, and the token of the graph transaction that created
+// it, a UUID as 16 bytes
+message UniqueEntry {
+  bytes id      = 1;
+  bytes pointer = 2;
+  bytes token   = 3;
+}
+
+// An index build's progress, kept in the index host under `build`. `label_host` is the host of the label's tree, empty
+// when the label had none; `last_key` is the last vertex id key processed, when `has_last_key`
+message BuildProgress {
+  bool   started      = 1;
+  bytes  label_host   = 2;
+  bytes  last_key     = 3;
+  bool   has_last_key = 4;
+  uint64 indexed      = 5;
 }

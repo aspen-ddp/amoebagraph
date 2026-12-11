@@ -1,7 +1,8 @@
 package io.github.aspen_ddp.amoebagraph.impl.records
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.GraphId
+import io.github.aspen_ddp.amoebagraph.{GraphId, IndexState}
+import io.github.aspen_ddp.amoebagraph.impl.index.IndexDefinition
 import io.github.aspen_ddp.amoebagraph.codec as pb
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer}
 
@@ -43,6 +44,41 @@ object RecordCodec:
   def decodeLabelEntry(a: Array[Byte]): LabelEntry =
     val l = pb.LabelEntry.parseFrom(a)
     LabelEntry(DataObjectPointer(l.pointer.toByteArray), uuidFromBytes(l.token))
+
+  def encode(e: UniqueEntry): Array[Byte] =
+    pb.UniqueEntry(e.id.bytes, bytes(e.pointer.toArray), uuidToBytes(e.token)).toByteArray
+
+  def decodeUniqueEntry(a: Array[Byte]): UniqueEntry =
+    val u = pb.UniqueEntry.parseFrom(a)
+    UniqueEntry(GraphId(u.id), DataObjectPointer(u.pointer.toByteArray), uuidFromBytes(u.token))
+
+  def encode(p: BuildProgress): Array[Byte] =
+    pb.BuildProgress(p.started, p.labelHost.fold(ByteString.EMPTY)(h => bytes(h.toArray)),
+      p.lastKey.getOrElse(ByteString.EMPTY), p.lastKey.isDefined, p.indexed).toByteArray
+
+  def decodeBuildProgress(a: Array[Byte]): BuildProgress =
+    val p = pb.BuildProgress.parseFrom(a)
+    BuildProgress(p.started,
+      Option.when(!p.labelHost.isEmpty)(KeyValueObjectPointer(p.labelHost.toByteArray)),
+      Option.when(p.hasLastKey)(p.lastKey), p.indexed)
+
+  def encodeDefinitions(definitions: Vector[IndexDefinition]): Array[Byte] =
+    pb.IndexDefinitions(definitions.map: d =>
+      val (state, failure) = d.state match
+        case IndexState.Building => (pb.IndexDefinition.State.BUILDING, "")
+        case IndexState.Ready => (pb.IndexDefinition.State.READY, "")
+        case IndexState.Failed(reason) => (pb.IndexDefinition.State.FAILED, reason)
+      pb.IndexDefinition(d.propertyKey, d.unique, uuidToBytes(d.uuid), bytes(d.host.toArray), state, failure)
+    ).toByteArray
+
+  def decodeDefinitions(a: Array[Byte]): Vector[IndexDefinition] =
+    pb.IndexDefinitions.parseFrom(a).definitions.toVector.map: d =>
+      val state = d.state match
+        case pb.IndexDefinition.State.BUILDING => IndexState.Building
+        case pb.IndexDefinition.State.READY => IndexState.Ready
+        case pb.IndexDefinition.State.FAILED => IndexState.Failed(d.failure)
+        case pb.IndexDefinition.State.Unrecognized(n) => throw IllegalArgumentException(s"IndexDefinition state $n")
+      IndexDefinition(d.propertyKey, d.unique, uuidFromBytes(d.uuid), KeyValueObjectPointer(d.host.toByteArray), state)
 
   def encodeValue(v: StoredValue): Array[Byte] = valueToPb(v).toByteArray
   def encodedSize(v: StoredValue): Int = valueToPb(v).serializedSize

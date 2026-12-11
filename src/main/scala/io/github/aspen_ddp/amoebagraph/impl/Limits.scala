@@ -89,8 +89,10 @@ object Limits:
     2L * objectLimit + 4L * indexNodeSize
 
   /** Refuses with `InvalidConfig` a limit that is not positive, a size that does not fit the node allocator's
-    * objects, an index node size (`indexNodeSize`, after the index allocator's cap) below `indexNodeFloor` of
-    * `propertyKeyLimit`, and a property tree node size below `propertyNodeFloor` of `propertyKeyLimit` and
+    * objects, an `indexedValueLimit` over `embeddedValueLimit`, an index node size (`indexNodeSize`, after the index
+    * allocator's cap) below `indexNodeFloor` of `propertyKeyLimit` (or of the largest non-unique index key,
+    * `2 * indexedValueLimit + 2 + propertyKeyLimit`), and a property tree node size below `propertyNodeFloor` of
+    * `propertyKeyLimit` and
     * `embeddedValueLimit`. The floors follow Aspen's node encodings, with allowances (`PointerAllowance`,
     * `IndexValueAllowance`, `StoredValueFraming`) for the pointers and protobuf framing they cannot know exactly.
     *
@@ -111,7 +113,8 @@ object Limits:
       "propertyKeyLimit" -> config.propertyKeyLimit,
       "embeddedValueLimit" -> config.embeddedValueLimit,
       "absoluteValueLimit" -> config.absoluteValueLimit,
-      "maxTransactionBytes" -> config.maxTransactionBytes
+      "maxTransactionBytes" -> config.maxTransactionBytes,
+      "indexedValueLimit" -> config.indexedValueLimit
     )
     val fitting = List(
       "vertexEmbeddedPropertiesLimit" -> config.vertexEmbeddedPropertiesLimit,
@@ -129,8 +132,17 @@ object Limits:
           case None =>
             val indexNodeSize = NodeAllocator.fittingNodeSize(config.indexTreeNodeSize, indexKvNodeLimit)
             val indexFloor = indexNodeFloor(config.propertyKeyLimit)
+            // The largest non-unique index key: an escaped value (each byte may double), the terminator, an id
+            val indexKeyFloor = indexNodeFloor(2 * config.indexedValueLimit + 2 + config.propertyKeyLimit)
             val treeFloor = propertyNodeFloor(config.propertyKeyLimit, config.embeddedValueLimit)
-            if indexNodeSize < indexFloor then
+            if config.indexedValueLimit > config.embeddedValueLimit then
+              Left(InvalidConfig(s"indexedValueLimit of ${config.indexedValueLimit} bytes exceeds " +
+                s"embeddedValueLimit of ${config.embeddedValueLimit} bytes"))
+            else if indexNodeSize < indexKeyFloor then
+              Left(InvalidConfig(s"indexedValueLimit of ${config.indexedValueLimit} bytes and propertyKeyLimit of " +
+                s"${config.propertyKeyLimit} bytes need index tree nodes of at least $indexKeyFloor bytes to split, " +
+                s"not $indexNodeSize"))
+            else if indexNodeSize < indexFloor then
               Left(InvalidConfig(s"propertyKeyLimit of ${config.propertyKeyLimit} bytes needs index and label tree " +
                 s"nodes of at least $indexFloor bytes to split, not $indexNodeSize"))
             else if config.propertyTreeNodeSize < treeFloor then

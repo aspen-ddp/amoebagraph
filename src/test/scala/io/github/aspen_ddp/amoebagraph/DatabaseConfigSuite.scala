@@ -40,7 +40,7 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
       "propertyKeyLimit")
     // The index allocator's limit lowers the node size the floor applies to
     Limits.from(cfg, None, Some(64 * 1024)).isLeft shouldBe true
-    val floor = Limits.indexNodeFloor(1024)
+    val floor = Limits.indexNodeFloor(2 * 256 + 2 + 1024)
     floor should be > 4 * 1024
     Limits.from(cfg.copy(propertyKeyLimit = 1024, indexTreeNodeSize = floor), None, None).isRight shouldBe true
     Limits.from(cfg.copy(propertyKeyLimit = 1024, indexTreeNodeSize = floor - 1), None, None).isLeft shouldBe true
@@ -52,6 +52,29 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
     Limits.from(tree.copy(propertyTreeNodeSize = floor), None, None).isRight shouldBe true
     Limits.from(tree.copy(propertyTreeNodeSize = floor - 1), None, None).left.toOption.get.getMessage should include(
       "propertyTreeNodeSize")
+
+  test("indexedValueLimit defaults to 256 and round-trips through the encoding"):
+    cfg.indexedValueLimit shouldBe 256
+    DatabaseConfig.decode(cfg.copy(indexedValueLimit = 99).encode()).indexedValueLimit shouldBe 99
+    // A config stored before the setting existed has 0
+    DatabaseConfig.decode(codec.DatabaseConfig.parseFrom(cfg.encode()).copy(indexedValueLimit = 0).toByteArray)
+      .indexedValueLimit shouldBe 256
+
+  test("indexedValueLimit over embeddedValueLimit is refused"):
+    val small = cfg.copy(embeddedValueLimit = 1024)
+    Limits.from(small.copy(indexedValueLimit = 1024), None, None).isRight shouldBe true
+    val err = Limits.from(small.copy(indexedValueLimit = 1025), None, None).left.toOption.get
+    err.getMessage should include("indexedValueLimit")
+
+  test("an index node size below the floor for the largest index key is refused, naming indexedValueLimit"):
+    val keyLimit = 4 * 1024
+    val tree = cfg.copy(propertyKeyLimit = keyLimit, indexedValueLimit = 1024, embeddedValueLimit = 2048)
+    val floor = Limits.indexNodeFloor(2 * 1024 + 2 + keyLimit)
+    Limits.from(tree.copy(indexTreeNodeSize = floor), None, None).isRight shouldBe true
+    // Above the floor for the ids alone, which the old check accepted
+    floor should be > Limits.indexNodeFloor(keyLimit)
+    Limits.from(tree.copy(indexTreeNodeSize = floor - 1), None, None).left.toOption.get.getMessage should include(
+      "indexedValueLimit")
 
   test("config round-trips through protobuf"):
     DatabaseConfig.decode(cfg.encode()) shouldBe cfg

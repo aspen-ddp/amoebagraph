@@ -83,6 +83,19 @@ class GraphDatabaseSuite extends GraphTestSuite:
       err shouldBe a[InvalidConfig]
       names shouldBe empty
 
+  atest("a created database's root holds the index catalog, and load decodes it"):
+    given ExecutionContext = executionContext
+    for
+      created <- newDatabase()
+      kvos <- client.read(created.rootPointer)
+      loaded <- GraphDatabase.load(client, "g")
+      catalog <- client.read(created.indexCatalog)
+    yield
+      kvos.contents.contains(Key("index-catalog")) should be(true)
+      KeyValueObjectPointer(kvos.contents(Key("index-catalog")).value.bytes) should be(created.indexCatalog)
+      loaded.indexCatalog should be(created.indexCatalog)
+      catalog.contents should be(Map())
+
   atest("all four index trees start empty"):
     given ExecutionContext = executionContext
     for
@@ -122,10 +135,12 @@ class GraphDatabaseSuite extends GraphTestSuite:
   atest("index nodes at the floor take six ids and labels of the largest size"):
     given ExecutionContext = executionContext
     for
-      db <- newDatabase(config = _.copy(propertyKeyLimit = 1024, indexTreeNodeSize = Limits.indexNodeFloor(1024)))
+      // The floor of the largest index key, which holds the largest ids and labels too
+      db <- newDatabase(config = _.copy(propertyKeyLimit = 1024,
+        indexTreeNodeSize = Limits.indexNodeFloor(2 * 256 + 2 + 1024)))
       found <- maxSizeVertices(db, 6, 1024)
     yield
-      db.limits.indexNodeSize should be(Limits.indexNodeFloor(1024))
+      db.limits.indexNodeSize should be(Limits.indexNodeFloor(2 * 256 + 2 + 1024))
       found.flatten should have size 6
 
   /** The stored size of each tier-0 node of the tree rooted in `host`, leftmost first */

@@ -23,7 +23,8 @@ class OverflowSuite extends GraphTestSuite:
 
   private def smallLimits(c: DatabaseConfig): DatabaseConfig =
     c.copy(vertexEmbeddedPropertiesLimit = 2 * 1024, edgeEmbeddedPropertiesLimit = 1024,
-      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 256)
+      propertyTreeNodeSize = 4 * 1024, embeddedValueLimit = 512, propertyKeyLimit = 256,
+      indexedValueLimit = 8)
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
   private def str(s: String): ByteString = ByteString.copyFromUtf8(s)
@@ -564,7 +565,7 @@ class OverflowSuite extends GraphTestSuite:
   atest("a label walk over a label tree of many nodes yields each edge once, reading the list once per tree node"):
     given ExecutionContext = executionContext
     for
-      (found, knows, labelNodes, nodeReads, listNodes) <- knowsWalk(c => smallLimits(c).copy(indexTreeNodeSize = 1024, propertyKeyLimit = 64))
+      (found, knows, labelNodes, nodeReads, listNodes) <- knowsWalk(c => smallLimits(c).copy(indexTreeNodeSize = 1024, propertyKeyLimit = 64, indexedValueLimit = 8))
     yield
       labelNodes should be > 1
       nodeReads should be <= (labelNodes * listNodes)

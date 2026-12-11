@@ -185,6 +185,20 @@ class GraphDatabase(val client: AspenClient,
                           (fn: Vertex => Future[Unit]): Future[Unit] =
     IndexLookups.inRange(this, label, key, from, to)(fn)
 
+  /** As `foreachVertexWithValue`, for the edges of edge label `label` whose `key` equals `value`, in id order, each
+    * made from its entry alone with both endpoints. Edges whose out or in vertex is being removed durably (named by
+    * the removal register, read once before the walk) are not yielded
+    */
+  def foreachEdgeWithValue(label: String, key: String, value: ByteString)(fn: Edge => Future[Unit]): Future[Unit] =
+    IndexLookups.edgesWithValue(this, label, key, value)(fn)
+
+  /** As `foreachEdgeWithValue`, for the edges whose value is within `from` and `to`, in value order, then id order.
+    * A `None` bound is open on its side
+    */
+  def foreachEdgeInRange(label: String, key: String, from: Option[Bound], to: Option[Bound])
+                        (fn: Edge => Future[Unit]): Future[Unit] =
+    IndexLookups.edgesInRange(this, label, key, from, to)(fn)
+
   /** Declares an index on property `key` of the vertices of label `label`, or with `element` `Edge` of the edges of
     * edge label `label`, unique or not. A vertex label and an edge label of one name are unrelated. Completes once
     * declared: the index is then `Building`, and a system task run by Aspen's hosts (`impl.index.IndexBuildTask`)

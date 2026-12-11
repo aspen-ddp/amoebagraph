@@ -1,8 +1,9 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.{Bound, GraphDatabase, IndexState, IndexedElement, Vertex}
+import io.github.aspen_ddp.amoebagraph.{Bound, Edge, GraphDatabase, IndexState, IndexedElement, Vertex}
 import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady}
+import io.github.aspen_ddp.amoebagraph.impl.RemovalRegister
 import io.github.aspen_ddp.amoebagraph.impl.records.RecordCodec
 import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
@@ -38,8 +39,48 @@ object IndexLookups:
     */
   def entries(db: GraphDatabase, label: String, key: String, from: Option[Bound], to: Option[Bound])
              (start: IndexDefinition => Future[(Key, Vertex) => Future[Unit]]): Future[IndexDefinition] =
+    committed(db, IndexedElement.Vertex, label, key, from, to, d => Future.successful(vertexOf(label, d)))(start)
+
+  /** Runs `fn` on each edge of label `label` whose `key` is `value`, in id order */
+  def edgesWithValue(db: GraphDatabase, label: String, key: String, value: ByteString)
+                    (fn: Edge => Future[Unit]): Future[Unit] =
+    edgesInRange(db, label, key, Some(Bound(value, true)), Some(Bound(value, true)))(fn)
+
+  /** Runs `fn` on each edge of label `label` whose `key` is within the bounds, in value order, then id order */
+  def edgesInRange(db: GraphDatabase, label: String, key: String, from: Option[Bound], to: Option[Bound])
+                  (fn: Edge => Future[Unit]): Future[Unit] =
     given ExecutionContext = db.client.clientContext
-    IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: read =>
+    edgeEntries(db, label, key, from, to)(_ => Future.successful((_, edge) => fn(edge))).map(_ => ())
+
+  /** As `entries`, for the edges of an edge label. The removal register is read once, before the walk: an entry whose
+    * out or in vertex it names is dangling and is skipped, so are the entries a vertex's removal leaves until its
+    * cleanup deletes them
+    */
+  def edgeEntries(db: GraphDatabase, label: String, key: String, from: Option[Bound], to: Option[Bound])
+                 (start: IndexDefinition => Future[(Key, Edge) => Future[Unit]]): Future[IndexDefinition] =
+    given ExecutionContext = db.client.clientContext
+    def decoder(d: IndexDefinition): Future[(Key, Array[Byte]) => Option[Edge]] =
+      RemovalRegister.read(db.client, db.removalRegister).map: register =>
+        (_, bytes) =>
+          val e = RecordCodec.decodeEdgeIndexEntry(bytes)
+          if register.names(e.out) || register.names(e.in) then None
+          else Some(Edge(e.id, label, e.outId, e.inId))
+    committed(db, IndexedElement.Edge, label, key, from, to, decoder)(start)
+
+  private def vertexOf(label: String, d: IndexDefinition): (Key, Array[Byte]) => Option[Vertex] =
+    if d.unique then (_, bytes) => Some(Vertex(RecordCodec.decodeUniqueEntry(bytes).id, label))
+    else (k, _) => Some(Vertex(IndexKeys.idOf(k), label))
+
+  /** The committed walk of a vertex or edge index: reads the definition, fails `IndexNotFound` or `IndexNotReady`,
+    * and walks the tree between the bounds' keys. `decoder`, run once the definition is Ready and before the walk,
+    * gives the function making each result from an entry's key and value, `None` to skip the entry
+    */
+  private def committed[A](db: GraphDatabase, element: IndexedElement, label: String, key: String,
+                           from: Option[Bound], to: Option[Bound],
+                           decoder: IndexDefinition => Future[(Key, Array[Byte]) => Option[A]])
+                          (start: IndexDefinition => Future[(Key, A) => Future[Unit]]): Future[IndexDefinition] =
+    given ExecutionContext = db.client.clientContext
+    IndexCatalog.read(db.client, db.indexCatalog, element, label).flatMap: read =>
       read.find(key) match
         case None => Future.failed(IndexNotFound(label, key))
         case Some(d) if d.state != IndexState.Ready => Future.failed(IndexNotReady(label, key, d.state))
@@ -48,19 +89,22 @@ object IndexLookups:
           val upper = to.map(IndexKeys.upperKey(_, d.unique))
           if lower.isDefined && upper.isDefined && compare(lower.get, upper.get) >= 0 then start(d).map(_ => d)
           else
-            start(d).flatMap(fn => walk(db, label, d, lower, upper, fn).recoverWith(dropped(db, label, d)))
-              .map(_ => d)
+            for
+              decode <- decoder(d)
+              fn <- start(d)
+              _ <- walk(db, element, label, d, lower, upper, decode, fn).recoverWith(dropped(db, element, label, d))
+            yield d
 
   /** A walk that found the tree deleted (`IndexTrees.lookupTree`): the index was dropped during the lookup, and its
     * drop task deleted the tree since. It is reported as the lookup would have been once the drop committed,
     * `IndexNotFound`, when the catalog, read again, no longer holds the index; otherwise as it is
     */
-  private def dropped(db: GraphDatabase, label: String, d: IndexDefinition)
+  private def dropped(db: GraphDatabase, element: IndexedElement, label: String, d: IndexDefinition)
       : PartialFunction[Throwable, Future[Unit]] =
     given ExecutionContext = db.client.clientContext
     {
       case e: InvalidObject if e.provesDeletion =>
-        IndexCatalog.read(db.client, db.indexCatalog, IndexedElement.Vertex, label).flatMap: read =>
+        IndexCatalog.read(db.client, db.indexCatalog, element, label).flatMap: read =>
           if read.find(d.propertyKey).exists(_.uuid == d.uuid) then Future.failed(e)
           else Future.failed(IndexNotFound(label, d.propertyKey))
     }
@@ -73,8 +117,9 @@ object IndexLookups:
       c > 0 || (c == 0 && b.inclusive)
     from.forall(side(_, 1)) && to.forall(side(_, -1))
 
-  private def walk(db: GraphDatabase, label: String, d: IndexDefinition, lower: Option[Key], upper: Option[Key],
-                   fn: (Key, Vertex) => Future[Unit]): Future[Unit] =
+  private def walk[A](db: GraphDatabase, element: IndexedElement, label: String, d: IndexDefinition,
+                      lower: Option[Key], upper: Option[Key], decode: (Key, Array[Byte]) => Option[A],
+                      fn: (Key, A) => Future[Unit]): Future[Unit] =
     given ExecutionContext = db.client.clientContext
     // `TieredKeyValueList` logs a failing callback and goes on, so the first failure is kept here instead, ends the
     // walk, and fails it. Aspen's `foreachInRange` has no `stopWhen`, so after a failure a bounded walk still reads
@@ -83,10 +128,9 @@ object IndexLookups:
     def visit(k: Key, bytes: Array[Byte]): Future[Unit] =
       if failure.get.isDefined then Future.unit
       else
-        val vertex =
-          if d.unique then Vertex(RecordCodec.decodeUniqueEntry(bytes).id, label)
-          else Vertex(IndexKeys.idOf(k), label)
-        Future.delegate(fn(k, vertex)).recover { case e => failure.set(Some(e)) }
+        decode(k, bytes) match
+          case None => Future.unit
+          case Some(result) => Future.delegate(fn(k, result)).recover { case e => failure.set(Some(e)) }
     IndexTrees.lookupTree(db.client, d.host).flatMap: tree =>
       val onEntry = (_: KeyValueListNode, k: Key, vs: ValueState) =>
         visit(k, vs.value.bytes)

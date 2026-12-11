@@ -1,7 +1,9 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady, IndexedValueTooLarge}
+import io.github.aspen_ddp.amoebagraph.error.{IndexNotFound, IndexNotReady, IndexedValueTooLarge, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexDefinition}
+import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, CommitAttempt, Operation}
 
 import java.util.UUID
@@ -326,3 +328,48 @@ class EdgeIndexLookupSuite extends SystemTaskSuite:
       lookup shouldBe an[IndexedValueTooLarge]
       exactLookup shouldBe an[IndexedValueTooLarge]
       commit shouldBe an[IndexedValueTooLarge]
+
+  atest("a transaction's edge lookup takes a committed value over the limit as no value, as its commit does"):
+    given ExecutionContext = executionContext
+    val big = ByteString.copyFrom(Array.fill[Byte](65)('b'.toByte))
+    def writeDefinitions(db: GraphDatabase, defs: Vector[IndexDefinition]): Future[Unit] =
+      IndexCatalog.read(client, db.indexCatalog, Kind, "t").flatMap: read =>
+        client.transact: tx =>
+          given Transaction = tx
+          IndexCatalog.stageWrite(db.indexCatalog, read, defs)
+          Future.unit
+      .flatMap(_ => waitForTransactionsToComplete())
+    for
+      db <- newDatabase(config = _.copy(indexedValueLimit = 64, propertyKeyLimit = 64))
+      _ <- commitAll(db, edges("t", ("a", bytes("x"))))
+      _ <- declareReady(db, "t")
+      d <- IndexCatalog.read(client, db.indexCatalog, Kind, "t").map(_.find("k").get)
+      // b gets a value over the limit while the index is out of the catalog, so the Ready index has no entry of it
+      _ <- writeDefinitions(db, Vector())
+      _ <- commitAll(db, Vector(_.addEdge(id("b"), "t", id("o"), id("i"), Map("k" -> big))))
+      _ <- writeDefinitions(db, Vector(d))
+      tx = db.newTransaction()
+      _ = tx.setEdgeProperty(id("b"), "other", bytes("1"))
+      all <- txRange(tx, "t", None, None)
+      committed <- range(db, "t", None, None)
+    yield
+      committed shouldBe Vector("a")
+      names(all) shouldBe Vector("a")
+
+  atest("an edge added to a vertex that does not exist is shown by the transaction's lookup; its commit fails " +
+    "VertexNotFound"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase()
+      _ <- commitAll(db, edges("t", ("a", bytes("x"))))
+      _ <- declareReady(db, "t")
+      tx = db.newTransaction()
+      _ = tx.addEdge(id("n"), "t", id("o"), id("missing"), Map("k" -> bytes("x")))
+      found <- txExact(tx, "t", bytes("x"))
+      commit <- tx.commit().failed
+      after <- exact(db, "t", bytes("x"))
+    yield
+      found shouldBe Vector(e("t", "a"), Edge(id("n"), "t", id("o"), id("missing")))
+      commit shouldBe a[VertexNotFound]
+      commit.asInstanceOf[VertexNotFound].id shouldBe id("missing")
+      after shouldBe Vector(e("t", "a"))

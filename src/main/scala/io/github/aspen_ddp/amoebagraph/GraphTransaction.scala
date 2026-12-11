@@ -273,8 +273,10 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     *
     * Records nothing in the read set, as walks do: the committed lookup reads outside the transaction, and so does
     * each of those elements' state (`leaves`), so a lookup adds no reason for the commit to fail `ReadConflict`.
-    * As the transaction's other reads do, an element whose operations would fail `commit` fails the lookup; one they
-    * would fail as not found is absent.
+    * As the transaction's other reads do, an element whose own operations (`VertexChange`, `EdgeChange`) would fail
+    * `commit` fails the lookup (`IdAlreadyInUse`); one they would fail as not found is absent. An edge's endpoints are
+    * not checked, as `getEdge` and the walks do not: an edge added to a vertex that does not exist, or is being
+    * removed durably, is shown, and its failure surfaces at `commit` (`VertexNotFound`)
     *
     * @param committed the committed lookup (`IndexLookups.entries` or `edgeEntries`) between the bounds
     * @param leaves an element of `own` as the transaction leaves it, with its value, when it has the lookup's label and
@@ -411,22 +413,13 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     */
   private def vertexLookupView(id: GraphId, label: String, key: String,
                                ops: Vector[Operation]): Future[Option[(String, Option[ByteString])]] =
-    val limit = db.config.indexedValueLimit
     val committed = ObjectReads.rereadOnRemoval:
       for
         read <- db.reads.vertex(id)
         change <- Future.fromTry(VertexChange(id, read.isDefined, ops.filter(_.vertexIds.contains(id))).toTry)
         left = change.created.orElse(if change.removesExisting then None else read.map(_.record.label))
-        value <- change.properties.get(key) match
-          case Some(changed) =>
-            Future.fromTry(Try:
-              if left.contains(label) then changed.foreach(IndexKeys.checkIndexed(label, key, _, limit))
-              changed)
-          case None if change.created.isDefined => Future.successful(None)
-          case None =>
-            read.fold(Future.successful(None)): rv =>
-              db.reads.storedValues(rv.record.properties, Set(key))
-                .map(_.get(key).flatMap(IndexKeys.indexable(_, limit)))
+        value <- lookupValue(label, key, left.contains(label), change.properties, change.created.isDefined,
+          read.map(_.record.properties))
       yield
         left.map(_ -> value)
     committed.recover:
@@ -436,30 +429,44 @@ class GraphTransaction(db: GraphDatabase) extends GraphReads:
     * `ops`, the buffered operations expanded; but from a read of the committed edge outside the transaction, as
     * `vertexLookupView` reads. None for an edge the operations remove (directly or with a vertex), one they would
     * fail `EdgeNotFound` on, and one whose out or in vertex the removal register names, which reads as absent.
+    * Only the edge's own operations are applied (`EdgeChange`), as in `getEdge` and the walks: its endpoints are not
+    * checked, so an edge added to a vertex that does not exist is shown, and fails `commit` with `VertexNotFound`.
     * The value is the one the commit indexes, as in `vertexLookupView`, the edge's label in place of the vertex's
     */
   private def edgeLookupView(id: GraphId, label: String, key: String,
                              ops: Vector[Operation]): Future[Option[(Edge, Option[ByteString])]] =
-    val limit = db.config.indexedValueLimit
     val committed = ObjectReads.rereadOnRemoval:
       for
         read <- db.reads.edge(id)
         change <- Future.fromTry(EdgeChange(id, read.isDefined, ops.filter(_.edgeId.contains(id))).toTry)
         left = change.created.orElse(if change.removesExisting then None else read.map(_.edge))
-        value <- change.properties.get(key) match
-          case Some(changed) =>
-            Future.fromTry(Try:
-              if left.exists(_.label == label) then changed.foreach(IndexKeys.checkIndexed(label, key, _, limit))
-              changed)
-          case None if change.created.isDefined => Future.successful(None)
-          case None =>
-            read.fold(Future.successful(None)): re =>
-              db.reads.storedValues(re.copy.properties, Set(key))
-                .map(_.get(key).flatMap(IndexKeys.indexable(_, limit)))
+        value <- lookupValue(label, key, left.exists(_.label == label), change.properties, change.created.isDefined,
+          read.map(_.copy.properties))
       yield
         left.map(_ -> value)
     committed.recover:
       case e: EdgeNotFound if e.id == id => None
+
+  /** The value of property `key` of an element as this transaction leaves it, as the commit indexes it
+    * (`vertexLookupView`): a value the transaction gives the key, checked against `indexedValueLimit` when the element
+    * is left with the lookup's `label` (`hasLabel`); none for an element it creates without the key; otherwise the
+    * committed value in `base`, none when no index holds it
+    *
+    * @param changes the transaction's property changes of the element; None removes the key
+    * @param base the committed properties, None for an element that does not exist as read
+    */
+  private def lookupValue(label: String, key: String, hasLabel: Boolean, changes: Map[String, Option[ByteString]],
+                          created: Boolean, base: Option[PropertySet]): Future[Option[ByteString]] =
+    val limit = db.config.indexedValueLimit
+    changes.get(key) match
+      case Some(changed) =>
+        Future.fromTry(Try:
+          if hasLabel then changed.foreach(IndexKeys.checkIndexed(label, key, _, limit))
+          changed)
+      case None if created => Future.successful(None)
+      case None =>
+        base.fold(Future.successful(None)): props =>
+          db.reads.storedValues(props, Set(key)).map(_.get(key).flatMap(IndexKeys.indexable(_, limit)))
 
   private def existingView(id: GraphId): Future[VertexView] =
     view(id).flatMap:

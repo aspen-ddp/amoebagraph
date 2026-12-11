@@ -605,7 +605,11 @@ Edge lookups in a transaction (`foreachEdgeWithValue`, `foreachEdgeInRange`) ove
 merge shared with vertex lookups: each edge it adds, removes (directly, or with a vertex it removes, whose edges the
 expansion lists), or whose properties it changes is shown, with its out and in ids, only if, as the transaction leaves
 it, it has the label and a value within the bounds. Such an edge is read outside the transaction as every edge read is,
-so one whose out or in vertex the removal register names reads as absent and stays hidden.
+so one whose out or in vertex the removal register names reads as absent and stays hidden. Only the edge's own
+operations are applied (`EdgeChange`), as `getEdge` and the walks apply them: an id added twice (`IdAlreadyInUse`)
+fails the lookup and an edge they would fail as not found is absent, but the endpoints are not checked, so an edge added
+to a vertex that does not exist, or is being removed durably, is shown and its failure (`VertexNotFound`) surfaces at
+`commit`.
 
 ### Errors and commands
 

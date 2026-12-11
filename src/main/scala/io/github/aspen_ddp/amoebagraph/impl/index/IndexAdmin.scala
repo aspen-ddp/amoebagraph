@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.index
 
 import io.github.aspen_ddp.amoebagraph.{GraphDatabase, IndexState, PropertyIndex}
-import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, IndexAlreadyExists, IndexCatalogFull, LabelTooLarge, PropertyKeyTooLarge}
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, IndexAlreadyExists, IndexCatalogFull, IndexNotFound, LabelTooLarge, PropertyKeyTooLarge}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
 import io.github.aspen_ddp.aspen.client.{InvalidObject, StopRetrying, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
@@ -64,6 +64,35 @@ object IndexAdmin:
               taskId = Some(IndexBuildTask.taskId(uuid))).recoverWith:
                 case StopRetrying(reason) => Future.failed(reason)
           yield ()
+
+  /** Drops the index on property `key` of label `label`: removes its definition and enrols the task that deletes its
+    * tree (`IndexDropTask`), in one transaction whose catalog write is its pin. A build still running ends when it
+    * finds the definition gone. Fails `IndexNotFound` if the label has no index on the key. An aborted transaction is
+    * tried again, reading afresh, up to `MaxRetries` times; one of unknown outcome fails `CommitOutcomeUnknown`
+    */
+  def drop(db: GraphDatabase, label: String, key: String): Future[Unit] =
+    given ExecutionContext = db.client.clientContext
+    retrying(1)(() => dropAttempt(db, label, key)).recoverWith:
+      case e: TransactionOutcomeUnknown =>
+        Future.failed(CommitOutcomeUnknown(s"dropping the index on '$key' of label '$label' ($e)"))
+
+  private def dropAttempt(db: GraphDatabase, label: String, key: String)(using ExecutionContext): Future[Unit] =
+    val client = db.client
+    IndexCatalog.read(client, db.indexCatalog, label).flatMap: read =>
+      read.find(key) match
+        case None => Future.failed(IndexNotFound(label, key))
+        case Some(dropped) =>
+          client.transact: tx =>
+            given Transaction = tx
+            // The pin
+            IndexCatalog.stageWrite(db.indexCatalog, read, read.definitions.filterNot(_.propertyKey == key))
+            // Aspen wraps its refusal (a client without the task's type, say) for its own retry loops
+            for
+              _ <- client.prepareSystemDurableTask(IndexDropTask.typeUUID,
+                IndexDropTask.initialState(db.uuid, dropped.host), pinned = false,
+                taskId = Some(IndexDropTask.taskId(dropped.uuid))).recoverWith:
+                  case StopRetrying(reason) => Future.failed(reason)
+            yield ()
 
   /** The most bytes the catalog object may hold: the index allocator's KeyValue node limit, as `Limits` takes it
     * (`NodeAllocator.nodeSizeLimit`, which falls back to the allocator's `maxObjectSize`); None for no limit

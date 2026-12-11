@@ -180,6 +180,12 @@ class GraphDatabase(val client: AspenClient,
   def declareIndex(label: String, key: String, unique: Boolean = false): Future[Unit] =
     IndexAdmin.declare(this, label, key, unique)
 
+  /** Drops the index on property `key` of label `label`. Completes once its definition is removed; a system task run
+    * by Aspen's hosts (`impl.index.IndexDropTask`) then deletes its tree, and a build still running ends. Fails
+    * `IndexNotFound` if the label has no index on the key
+    */
+  def dropIndex(label: String, key: String): Future[Unit] = IndexAdmin.drop(this, label, key)
+
   /** Every property index, sorted by label and key; a `Building` one with the vertices its build has indexed */
   def listIndexes(): Future[Vector[PropertyIndex]] = IndexAdmin.list(this)
 

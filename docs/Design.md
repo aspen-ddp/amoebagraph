@@ -22,7 +22,7 @@ meta-properties. The TinkerPop frontend is a separate project, `amoebagraph-tink
 
 Each database is named, registered in Aspen's registry under `"amoebagraph"`, and has a root KeyValue object holding:
 its UUID, its configuration (`DatabaseConfig`, fixed at creation), pointers to the four index hosts and to the removal
-register. Two allocators are configured: an index allocator (root, index trees, label hosts, register) and a node
+register, and, once a user has been added, a pointer to the users tree's host (`users`, below). Two allocators are configured: an index allocator (root, index trees, label hosts, register) and a node
 allocator (vertices, overflow nodes, property trees, large values).
 
 A create is one Aspen transaction: the name's registry entry, the index hosts, the register and the root, so no name
@@ -87,6 +87,37 @@ One KeyValue object per database naming the vertices whose durable removal (belo
 and commit treats an edge copy whose other end the register names as absent. Such a dangling copy belongs to the
 removal's task alone: a commit never removes or rewrites it, even when its id has been used again for a new edge that
 the commit removes or whose properties it changes in the same vertex.
+
+### Users
+
+A database's users are a KeyValue TKVL of user name to password credential, rooted, like an index tree, under `root`
+of a host object from the index allocator, with index-sized nodes. The root's `users` key holds the host's pointer.
+The key is absent until the first user is added, so every database created before users existed reads as one with no
+users, unchanged; `DatabaseRoot.decode` treats it as optional, and absent and empty both mean "no users".
+
+- **An entry.** Key: the name as UTF-8. Value: a `UserCredential` record (`amoebagraph.proto`): the hash algorithm's
+  name, its iteration count, the salt and the hash, so the algorithm and cost can change later without breaking
+  stored entries.
+- **Hashing.** PBKDF2-HMAC-SHA256 from the JDK, 600 000 iterations, a random 16-byte salt per user and a 32-byte hash,
+  compared in constant time (`MessageDigest.isEqual`). One hash takes about 0.3 s of CPU, so `putUser` and
+  `checkUser` hash on a daemon pool of their own (`UserStore`), never on the Aspen client's context.
+- **Names and passwords.** A name is 1 to `min(256, propertyKeyLimit)` bytes of UTF-8 with no control characters,
+  compared case-sensitively; within the key limit, the users tree's nodes split as the index trees' do. A password is
+  1 to 1024 bytes of UTF-8, not normalised. `putUser` refuses others with `InvalidUser` before any I/O.
+- **The API**, on `GraphDatabase`: `putUser(name, password)` adds a user or replaces its password, `removeUser(name)`
+  yields whether the user existed, `listUsers()` the sorted names, `users()` a `UserSnapshot` of every entry, whose
+  `check(name, password)` hashes in memory with no I/O (what a server polls), and `checkUser(name, password)` reads
+  one entry. A check is false for an absent user, a refused name or password, and a credential that cannot be
+  decoded or checked; it never throws. `users()` leaves out (with a warning) an entry that cannot be decoded.
+- **Writes.** Each operation reads the root afresh. The first add is one Aspen transaction: it allocates the host
+  already holding the entry and adds the root's `users` key, updating the root at its revision as read (the pin).
+  Every later add is a pinned TKVL put (`prepareSetPinned`, checked on the key); a remove deletes the key under its
+  revision as read (the pin), and commits nothing when the key is absent. Removing the last user leaves an empty tree
+  and the key in place.
+- **Concurrent changes.** An aborted write is tried again, reading afresh, up to 5 times with the commit loop's
+  randomized backoff; one of unknown outcome fails the call. Of two first adds racing, one wins the root's revision;
+  the other's retry finds the key and inserts into the tree. Changes to one user are last-writer-wins: a replace
+  racing a remove ends as whichever committed last. User writes are not part of any graph transaction.
 
 ## Transactions
 

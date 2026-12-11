@@ -5,6 +5,7 @@ import io.github.aspen_ddp.amoebagraph.error.{DatabaseNameInUse, EdgeNotFound, N
 import io.github.aspen_ddp.amoebagraph.impl.{DatabaseRoot, IndexKind, IndexWalks, Indexes, Limits, ObjectReads, ReadEdge, ReadVertex, StaticTypeRegistry}
 import io.github.aspen_ddp.amoebagraph.impl.commit.CommitLoop
 import io.github.aspen_ddp.amoebagraph.impl.tombstones.{CleanupService, LabelSweep, TombstoneSweep}
+import io.github.aspen_ddp.amoebagraph.impl.users.UserStore
 import io.github.aspen_ddp.aspen.client.{AspenClient, ObjectAllocator, RegisteredTypeFactory, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{NodeAllocator, TreeKind}
 import io.github.aspen_ddp.aspen.common.objects.{KeyAlreadyExists, KeyValueObjectPointer}
@@ -32,13 +33,16 @@ class GraphDatabase(val client: AspenClient,
                     private[amoebagraph] val indexes: Indexes,
                     private[amoebagraph] val nodeAllocator: ObjectAllocator,
                     private[amoebagraph] val indexAllocator: ObjectAllocator,
-                    private[amoebagraph] val removalRegister: KeyValueObjectPointer) extends GraphReads:
+                    private[amoebagraph] val removalRegister: KeyValueObjectPointer,
+                    private[amoebagraph] val rootPointer: KeyValueObjectPointer) extends GraphReads:
 
   private given ExecutionContext = client.clientContext
 
   private[amoebagraph] val reads: ObjectReads = new ObjectReads(client, indexes, removalRegister)
 
   private[amoebagraph] val walks: IndexWalks = new IndexWalks(client, indexes, reads)
+
+  private val userStore = new UserStore(this)
 
   /** The tombstone cleanup running on this instance, if any */
   private val cleanup = AtomicReference[Option[CleanupService]](None)
@@ -146,6 +150,24 @@ class GraphDatabase(val client: AspenClient,
       throw e
     service
 
+  /** Adds the user `name` with `password`, or replaces the user's password. Fails `InvalidUser`, before any I/O, for a
+    * name or password that is not acceptable (`docs/Design.md`, "Users"). Not part of any graph transaction: it
+    * completes once its own transaction commits, and a concurrent change to the same user is last-writer-wins
+    */
+  def putUser(name: String, password: String): Future[Unit] = userStore.put(name, password)
+
+  /** Removes the user `name`, yielding whether the user existed */
+  def removeUser(name: String): Future[Boolean] = userStore.remove(name)
+
+  /** The names of every user, sorted */
+  def listUsers(): Future[List[String]] = userStore.list()
+
+  /** Every user's credential at once, for checks that do no I/O. Empty when the database has no users */
+  def users(): Future[UserSnapshot] = userStore.snapshot()
+
+  /** Whether `name` is a user whose password is `password`, reading that user's entry */
+  def checkUser(name: String, password: String): Future[Boolean] = userStore.check(name, password)
+
   /** Queues the index keys the committed transaction `token` wrote as tombstones, when the cleanup runs */
   private[amoebagraph] def offerTombstones(token: UUID, keys: Vector[(IndexKind, GraphId)]): Unit =
     cleanup.get.foreach(_.offer(token, keys))
@@ -187,7 +209,7 @@ object GraphDatabase:
 
     // The name, the objects and the root's registration commit together, so no name resolves to nothing
     def createAll(indexAllocator: ObjectAllocator, limits: Limits)
-        : Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer)] =
+        : Future[(Map[IndexKind, KeyValueObjectPointer], KeyValueObjectPointer, KeyValueObjectPointer)] =
       client.transact: t =>
         given Transaction = t
         def newHost(): Future[KeyValueObjectPointer] =
@@ -201,10 +223,10 @@ object GraphDatabase:
           // Before the root, which holds its pointer
           register <- indexAllocator.allocateKeyValueObject(Map())
           rootPointer <- indexAllocator.allocateKeyValueObject(
-            DatabaseRoot(uuid, limits.config, hosts, register).content)
+            DatabaseRoot(uuid, limits.config, hosts, register, None).content)
           _ <- client.prepareRegisterObject(uuid, rootPointer)
         yield
-          (hosts, register)
+          (hosts, register, rootPointer)
 
     // An aborted attempt left nothing behind (its allocations are never applied), so it is tried again: most often it
     // lost the registry node to another registration, of this name (the next attempt's name check then fails
@@ -212,9 +234,10 @@ object GraphDatabase:
     // a second would strand its allocations: the registry says whether it committed, or another create took the name.
     def attempt(n: Int, limits: Limits, indexAllocator: ObjectAllocator, nodeAllocator: ObjectAllocator)
         : Future[GraphDatabase] =
-      createAll(indexAllocator, limits).map: (hosts, register) =>
+      createAll(indexAllocator, limits).map: (hosts, register, rootPointer) =>
         new GraphDatabase(client, uuid, limits.config, limits,
-          new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator, register)
+          new Indexes(client, hosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator, register,
+          rootPointer)
       .recoverWith:
         case _: KeyAlreadyExists => Future.failed(new DatabaseNameInUse(name))
         case _: TransactionAborted if n < CreateAttempts =>
@@ -250,7 +273,7 @@ object GraphDatabase:
     yield
       new GraphDatabase(client, root.uuid, limits.config, limits,
         new Indexes(client, root.indexHosts, indexAllocator, limits.indexNodeSize), nodeAllocator, indexAllocator,
-        root.removalRegister)
+        root.removalRegister, rootPointer)
 
   /** The names of every database */
   def list(client: AspenClient): Future[List[String]] =

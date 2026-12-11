@@ -7,23 +7,25 @@ import io.github.aspen_ddp.aspen.common.util.{byte2uuid, uuid2byte}
 
 import java.util.UUID
 
-/** The content of a database's root KeyValue object: its uuid, its configuration, the hosts of its four indexes and
-  * its removal register
+/** The content of a database's root KeyValue object: its uuid, its configuration, the hosts of its four indexes, its
+  * removal register, and the host of its users tree, absent until the first user is added (`users.UserStore`)
   */
 final case class DatabaseRoot(uuid: UUID, config: DatabaseConfig, indexHosts: Map[IndexKind, KeyValueObjectPointer],
-                        removalRegister: KeyValueObjectPointer):
+                        removalRegister: KeyValueObjectPointer, users: Option[KeyValueObjectPointer]):
 
   def content: Map[Key, Value] =
     Map(
       DatabaseRoot.UuidKey -> Value(uuid2byte(uuid)),
       DatabaseRoot.ConfigKey -> Value(config.encode()),
       DatabaseRoot.RemovalRegisterKey -> Value(removalRegister.toArray)
-    ) ++ indexHosts.map((kind, host) => DatabaseRoot.indexKey(kind) -> Value(host.toArray))
+    ) ++ indexHosts.map((kind, host) => DatabaseRoot.indexKey(kind) -> Value(host.toArray)) ++
+      users.map(host => DatabaseRoot.UsersKey -> Value(host.toArray))
 
 object DatabaseRoot:
   val UuidKey: Key = Key("uuid")
   val ConfigKey: Key = Key("config")
   val RemovalRegisterKey: Key = Key("removal-register")
+  val UsersKey: Key = Key("users")
 
   def indexKey(kind: IndexKind): Key = kind match
     case IndexKind.Vertex => Key("vertex-index")
@@ -39,5 +41,6 @@ object DatabaseRoot:
       byte2uuid(bytes(UuidKey)),
       DatabaseConfig.decode(bytes(ConfigKey)),
       IndexKind.values.map(kind => kind -> KeyValueObjectPointer(bytes(indexKey(kind)))).toMap,
-      KeyValueObjectPointer(bytes(RemovalRegisterKey))
+      KeyValueObjectPointer(bytes(RemovalRegisterKey)),
+      kvos.contents.get(UsersKey).map(vs => KeyValueObjectPointer(vs.value.bytes))
     )

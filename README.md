@@ -87,10 +87,10 @@ vertex's edges by direction and label, and walks of every vertex or edge, or of 
   (`DatabaseConfig.maxTransactionBytes`). Nothing was committed; split the transaction.
 - `TooManyRemovalsInProgress` when it removes a large vertex while too many such removals are running. Nothing was
   committed; try again later.
-- `IndexedValueTooLarge` when it gives a property that an index of the vertex's label covers a value longer than the
-  database's `indexedValueLimit`. Nothing was committed.
-- `UniqueValueInUse` when it gives a property that a unique index of the vertex's label covers a value another vertex
-  holds. Nothing was committed.
+- `IndexedValueTooLarge` when it gives a property that an index of the vertex's or edge's label covers a value longer
+  than the database's `indexedValueLimit`. Nothing was committed.
+- `UniqueValueInUse` when it gives a property that a unique index of the vertex's or edge's label covers a value
+  another vertex or edge holds. Nothing was committed.
 
 `removeVertex` removes a vertex of any size. One too large to remove in one Aspen transaction (more than 1000 objects
 touched, or over the byte budget) is removed durably: the commit removes it
@@ -116,12 +116,13 @@ db.withRetries(): tx =>
 
 ### Property indexes
 
-A vertex property can be indexed, one index per (vertex label, property key), unique or not, so that vertices are
-found by its value without a scan. Values are bytes: an exact lookup compares them, and a range lookup orders them as
-unsigned bytes, so encode equal values identically and, for ranges, so that their bytes sort in value order.
+A vertex or edge property can be indexed, one index per (label, property key) of each kind, unique or not, so that
+vertices or edges are found by its value without a scan. Values are bytes: an exact lookup compares them, and a range
+lookup orders them as unsigned bytes, so encode equal values identically and, for ranges, so that their bytes sort in
+value order.
 
 ```scala
-import io.github.aspen_ddp.amoebagraph.Bound
+import io.github.aspen_ddp.amoebagraph.{Bound, IndexedElement}
 
 db.declareIndex("person", "email", unique = true)   // Building until its build completes; listIndexes() shows it
 
@@ -130,14 +131,24 @@ db.foreachVertexWithValue("person", "email", ByteString.copyFromUtf8("alice@exam
 // Ages stored as 4-byte big-endian ints, whose unsigned byte order is their order when not negative
 val thirty = ByteString.copyFrom(java.nio.ByteBuffer.allocate(4).putInt(30).array())
 db.foreachVertexInRange("person", "age", Some(Bound(thirty, inclusive = true)), None)(v => Future.unit)
+
+// An edge index: edge labels have their own namespace, so "person" above and an edge label of that name are unrelated
+db.declareIndex("knows", "since", element = IndexedElement.Edge)
+db.foreachEdgeWithValue("knows", "since", ByteString.copyFromUtf8("2020")): e =>
+  Future.successful(println(s"${e.id}: ${e.outId} -> ${e.inId}"))
 ```
 
-`declareIndex` returns once the index is declared; an Aspen system task run by the hosts then indexes the vertices
-the label already has, while commits keep the index current. A lookup fails `IndexNotReady` until the index is
-`Ready` (or after its build failed it, on a value over `DatabaseConfig.indexedValueLimit`, 256 bytes by default, or a
-unique value two vertices hold), and `IndexNotFound` when there is no such index. Lookups are not isolated; a
-transaction's lookups show its own writes and add nothing to what its commit checks. `dropIndex` removes an index, and
-a host task deletes its tree. `declareIndex` fails `IndexAlreadyExists` or `IndexCatalogFull` (64 indexes per label).
+`declareIndex` returns once the index is declared; an Aspen system task run by the hosts then indexes the vertices (or
+edges) the label already has, while commits keep the index current. An edge lookup yields each `Edge` (id, label, both
+ends' ids) from its index entry, without reading the edge's vertices; `foreachEdgeInRange` takes bounds as
+`foreachVertexInRange` does. The edges of a vertex being removed in the background are never yielded, though their
+entries stay until its removal finishes, and a unique value such an edge held is free for another edge to take. A lookup
+fails `IndexNotReady` until the index is `Ready` (or after its build failed it, on a value over
+`DatabaseConfig.indexedValueLimit`, 256 bytes by default, or a unique value two vertices or edges hold), and
+`IndexNotFound` when there is no such index. Lookups are not isolated; a transaction's lookups show its own writes and
+add nothing to what its commit checks. `dropIndex` removes an index, and a host task deletes its tree. `declareIndex`
+and `dropIndex` take `element` (`IndexedElement.Vertex`, the default, or `Edge`). `declareIndex` fails
+`IndexAlreadyExists` or `IndexCatalogFull` (64 indexes per label of each kind).
 
 ### Deleting tombstones
 
@@ -199,5 +210,5 @@ exit code 1 for a name that is not a user. `list-users` prints the names, one a 
 
 `declare-index` declares an index on property `<key>` of the vertices of `<label>`, or with `--edge` of the edges of
 `<label>`, and `drop-index` drops one (`--edge` for an edge index; a vertex and an edge index may share a label and
-key). `list-indexes` prints one index a line: its kind (`vertex` or `edge`), label, key, `unique` or `non-unique`, and state (`Building` with the vertices
-indexed so far, `Ready`, or `Failed` with the reason), separated by tabs.
+key). `list-indexes` prints one index a line: its kind (`vertex` or `edge`), label, key, `unique` or `non-unique`, and
+state (`Building` with the vertices or edges indexed so far, `Ready`, or `Failed` with the reason), separated by tabs.

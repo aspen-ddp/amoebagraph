@@ -37,14 +37,14 @@ Package root: `src/main/scala/io/github/aspen_ddp/amoebagraph/`
 
 | Package | Holds |
 |---|---|
-| (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads`, `TombstoneCleanup`, `TombstoneCleanupSettings`, `SweepReport`, `UserSnapshot`, `PropertyIndex`, `IndexState`, `Bound` |
+| (root) | The public API: `GraphDatabase`, `GraphTransaction`, `Vertex`, `Edge`, `GraphId`/`TypedId`, `DatabaseConfig`, `Direction`, `GraphReads`, `TombstoneCleanup`, `TombstoneCleanupSettings`, `SweepReport`, `UserSnapshot`, `PropertyIndex`, `IndexedElement` (an index's element kind, vertex or edge), `IndexState`, `Bound` |
 | `impl` | `Limits`, `DatabaseRoot`, `Indexes`, `Allocation`, `ObjectReads` (every read of stored objects), `TransactionReads` (a transaction's remembered reads), `IndexWalks`, `PropertyTree` and its `PropertyTreeRootManager`, `LabelTreeRootManager` (label trees), both on `DeletableTreeRootManager` (a deleted tree's pending finalization actions complete), and the type registration: `AmoebaGraphTypes` (the `AspenTypeProvider`) and `StaticTypeRegistry` |
-| `impl/records` | The persisted records and their encoding |
+| `impl/records` | The persisted records and their encoding, property index entries included (`LabelEntry`, `UniqueEntry`, and `EdgeIndexEntry` for both kinds of edge index) |
 | `impl/plan` | The pure planners: `PropertyPlanner`, `EdgeListPlanner`, `ReservedPointer` |
 | `impl/commit` | Committing a transaction to Aspen: `CommitLoop`, `CommitAttempt`, `AttemptPlanner` (reads and plans an attempt with the pure planners), `Operation`, `ReadSet`/`ReadValidation`, `IndexStaging`, `PropertyIndexStaging` (a commit's property index entries and catalog guards), `Recognition` |
 | `impl/tombstones` | Deleting index tombstones: `TombstoneDeletion` (the rule and a batch's delete), `TombstoneSweep`, `RecentTombstones` (the queue) and `CleanupService` (the queue's drain and the sweep timer, behind `GraphDatabase.startTombstoneCleanup`) |
-| `impl/removal` | Durable vertex removal after its commit: `VertexCleanup` (one step), `CleanupBatch` and `CleanupPlan` (a step's batch), and `VertexCleanupTask` (the Aspen system task that runs the steps) |
-| `impl/index` | Property indexes: `IndexCatalog` (the catalog's label keys and generation), `IndexKeys` (index tree keys), `IndexTrees` and `IndexTreeRootManager` (the trees and their hosts), `IndexAdmin` (declare, drop, list), `IndexLookups`, `IndexBuild` and `IndexBuildTask` (the build), `IndexDrop` and `IndexDropTask` (deleting a dropped index's tree) |
+| `impl/removal` | Durable vertex removal after its commit: `VertexCleanup` (one step), `CleanupBatch` and `CleanupPlan` (a step's batch, which deletes its edges' property index entries), and `VertexCleanupTask` (the Aspen system task that runs the steps) |
+| `impl/index` | Property indexes: `IndexCatalog` (the catalog's vertex and edge label keys, and generation), `IndexKeys` (index tree keys), `IndexTrees` and `IndexTreeRootManager` (the trees and their hosts), `IndexAdmin` (declare, drop, list), `IndexLookups` (vertex and edge lookups), `HeldEntry` (an entry as staging and builds compare it), `IndexBuild`, `EdgeIndexBuild` (an edge index's build step) and `IndexBuildTask` (the build), `IndexDrop` and `IndexDropTask` (deleting a dropped index's tree) |
 | `impl/users` | The users of a database: `Credential` (a stored password hash, and the name and password rules) and `UserStore` (the users tree under the root's `users` key, behind `GraphDatabase.putUser` and the rest) |
 | `cmdline` | The command line program |
 | `error` | The errors the database reports |

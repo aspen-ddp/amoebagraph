@@ -13,8 +13,8 @@ one Aspen transaction, so readers never see a partial change and a crash never l
 its own: each process using the library is an Aspen client, and Aspen's hosts store the data (and run AmoebaGraph's
 background cleanup, below).
 
-Not included: a query language, edge property or composite indexes, full-text or geo search, typed property values,
-id generation, multi-valued properties or meta-properties. Vertex properties can be indexed ("Property indexes"). The
+Not included: a query language, composite indexes, full-text or geo search, typed property values, id generation,
+multi-valued properties or meta-properties. Vertex and edge properties can be indexed ("Property indexes"). The
 TinkerPop frontend is a separate project, `amoebagraph-tinkerpop`.
 
 ## Storage model
@@ -89,7 +89,8 @@ twice. Walks are not isolated: a change committed during a walk may or may not b
 ### The removal register
 
 One KeyValue object per database naming the vertices whose durable removal (below) is still running. Every read, walk
-and commit treats an edge copy whose other end the register names as absent. Such a dangling copy belongs to the
+and commit treats an edge copy whose other end the register names as absent, and every edge index lookup skips an
+entry naming such an end. Such a dangling copy belongs to the
 removal's task alone: a commit never removes or rewrites it, even when its id has been used again for a new edge that
 the commit removes or whose properties it changes in the same vertex.
 
@@ -295,12 +296,21 @@ the sweep deletes retries forever, and its hosts never forget the transaction.
 
 ## Property indexes
 
-A property index maps the values of one property key of one vertex label to the vertices holding them, so a lookup by
-value walks the index instead of scanning the label. Indexes are declared, one per (vertex label, property key), unique
-or not, at most 64 per label (`IndexCatalog.MaxIndexesPerLabel`). A value is opaque bytes: an exact lookup compares
-bytes and a range lookup orders by unsigned bytes, so the caller encodes equal values identically and, for ranges, in
-order. An index is never stale: a commit that changes what an index holds changes the index in its own Aspen
-transaction. Edges' properties cannot be indexed.
+A property index maps the values of one property key of one vertex label, or of one edge label, to the vertices or
+edges holding them, so a lookup by value walks the index instead of scanning the label. Indexes are declared, one per
+(label, property key) of each kind, unique or not, at most 64 per label of each kind
+(`IndexCatalog.MaxIndexesPerLabel`); an index's kind is its `IndexedElement`, `Vertex` or `Edge`. Vertex labels and
+edge labels are apart: a vertex label and an edge label of one name are unrelated. A value is opaque bytes: an exact lookup compares bytes and a range lookup
+orders by unsigned bytes, so the caller encodes equal values identically and, for ranges, in order.
+
+An index is never stale: a commit that changes what an index holds changes the index in its own Aspen transaction.
+Adding or removing an edge, setting or removing an indexed property of one, and removing a vertex inline (its edges go
+with it) all maintain the edge indexes of the edges' labels. The one exception is a durable vertex removal, whose commit
+stays small however many edges the vertex has: its edges' entries stay until the removal's cleanup task deletes them.
+Those edges dangle (their end is in the removal register, "The removal register"), and every edge lookup reads the
+register and skips an entry naming a registered end, so no lookup yields them. For this an edge's entry carries
+everything a lookup yields and both ends' pointers, so a lookup builds an `Edge` from the entry alone, reading neither
+end. Edges are otherwise indexed as vertices are; the sections below say where they differ.
 
 ### The catalog
 
@@ -308,10 +318,12 @@ The definitions live in the index catalog, one KeyValue object per database from
 database; the root names it under its required `index-catalog` key. Its keys have namespaces:
 
 - `0x00` (`IndexCatalog.GenerationKey`) is the generation, an 8-byte counter created with the catalog.
-- A label with at least one definition has the key `0x01` followed by the label's UTF-8 bytes. Its value is an
-  `IndexDefinitions` record (`amoebagraph.proto`): for each index, the property key, `unique`, a UUID naming the index,
-  the pointer of its tree's host, and its state, `Building`, `Ready` or `Failed(reason)`. A label with no definitions
-  has no key. As every label key starts with `0x01`, no label can be mistaken for the generation.
+- A vertex label with at least one definition has the key `0x01` followed by the label's UTF-8 bytes; an edge label,
+  `0x02` followed by its bytes (`IndexCatalog.labelKey`). The value is an `IndexDefinitions` record
+  (`amoebagraph.proto`), the same for both: for each index, the property key, `unique`, a UUID naming the index, the
+  pointer of its tree's host, and its state, `Building`, `Ready` or `Failed(reason)`. A label with no definitions has
+  no key. As every label key starts with `0x01` or `0x02`, no label can be mistaken for the generation, nor a vertex
+  label for an edge label.
 
 Every catalog write (a declaration, a drop, a build writing `Ready` or `Failed`) writes the label's key at its revision
 as read, or `DoesNotExist` when it was absent, and in the same update rewrites the generation key, advanced by one,
@@ -344,14 +356,19 @@ batch (an Aspen transaction updates each object at most once).
 - **Non-unique key:** `escape(value) ++ 00 00 ++ id`, where `escape` turns each `0x00` byte into `0x00 0xFF`. The
   terminator `00 00` never occurs inside an escaped value and sorts below every continuation of it, so under unsigned
   byte order the keys are ordered by value, then by id, and no value's entries are a prefix range of another value's.
-  A length prefix was rejected: it orders by length first, which breaks range lookups. The value is a `LabelEntry`:
-  the vertex's pointer and creating token.
-- **Unique key:** the value itself, which needs no escaping with one key per value. The value is a `UniqueEntry`: the
-  vertex's id, pointer and creating token. Value and id, as for non-unique indexes, was rejected: proving that no
-  other vertex holds a value would need a guard over a range of keys, and Aspen's guards cover single keys. Keyed by
-  the value alone, a new value is claimed under `DoesNotExist`, as ids are in the id indexes.
+  A length prefix was rejected: it orders by length first, which breaks range lookups. A vertex index's value is a
+  `LabelEntry`: the vertex's pointer and creating token.
+- **Unique key:** the value itself, which needs no escaping with one key per value. A vertex index's value is a
+  `UniqueEntry`: the vertex's id, pointer and creating token. Value and id, as for non-unique indexes, was rejected:
+  proving that no other vertex holds a value would need a guard over a range of keys, and Aspen's guards cover single
+  keys. Keyed by the value alone, a new value is claimed under `DoesNotExist`, as ids are in the id indexes.
+- **Edge entries:** an edge index's keys are the same, with the edge's id; its value, unique or not, is an
+  `EdgeIndexEntry`: the edge's id (needed in a unique entry, kept in both for one record), its out vertex's id and
+  pointer, its in vertex's id and pointer, and its creating token. The label is the index's. A lookup builds
+  `Edge(id, label, outId, inId)` from it and tests both pointers against the removal register.
 
-An entry always holds the vertex's creating token, the one in its record, whichever commit wrote it.
+An entry always holds the vertex's or edge's creating token, the one in its record or copies, whichever commit or build
+wrote it.
 
 There are no tombstones in index trees: removing an entry deletes its key. Tombstones in the id indexes make the replay
 of a create-only commit fail; index entries are written in the same transaction as the id index entry, whose tombstone
@@ -589,6 +606,13 @@ from the entry, without reading the vertex. An index dropped during the walk, it
 before the walk reads a node, fails the lookup `IndexNotFound` (the catalog, read again, no longer holds it), as it
 would have once the drop committed.
 
+`foreachEdgeWithValue(label, key, value)(fn)` and `foreachEdgeInRange(label, key, from, to)(fn)` look up the edges of an
+edge label the same way, in the same orders, reading the label's edge catalog key. Each `Edge` (id, label, out and in
+ids) comes from its `EdgeIndexEntry`, reading neither end. Before its walk the lookup reads the removal register once,
+and skips each entry whose out or in pointer it names: the entries of a durably removed vertex's edges, which stay
+until its cleanup deletes them. A vertex registered after that read is one whose removal committed during the lookup,
+which, not isolated, may or may not see it.
+
 A lookup records nothing in the read set, and is not isolated: a change committed during it may or may not be seen. In
 a transaction the buffered writes are overlaid, as `walkVertices` does: each vertex the transaction adds, removes, or
 whose properties it changes is shown only if, as the transaction leaves it, it has the label and a value within the
@@ -617,8 +641,10 @@ The new errors are `IndexedValueTooLarge` and `UniqueValueInUse` from commits, b
 fix them; `IndexNotFound` and `IndexNotReady` from lookups (`IndexNotFound` from a drop as well); and
 `IndexAlreadyExists` and `IndexCatalogFull` from declarations.
 
-The commands `declare-index <database> <label> <key> [--unique]`, `list-indexes <database>` (each index's label, key,
-uniqueness and state, with a build's progress) and `drop-index <database> <label> <key>` call the API above.
+The commands `declare-index <database> <label> <key> [--unique] [--edge]`, `list-indexes <database>` (each index's
+kind, `vertex` or `edge`, then its label, key, uniqueness and state, with a build's progress) and
+`drop-index <database> <label> <key> [--edge]` call the API above; `--edge` names an edge index, else the index is a
+vertex index.
 
 ## Key trade-offs
 
@@ -634,11 +660,13 @@ uniqueness and state, with a build's progress) and `drop-index <database> <label
 | Commits into an existing label tree guard its label key | A label's empty tree can be deleted (by the sweep) without losing a racing insert | Every commit adding or removing a labelled vertex or edge in an existing label tree also stages a shared guard on the label index node holding the label key; guards do not collide with one another, so writers of one label do not collide over it, though the sweep's deletion of the key collides with them |
 | One register object for removals in progress | One small extra read per edge scan | Bounded capacity; register changes conflict with every edge-reading transaction |
 | Configuration fixed at creation | Stored objects always match the limits | Limits can't be tuned later |
-| Index definitions in a catalog object, a key per label, which commits guard and never write | Writers of one label never collide over its definitions | A definition change (declaring, dropping, a build's `Ready` or `Failed`) bounces that label's in-flight writers once; each commit adding, removing or changing the properties of a vertex reads its label's catalog key, one small read beside the vertex reads; catalog writes of every label serialise on the generation key |
+| Index definitions in a catalog object, a key per label, which commits guard and never write | Writers of one label never collide over its definitions | A definition change (declaring, dropping, a build's `Ready` or `Failed`) bounces that label's in-flight writers once; each commit adding, removing or changing the properties of a vertex or edge reads its label's catalog key, one small read beside the vertex reads; catalog writes of every label serialise on the generation key |
 | Non-unique index keys of value, then id | Exact and range lookups in one ordered walk | A popular value's entries are contiguous and new ids land among them, so writers of one popular value may share an index node and collide until it splits, as for label trees |
 | Unique index keys of the value alone, claimed under `DoesNotExist` | Uniqueness checked by single-key requirements | Writers claiming one value contend, which is the intent |
 | Values over `indexedValueLimit` refused, never left out or hashed | A lookup never gives a partial or wrong answer | Indexed values are small (256 bytes by default); larger ones need larger index nodes |
-| Builds lock the vertices of each batch | A build never misses or undoes a change committed during it | A build batch briefly collides with writers of the vertices it indexes; a vertex rewritten faster than a read and a commit delays the build |
+| Builds lock the vertices of each batch (for an edge index, the objects holding the edges' out copies) | A build never misses or undoes a change committed during it | A build batch briefly collides with writers of the vertices it indexes; a vertex rewritten faster than a read and a commit delays the build |
+| Edge index entries carry both ends' ids and pointers | A lookup yields each `Edge` from its entry, reading no vertex | Larger entries (three ids, two pointers, a token), so a larger index node floor (256 KiB default nodes) |
+| A durable vertex removal leaves its edges' index entries to its cleanup | The removal's commit stays small however many indexed edges the vertex has | Those entries linger until the cleanup task deletes them, hidden by one read of the removal register per edge lookup; the cleanup batch reads the edge catalog and writes into index trees; a unique value such an edge held is free to claim, so claims and builds overwrite its key |
 
 ## Ideal use cases
 
@@ -649,7 +677,8 @@ uniqueness and state, with a build's progress) and `drop-index <database> <label
 - Applications that need strict atomicity and crash safety for multi-element changes without running a separate
   database server.
 - Vertices of modest degree (up to tens of thousands of edges, depending on copy size) and properties of modest size.
-- Finding vertices by the value of a declared property, exactly or by range, such as a person by email address.
+- Finding vertices or edges by the value of a declared property, exactly or by range, such as a person by email
+  address, or the `follows` edges created in a given week.
 
 ## Where it is not appropriate
 
@@ -670,9 +699,9 @@ uniqueness and state, with a build's progress) and `drop-index <database> <label
 - **Analytical whole-graph scans.** Walks are not isolated snapshots, and run one element at a time through the
   client. A walk of all edges reads every vertex and its outgoing list once, which is fine for occasional scans but not
   for analytics. Export to an analytics system instead.
-- **Rich querying.** Vertices can be looked up by the value of a declared property, exactly or by range, but there is
-  no query language, no index of edge properties or of several keys, and no typed values: the caller encodes values so
-  that their bytes compare as wanted.
+- **Rich querying.** Vertices and edges can be looked up by the value of a declared property, exactly or by range,
+  but there is no query language, no index of several keys, no lookup across labels, and no typed values: the caller
+  encodes values so that their bytes compare as wanted.
 - **Workloads with constant id churn.** A removed id leaves a tombstone, one index entry, until the writer's queue
   deletes it (minutes) or a sweep does, which is at least an hour after the removal. Ids removed faster than the
   cleanup deletes them, or by processes that do not run it, accumulate until the next sweep.
@@ -691,5 +720,4 @@ uniqueness and state, with a build's progress) and `drop-index <database> <label
 ## Open work
 
 `Backlog.txt` lists what is known and not yet done: cleanup against a node rewritten faster than a read and a commit,
-an index into overflow lists, changing limits after creation, and appending edges. Edge property indexes would come
-later, on the machinery of vertex property indexes.
+an index into overflow lists, changing limits after creation, and appending edges.

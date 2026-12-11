@@ -7,7 +7,7 @@ import io.github.aspen_ddp.aspen.cmdline.ClientSession.createAspenClient
 import io.github.aspen_ddp.aspen.cmdline.CommandSupport.{awaitAndReport, configureLogging, list_entries}
 import scopt.OptionDef
 
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.{Duration, FiniteDuration}
 import scala.util.{Failure, Success}
 
@@ -72,12 +72,35 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
         action((x, c) => c.copy(name = x)),
     )
 
+  private def databaseArg(p: ArgParser): OptionDef[?, AmoebagraphArgs] =
+    p.arg[String]("<database>").text("Name of the database").
+      action((x, c) => c.copy(name = x))
+
+  private def userArg(p: ArgParser, use: String): OptionDef[?, AmoebagraphArgs] =
+    p.arg[String]("<user>").text(use).
+      action((x, c) => c.copy(user = x))
+
+  private def addUserArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
+    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p),
+      userArg(p, "Name of the user to add, or whose password to replace. The password is read from the terminal, " +
+        "asked twice, or from one line of standard input when there is no terminal"))
+
+  private def removeUserArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
+    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p), userArg(p, "Name of the user to remove"))
+
+  private def listUsersArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
+    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p))
+
   val Commands: List[Command[AmoebagraphArgs]] = List(
     Command("create", "Creates a new AmoebaGraph database", createArgs, c => create_database(c.session, c)),
     Command("list", "Lists all AmoebaGraph databases", configOnlyArgs,
       c => list_entries(c.session, "Databases", _.listRegisteredIds(GraphDatabase.RegistryNamespace), identity)),
     Command("sweep-tombstones", "Deletes index tombstones older than --min-age, and empty label trees", sweepArgs,
       c => sweep_tombstones(c.session, c)),
+    Command("add-user", "Adds a user to a database, or replaces the user's password", addUserArgs,
+      c => add_user(c.session, c)),
+    Command("remove-user", "Removes a user from a database", removeUserArgs, c => remove_user(c.session, c)),
+    Command("list-users", "Lists the users of a database", listUsersArgs, c => list_users(c.session, c)),
   )
 
   def create_database(session: ClientSession, args: AmoebagraphArgs): Int =
@@ -115,4 +138,46 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
         println(s"Labels: ${report.labels}")
         println(s"Labels deleted: ${report.labelsDeleted}")
         println(s"Labels skipped: ${report.labelsSkipped}")
+      case Failure(err) => println(s"Error: ${err.getMessage}")
+
+  /** Connects, and loads the database `args.name` for `use` */
+  private def withDatabase[T](session: ClientSession, args: AmoebagraphArgs)
+                             (use: GraphDatabase => Future[T]): Future[T] =
+    configureLogging()
+
+    val (client, network, _) = createAspenClient(session, userTypeFactories = GraphDatabase.typeFactories)
+
+    network.startIoThread(client)
+
+    given ExecutionContext = client.clientContext
+
+    GraphDatabase.load(client, args.name).flatMap(use)
+
+  def add_user(session: ClientSession, args: AmoebagraphArgs): Int =
+    val console = Option(System.console()).map(c => (p: String) => Option(c.readPassword(p)))
+
+    PasswordInput.read(console, () => Option(scala.io.StdIn.readLine())) match
+      case Left(err) =>
+        println(s"Error: $err")
+        1
+      case Right(password) =>
+        awaitAndReport(withDatabase(session, args)(_.putUser(args.user, password))):
+          case Success(_) => println(s"User '${args.user}' saved; a running server sees it within 10 seconds")
+          case Failure(err) => println(s"Error: ${err.getMessage}")
+
+  def remove_user(session: ClientSession, args: AmoebagraphArgs): Int =
+    given ExecutionContext = ExecutionContext.parasitic
+
+    val removed = withDatabase(session, args)(_.removeUser(args.user)).flatMap: existed =>
+      if existed then Future.unit
+      else Future.failed(new NoSuchElementException(s"no user '${args.user}'"))
+
+    awaitAndReport(removed):
+      case Success(_) => println(s"User '${args.user}' removed")
+      case Failure(err) => println(s"Error: ${err.getMessage}")
+
+  def list_users(session: ClientSession, args: AmoebagraphArgs): Int =
+    awaitAndReport(withDatabase(session, args)(_.listUsers())):
+      case Success(names) =>
+        if names.isEmpty then println("No users") else names.foreach(println)
       case Failure(err) => println(s"Error: ${err.getMessage}")

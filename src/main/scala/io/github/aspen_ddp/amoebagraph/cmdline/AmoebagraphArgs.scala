@@ -7,11 +7,13 @@ import scala.concurrent.duration.*
 /** The options of every `amoebagraph` command
   *
   * @param sizes the size options given, in bytes, by option name: see `CreateCommand.SizeOptions`
+  * @param user the user `add-user` and `remove-user` act on
   * @param minAge the youngest a tombstone may be for `sweep-tombstones` to delete it
   */
 case class AmoebagraphArgs(mode: String = "",
                            client: ClientArgs = ClientArgs(),
                            name: String = "",
+                           user: String = "",
                            allocator: String = "",
                            indexAllocator: Option[String] = None,
                            nodeAllocator: Option[String] = None,

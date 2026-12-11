@@ -120,6 +120,11 @@ users, unchanged; `DatabaseRoot.decode` treats it as optional, and absent and em
   randomized backoff; one of unknown outcome fails the call. Of two first adds racing, one wins the root's revision;
   the other's retry finds the key and inserts into the tree. Changes to one user are last-writer-wins: a replace
   racing a remove ends as whichever committed last. User writes are not part of any graph transaction.
+- **Commands.** `add-user`, `remove-user` and `list-users` (one word each, as Aspen's toolkit has single-word
+  commands) call the API above. `add-user` never takes the password as an argument, where `ps` and the shell history
+  show it: it asks twice at a terminal, without echo, or reads one line of standard input when there is none. It
+  replaces the password of an existing user. `remove-user` of a name that is not a user fails with exit code 1.
+  `list-users` prints every stored name, a corrupt entry included.
 
 ## Transactions
 

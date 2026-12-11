@@ -134,12 +134,15 @@ fails `IllegalArgumentException` for a `minAge` below the floor.
 
 ## Command line
 
-The `amoebagraph` program creates and lists databases and sweeps their tombstones. Each command takes the path of an
+The `amoebagraph` program creates and lists databases, sweeps their tombstones and manages their users. Each command takes the path of an
 Aspen client config file first (as `amoebafs` does).
 
     amoebagraph create <client-config> [options] <name> <allocator>
     amoebagraph list <client-config>
     amoebagraph sweep-tombstones <client-config> [--min-age <duration>] <name>
+    amoebagraph add-user <client-config> <database> <user>
+    amoebagraph remove-user <client-config> <database> <user>
+    amoebagraph list-users <client-config> <database>
 
 `<allocator>` is the name or UUID of a storage pool or allocation group. It holds the database's index trees and its
 vertex, edge and property tree nodes, unless `--index <allocator>` or `--node <allocator>` names another for either.
@@ -155,3 +158,9 @@ The limits keep the library's defaults unless given, in bytes: `--vertex-embedde
 least the floor above), and its empty label trees, and prints how many keys it examined, how many tombstones it met, and
 how many it deleted and skipped, then how many labels it read, and how many empty ones it deleted and skipped. It may
 run for as long as the indexes are large.
+
+`add-user` adds a user to a database, or replaces the password of one already there. It reads the password from the
+terminal, asking twice without echo, or from one line of standard input when there is no terminal, such as
+`echo "$PASSWORD" | amoebagraph add-user client.yaml social alice`; there is no password argument, which `ps` and the
+shell history would show. A running server sees the user within 10 seconds. `remove-user` removes one, and fails with
+exit code 1 for a name that is not a user. `list-users` prints the names, one a line, or `No users`.

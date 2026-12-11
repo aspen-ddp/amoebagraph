@@ -9,8 +9,21 @@ class MainSuite extends CommandLineProgramTests:
 
   programTests(Main)
 
-  test("the commands are create, list and sweep-tombstones"):
-    Main.Commands.map(_.name) shouldBe List("create", "list", "sweep-tombstones")
+  test("the commands are create, list, sweep-tombstones, add-user, remove-user and list-users"):
+    Main.Commands.map(_.name) shouldBe
+      List("create", "list", "sweep-tombstones", "add-user", "remove-user", "list-users")
+
+  test("add-user and remove-user take a database and a user, and no password"):
+    for command <- List("add-user", "remove-user") do
+      val parsed = parseClientCommand(Main, command, "g", "alice").getOrElse(fail(s"$command did not parse"))
+      parsed.name shouldBe "g"
+      parsed.user shouldBe "alice"
+      parseClientCommand(Main, command, "g").isEmpty shouldBe true
+    parseClientCommand(Main, "add-user", "g", "alice", "pw").isEmpty shouldBe true
+
+  test("list-users takes a database"):
+    parseClientCommand(Main, "list-users", "g").getOrElse(fail("list-users did not parse")).name shouldBe "g"
+    parseClientCommand(Main, "list-users").isEmpty shouldBe true
 
   test("create takes a name, an allocator, and optional allocators and sizes"):
     val plain = parseClientCommand(Main, "create", "g", "fast").getOrElse(fail("create did not parse"))

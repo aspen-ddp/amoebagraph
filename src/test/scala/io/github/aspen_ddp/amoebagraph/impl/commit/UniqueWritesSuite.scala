@@ -3,8 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{GraphId, IndexState}
 import io.github.aspen_ddp.amoebagraph.error.UniqueValueInUse
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, IndexKeys}
-import io.github.aspen_ddp.amoebagraph.impl.records.UniqueEntry
+import io.github.aspen_ddp.amoebagraph.impl.index.{HeldEntry, IndexDefinition, IndexKeys}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectId, ObjectRevision}
 import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.transaction.TransactionId
@@ -26,14 +25,15 @@ class UniqueWritesSuite extends AnyFunSuite with Matchers:
   private def key(s: String) = IndexKeys.uniqueKey(value(s))
   private def revision() = ObjectRevision(TransactionId(UUID.randomUUID()))
   private val pointer = DataObjectPointer(ObjectId(UUID.randomUUID()), pool, Array[Byte]())
-  private def entry(name: String, token: UUID) = UniqueEntry(id(name), pointer, token)
+  private def entry(name: String, token: UUID) = HeldEntry(id(name), token, Vector(pointer))
 
-  private def change(name: String, token: Option[UUID], old: Option[(String, Option[(UniqueEntry, ObjectRevision)])],
-                     now: Option[(String, Option[(UniqueEntry, ObjectRevision)])]) =
+  private def change(name: String, token: Option[UUID], old: Option[(String, Option[(HeldEntry, ObjectRevision)])],
+                     now: Option[(String, Option[(HeldEntry, ObjectRevision)])]) =
     IndexChange(definition, "person", id(name), old.map(o => value(o._1)), now.map(n => value(n._1)), token,
       old.flatMap(_._2), now.flatMap(_._2))
 
-  private def writes(changes: IndexChange*) = PropertyIndexStaging.uniqueWrites(changes.toVector, commitToken)
+  private def writes(changes: IndexChange*) =
+    PropertyIndexStaging.uniqueWrites(changes.toVector, commitToken, _ => false)
 
   test("a new value's key held by the vertex's own entry is inserted at its revision"):
     val a = UUID.randomUUID()
@@ -92,3 +92,16 @@ class UniqueWritesSuite extends AnyFunSuite with Matchers:
     writes(held).left.toOption.get.key shouldBe "email"
     writes(change("a", None, None, Some("x" -> None)), change("b", None, None, Some("x" -> None)))
       .left.toOption.get shouldBe an[UniqueValueInUse]
+
+  test("a value held by a dangling holder is claimed at the key's revision as read"):
+    val rev = revision()
+    val gone = entry("old", UUID.randomUUID())
+    val claim = change("a", None, None, Some("x" -> Some(gone -> rev)))
+    val w = PropertyIndexStaging.uniqueWrites(Vector(claim), commitToken, _ == gone).toOption.get
+    w.claims.map((c, k, r) => (c.id, k, r)) shouldBe Vector((id("a"), key("x"), Some(rev)))
+    w.deletes shouldBe Vector()
+    // Another holder is still in use, and two claims of the freed value still conflict
+    PropertyIndexStaging.uniqueWrites(Vector(claim), commitToken, _ => false).left.toOption.get shouldBe
+      an[UniqueValueInUse]
+    PropertyIndexStaging.uniqueWrites(Vector(claim, change("b", None, None, Some("x" -> Some(gone -> rev)))),
+      commitToken, _ == gone).left.toOption.get shouldBe an[UniqueValueInUse]

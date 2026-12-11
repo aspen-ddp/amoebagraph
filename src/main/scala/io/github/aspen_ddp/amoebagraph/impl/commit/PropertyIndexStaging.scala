@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{GraphDatabase, GraphId, IndexedElement}
-import io.github.aspen_ddp.amoebagraph.impl.{Indexes, Limits}
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.{Indexes, Limits, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.index.{HeldEntry, IndexCatalog, IndexKeys, IndexTrees}
 import io.github.aspen_ddp.amoebagraph.error.UniqueValueInUse
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeIndexEntry, LabelEntry, RecordCodec, UniqueEntry}
 import io.github.aspen_ddp.aspen.client.{ConflictingRequirements, Transaction}
@@ -44,11 +44,15 @@ import scala.concurrent.{ExecutionContext, Future}
   * a batch never rewrites the tree's host.
   *
   * A unique index keys each value alone, so its writes are those of `uniqueWrites`, from the keys the planner read: the
-  * old value's key is deleted at its revision as read only when its entry names this vertex, and guarded as read
-  * otherwise, absent or at its revision, for the same reason as a non-unique key; the new value's key is inserted
-  * absent, or at its revision when the entry there is this vertex's own or one this commit deletes. That requirement
-  * and the new key's `DoesNotExist` serialise the writers of one value. A new key found held at staging is read
-  * again: another vertex's entry fails `UniqueValueInUse`, anything else is a collision.
+  * old value's key is deleted at its revision as read only when its entry names this vertex or edge, and guarded as
+  * read otherwise, absent or at its revision, for the same reason as a non-unique key; the new value's key is inserted
+  * absent, or at its revision when the entry there is this vertex's or edge's own, one this commit deletes, or an
+  * edge's that dangles in the register the plan read (its value is free: the edge is absent to every read, and may
+  * stay so for as long as its vertex's cleanup takes). That requirement and the new key's `DoesNotExist` serialise
+  * the writers of one value; the overwrite of a dangling edge's entry makes its cleanup's delete of the key, at the
+  * revision it read, fail. A new key found held at staging is read again: another live vertex's or edge's entry fails
+  * `UniqueValueInUse`; anything else, an edge's that dangles in the register read afresh included, is a collision,
+  * whose retry claims it.
   *
   * Each key gets one requirement: a key the batch writes (a value moved between vertices, a vertex removed and
   * created again with its value) is bound by that write, and is not guarded too.
@@ -83,7 +87,7 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
           catch case err: ConflictingRequirements => tx.abortAndThrow(err)
     val byTree = plan.indexChanges.groupBy(_.definition.host)
     sequentially(byTree.toVector.sortBy(_._1.id.toString)): (host, changes) =>
-      if changes.head.definition.unique then stageUnique(host, changes, pointers, token)
+      if changes.head.definition.unique then stageUnique(host, changes, plan.register, entries, token)
       else stageNonUnique(host, changes, entries)
     .map(_ => ())
     .recoverWith:
@@ -93,14 +97,16 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
       case e @ (_: KeyNotAtRevision | _: KeyNotAbsent) =>
         Future.failed(Collided(s"a property index changed under the commit: $e"))
 
-  /** The entry a non-unique index holds for a change's new value. An edge's ends' pointers are the plan's, for a vertex
-    * it creates or changes, or else those of the edge as read: its outgoing vertex, and its copy's other end
+  /** The entry an index holds for a change's new value. An edge's ends' pointers are the plan's, for a vertex it
+    * creates or changes, or else those of the edge as read: its outgoing vertex, and its copy's other end
     */
   private final case class Entries(plan: AttemptPlan, pointers: Map[GraphId, DataObjectPointer], token: UUID):
     private val edgesRead = plan.edges.flatMap(e => e.found.map(e.change.id -> _)).toMap
 
     def apply(c: IndexChange): Value = c.element match
-      case IndexedElement.Vertex => Value(RecordCodec.encode(LabelEntry(pointers(c.id), c.entryToken(token))))
+      case IndexedElement.Vertex =>
+        if c.definition.unique then Value(RecordCodec.encode(UniqueEntry(c.id, pointers(c.id), c.entryToken(token))))
+        else Value(RecordCodec.encode(LabelEntry(pointers(c.id), c.entryToken(token))))
       case IndexedElement.Edge =>
         val (outId, inId) = c.ends.get
         val read = edgesRead.get(c.id)
@@ -123,20 +129,19 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
       guardAbsent = absent.toList))
 
   private def stageUnique(host: KeyValueObjectPointer, changes: Vector[IndexChange],
-                          pointers: Map[GraphId, DataObjectPointer], token: UUID)
+                          register: Option[RemovalRegister], entries: Entries, token: UUID)
                          (using Transaction): Future[Unit] =
     // The planner refused the conflicts already
-    PropertyIndexStaging.uniqueWrites(changes, token) match
+    val element = changes.head.element
+    PropertyIndexStaging.uniqueWrites(changes, token, PropertyIndexStaging.dangling(element, register)) match
       case Left(err) => Future.failed(err)
-      case Right(writes) => stageUniqueWrites(host, writes, pointers, token)
+      case Right(writes) => stageUniqueWrites(host, element, writes, entries, token)
 
-  private def stageUniqueWrites(host: KeyValueObjectPointer, writes: PropertyIndexStaging.UniqueWrites,
-                                pointers: Map[GraphId, DataObjectPointer], token: UUID)
+  private def stageUniqueWrites(host: KeyValueObjectPointer, element: IndexedElement,
+                                writes: PropertyIndexStaging.UniqueWrites, entries: Entries, token: UUID)
                                (using Transaction): Future[Unit] =
     val inserts = writes.claims.map: (c, key, revision) =>
-      val entry = UniqueEntry(c.id, pointers(c.id), c.entryToken(token))
-      TKVLInsert(key, Value(RecordCodec.encode(entry)), requireDoesNotExist = revision.isEmpty,
-        requiredRevision = revision)
+      TKVLInsert(key, entries(c), requireDoesNotExist = revision.isEmpty, requiredRevision = revision)
     inserts.foreach(i => bytes.add(i.key.bytes.length.toLong + i.value.bytes.length + Limits.PairOverhead))
     writes.deletes.foreach((k, _) => bytes.add(k.bytes.length.toLong + Limits.PairOverhead))
     writes.guards.foreach((k, _) => bytes.add(k.bytes.length.toLong + Limits.PairOverhead))
@@ -147,14 +152,23 @@ private[commit] class PropertyIndexStaging(db: GraphDatabase, validation: ReadVa
           guardAbsent = guardAbsent.toList).recoverWith:
         case e: KeyAlreadyExists =>
           // A new value's key, absent when read, taken since
+          def collided = Future.failed(Collided("a unique index key changed after it was read"))
           tree.get(e.key).flatMap: now =>
-            val held = now.map(vs => RecordCodec.decodeUniqueEntry(vs.value.bytes))
-            val claimant = writes.claims.find(_._2 == e.key).map(_._1)
-            Future.failed:
-              (held, claimant) match
-                case (Some(entry), Some(c)) if entry.id != c.id || entry.token != c.entryToken(token) =>
-                  UniqueValueInUse(c.label, c.definition.propertyKey)
-                case _ => Collided("a unique index key changed after it was read")
+            val held = now.map(vs => HeldEntry.of(element, true, e.key, vs.value.bytes))
+            writes.claims.find(_._2 == e.key).map(_._1) match
+              case Some(c) =>
+                held.filter(h => h.id != c.id || h.token != c.entryToken(token)) match
+                  case Some(other) => freeNow(element, other).flatMap: free =>
+                    if free then collided else Future.failed(UniqueValueInUse(c.label, c.definition.propertyKey))
+                  case None => collided
+              case None => collided
+
+  /** Whether another's entry, found on a key the commit claims, is free to claim now: an edge's whose end the register,
+    * read afresh, names. A retry, reading the register again, claims it
+    */
+  private def freeNow(element: IndexedElement, held: HeldEntry): Future[Boolean] = element match
+    case IndexedElement.Vertex => Future.successful(false)
+    case IndexedElement.Edge => db.reads.removals().map(r => PropertyIndexStaging.dangling(element, Some(r))(held))
 
 private[commit] object PropertyIndexStaging:
 
@@ -166,21 +180,32 @@ private[commit] object PropertyIndexStaging:
                                 deletes: Vector[(Key, ObjectRevision)],
                                 guards: Vector[(Key, Option[ObjectRevision])] = Vector())
 
+  /** Whether an entry of an index of `element`s is free to claim as `register` (as read) has it: an edge's whose out or
+    * in vertex it names. A vertex's never is: a vertex removed durably has its entries deleted in its removal's commit
+    */
+  def dangling(element: IndexedElement, register: Option[RemovalRegister]): HeldEntry => Boolean = element match
+    case IndexedElement.Vertex => _ => false
+    case IndexedElement.Edge => held => register.exists(r => held.pointers.exists(r.names))
+
   /** The writes of one unique index's changes (`IndexChange.oldEntry` and `newEntry` read), or the conflict that no
     * retry can fix.
     *
-    * An old key is deleted only when its entry names the vertex (`IndexChange.ownedOldKey`): during a build, a vertex
-    * not yet indexed may share its value with an indexed one, whose entry must stay. A new key read absent is inserted
-    * under `DoesNotExist`. One read held is inserted at its revision, when its entry is
-    *  - this vertex's own (its id and the entry's creating token): an earlier attempt of unknown outcome wrote it;
-    *  - one another change of this commit deletes: the value moves between vertices, and the delete and the insert
-    *    are one insert.
+    * An old key is deleted only when its entry names the vertex or edge (`IndexChange.ownedOldKey`): during a build,
+    * one not yet indexed may share its value with an indexed one, whose entry must stay. A new key read absent is
+    * inserted under `DoesNotExist`. One read held is inserted at its revision, when its entry is
+    *  - this vertex's or edge's own (its id and the entry's creating token): an earlier attempt of unknown outcome
+    *    wrote it;
+    *  - one another change of this commit deletes: the value moves between vertices or edges, and the delete and the
+    *    insert are one insert;
+    *  - a `dangling` holder's: an edge with an end being removed durably, absent to every read, whose value is free.
     * Any other holder, or two changes claiming one value, fails `UniqueValueInUse`. An old key the commit neither
-    * deletes nor claims is guarded as read: absent, or at its revision when another vertex's entry holds it
+    * deletes nor claims is guarded as read: absent, or at its revision when another's entry holds it
     *
-    * @param token the commit's token: the creating token of the vertices it creates
+    * @param token the commit's token: the creating token of the vertices and edges it creates
+    * @param dangling whether an entry read is a dangling holder's (`dangling(element, register)`)
     */
-  def uniqueWrites(changes: Vector[IndexChange], token: UUID): Either[UniqueValueInUse, UniqueWrites] =
+  def uniqueWrites(changes: Vector[IndexChange], token: UUID,
+                   dangling: HeldEntry => Boolean): Either[UniqueValueInUse, UniqueWrites] =
     val deleted = changes.flatMap(_.ownedOldKey).toMap
     val claims = changes.flatMap(c => c.newValue.map(v => c -> IndexKeys.uniqueKey(v)))
     def inUse(c: IndexChange) = UniqueValueInUse(c.label, c.definition.propertyKey)
@@ -190,7 +215,7 @@ private[commit] object PropertyIndexStaging:
         case None => Right((c, key, None))
         case Some((entry, revision)) if entry.id == c.id && entry.token == c.entryToken(token) =>
           Right((c, key, Some(revision)))
-        case Some((_, revision)) if deleted.contains(key) => Right((c, key, Some(revision)))
+        case Some((entry, revision)) if deleted.contains(key) || dangling(entry) => Right((c, key, Some(revision)))
         case Some(_) => Left(inUse(c))
     twice.orElse(resolved.collectFirst { case Left(err) => err }) match
       case Some(err) => Left(err)

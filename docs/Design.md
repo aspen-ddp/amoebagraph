@@ -372,7 +372,7 @@ an edge, removes one (directly, or with a vertex it removes inline), or sets or 
 edge catalog key of each such edge's label. The keys come from one read of the catalog; a commit with none of these
 operations reads none. For each `Building` or `Ready` index of the label the planner works out the vertex's (or
 edge's) old and new value, and plans a change only where they differ. Edges are maintained as vertices are, below,
-with "vertex" read as "edge", but for the differences noted; commits maintain only non-unique edge indexes so far:
+with "vertex" read as "edge", but for the differences noted:
 
 - The old value comes from the vertex as read, and from its property tree as read when its properties are in one: the
   whole tree for an inline removal, the changed keys for a property change. A large value, or one over the limit,
@@ -423,7 +423,8 @@ a unique insert, below.
 
 ### Unique indexes
 
-The planner reads the keys of a change's old and new values.
+The planner reads the keys of a change's old and new values. The rules below hold for edges too, "this vertex" read as
+"this edge" (same id, same creating token); an edge's entry is an `EdgeIndexEntry` there as well.
 
 - **The old value's key** is deleted, at its revision as read, only when its entry names this vertex: the same id and
   the same creating token. Otherwise it is not written, but guarded as read (shared): absent, or at its revision when
@@ -434,10 +435,14 @@ The planner reads the keys of a change's old and new values.
 - **The new value's key**, read absent, is inserted under `DoesNotExist`. Read held, it is inserted at its revision as
   read when its entry is this vertex's own (an earlier attempt of unknown outcome wrote it), or when another change of
   the same commit deletes it: a value moved between vertices in one transaction is one insert at the key's revision,
-  not a delete and an insert. Any other holder, or two changes of the commit claiming one value, fails
-  `UniqueValueInUse` at once, before anything is staged.
-- At staging, a new key taken since it was read is read again: another vertex's entry fails `UniqueValueInUse`;
-  anything else, like a key changed since it was read, is a collision.
+  not a delete and an insert. **A value held by a dangling edge is free**: a key whose entry names an edge with an end
+  the removal register (as the attempt read it) names is inserted at its revision as read too. Such an edge is absent
+  to every read and lookup, and may stay so for as long as its vertex's cleanup takes; the write at the key's revision
+  makes a later delete of the key by that cleanup, at the revision it read, fail. Any other holder, or two changes of
+  the commit claiming one value, fails `UniqueValueInUse` at once, before anything is staged.
+- At staging, a new key taken since it was read is read again: another vertex's entry, or a live edge's, fails
+  `UniqueValueInUse`; anything else, like a key changed since it was read or an edge's that dangles in the register
+  read afresh, is a collision, whose retry claims a dangling edge's value.
 
 Writes at a key's revision as read and inserts under `DoesNotExist` serialise the writers of one value. No retry fixes
 `UniqueValueInUse`. As with `IdAlreadyInUse`, it becomes `ReadConflict` when the caller's reads are no longer current
@@ -523,9 +528,10 @@ removal, rewrites both copies; a change in its tree rewrites the node; a copy mo
 node it leaves. It guards each edge's id-index key at its revision as read, shared, and the edge catalog key, and
 updates the `build` key, its pin. In a unique index a key held by a dangling edge is overwritten at its revision as
 read, as a commit claims it; a key held by a live edge that, read afresh with the register read afresh, holds the value
-fails the index. Commits maintain non-unique edge indexes (below, "Commits"); they do not maintain unique edge indexes
-yet (open work of the edge property indexes plan), so a unique edge index is exact only over edges unchanged since its
-declaration.
+fails the index. Commits maintain edge indexes, unique ones included, while they build (above, "Commits"), so an
+entry the build meets names an edge that holds its value or one that dangles, and a step does not keep racing on it;
+but for an entry of an edge whose vertex's cleanup has ended, which that cleanup does not delete yet (open work of the
+edge property indexes plan, above).
 
 `listIndexes()` yields each definition's element kind, label, key, unique flag and state, vertex indexes first, and for
 a `Building` index the vertices or edges indexed so far, read from its host (none if the host was deleted under the

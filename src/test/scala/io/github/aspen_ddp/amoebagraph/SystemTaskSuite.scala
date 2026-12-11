@@ -40,22 +40,18 @@ abstract class SystemTaskSuite extends GraphTestSuite:
     client.backgroundTaskManager.schedule(d)(p.success(()))
     p.future
 
-  /** Runs `f` with the system task service running and a runner executing what it dispatches */
+  /** Runs `f` with the system task service running and a runner executing what it dispatches. The service's periods
+    * are global and suites run in parallel: they are fast while any runner runs (`SystemTaskSuite.fastPeriods`)
+    */
   protected def withTaskRunner[T](f: SystemTaskRunner => Future[T])(using ExecutionContext): Future[T] =
-    SystemTaskExecutorService.reconcilePeriod = Duration(100, MILLISECONDS)
-    SystemTaskExecutorService.monitorPeriod = Duration(100, MILLISECONDS)
-    SystemTaskExecutorService.firstCheckDelay = Duration(200, MILLISECONDS)
-    SystemTaskExecutorService.stallTimeout = Duration(1000, MILLISECONDS)
+    SystemTaskSuite.fastPeriods(true)
     val exec = newExecutor()
     val result = serviceStatePtr(exec).flatMap: statePtr =>
       val runner = new SystemTaskRunner(client, statePtr, HostId.BootstrapHostId)
       f(runner).andThen(_ => runner.shutdown())
     result.andThen: _ =>
       exec.shutdown()
-      SystemTaskExecutorService.reconcilePeriod = SystemTaskExecutorService.DefaultReconcilePeriod
-      SystemTaskExecutorService.monitorPeriod = SystemTaskExecutorService.DefaultMonitorPeriod
-      SystemTaskExecutorService.firstCheckDelay = SystemTaskExecutorService.DefaultFirstCheckDelay
-      SystemTaskExecutorService.stallTimeout = SystemTaskExecutorService.DefaultStallTimeout
+      SystemTaskSuite.fastPeriods(false)
 
   /** Hands the runner the tasks the service has dispatched since the last call */
   protected def deliverTasks(runner: SystemTaskRunner): Unit =
@@ -196,3 +192,23 @@ abstract class SystemTaskSuite extends GraphTestSuite:
       listed.filter(i => i.element == IndexedElement.Edge && i.label == label && i.key == key).map(_.state) shouldBe
         Vector(IndexState.Ready)
       found shouldBe expected
+
+object SystemTaskSuite:
+  private var runners = 0
+
+  /** Counts a runner starting (`on`) or ending. The first to start sets the system task service's global periods fast;
+    * the last to end restores the defaults. Without the count, a runner ending in one suite would slow every runner
+    * still running in the suites running beside it, the defaults being far longer than the tests wait
+    */
+  def fastPeriods(on: Boolean): Unit = synchronized:
+    runners += (if on then 1 else -1)
+    if on && runners == 1 then
+      SystemTaskExecutorService.reconcilePeriod = Duration(100, MILLISECONDS)
+      SystemTaskExecutorService.monitorPeriod = Duration(100, MILLISECONDS)
+      SystemTaskExecutorService.firstCheckDelay = Duration(200, MILLISECONDS)
+      SystemTaskExecutorService.stallTimeout = Duration(1000, MILLISECONDS)
+    else if !on && runners == 0 then
+      SystemTaskExecutorService.reconcilePeriod = SystemTaskExecutorService.DefaultReconcilePeriod
+      SystemTaskExecutorService.monitorPeriod = SystemTaskExecutorService.DefaultMonitorPeriod
+      SystemTaskExecutorService.firstCheckDelay = SystemTaskExecutorService.DefaultFirstCheckDelay
+      SystemTaskExecutorService.stallTimeout = SystemTaskExecutorService.DefaultStallTimeout

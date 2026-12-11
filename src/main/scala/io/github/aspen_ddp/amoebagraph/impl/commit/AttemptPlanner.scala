@@ -3,10 +3,10 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId, IndexedElement}
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, PropertyTree, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
-import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexDefinition, IndexKeys, IndexTrees, LabelIndexes}
+import io.github.aspen_ddp.amoebagraph.impl.index.{HeldEntry, IndexCatalog, IndexDefinition, IndexKeys, IndexTrees,
+  LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
-import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, RecordCodec, StoredValue,
-  VertexRecord}
+import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, ObjectRevision}
 
 import java.util.UUID
@@ -39,7 +39,8 @@ import scala.util.Try
   * (`IndexChange`). Operations of none of these kinds read no catalog key. A vertex removed durably plans no change of
   * its dangling edges, left to its cleanup; the edges the operations name, which the commit removes inline, plan
   * theirs. The key of each old value is read too, for the commit to bind as read, and for a unique index that of each
-  * new value, a value another vertex holds failing `UniqueValueInUse` here, before anything is staged.
+  * new value, a value another vertex or edge holds failing `UniqueValueInUse` here, before anything is staged; a value
+  * held by a dangling edge is free to claim.
   *
   * @param token the commit's token: the creating token of the vertices it creates
   * @param maxObjectsPerRemoval the most objects the inline removal of one vertex may touch (`removalSize`)
@@ -139,7 +140,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
             edgeChanges = edgePlans.flatMap(e => indexChanges(e, catalog))
             _ <- Future.fromTry(Try(checkIndexedValues(planned.flatMap(_._1) ++ edgeChanges)))
             indexChanges <- indexEntries(planned.flatMap(_._1) ++ edgeChanges)
-            _ <- Future.fromTry(Try(checkUnique(indexChanges)))
+            _ <- Future.fromTry(Try(checkUnique(indexChanges, removals.register)))
             vertexIndexGuards <- vertexIndexGuards(vertices, indexChanges)
           yield
             AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register, catalog, indexChanges,
@@ -465,7 +466,7 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
     e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label) ++
       e.found.filter(_ => !e.writesIndex && e.props.changesProperties).map(_.copy.label)
 
-  /** An edge's changes in the maintained non-unique indexes of its labels, as read in `catalog`, those whose value
+  /** An edge's changes in the maintained indexes of its labels, as read in `catalog`, those whose value
     * changes, as for a vertex (`indexChanges`):
     *  - removed, directly or with a vertex removed inline: each indexed value it held goes, under the label read;
     *  - created, an edge removed in the same transaction included: each value it is created with comes;
@@ -473,14 +474,13 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
     *
     * The old value comes from the edge's copy as read, or from its property tree as read: whole for a removal
     * (`EdgeRemoval.held`), the changed keys for a property change (`PropertiesPlan.current`). Each of those reads is
-    * bound by the commit's write of the object holding the value: both copies, or the tree. Unique edge indexes are
-    * not maintained yet (Task 5 of the edge index plan adds them)
+    * bound by the commit's write of the object holding the value: both copies, or the tree
     */
   private def indexChanges(e: EdgePlan, catalog: Map[(IndexedElement, String), LabelIndexes]): Vector[IndexChange] =
     val id = e.change.id
     val limit = db.config.indexedValueLimit
     def maintained(label: String) =
-      catalog.get((IndexedElement.Edge, label)).fold(Vector())(_.maintained.filterNot(_.unique))
+      catalog.get((IndexedElement.Edge, label)).fold(Vector())(_.maintained)
     def change(d: IndexDefinition, label: String, old: Option[ByteString], now: Option[ByteString],
                token: Option[UUID], ends: (GraphId, GraphId)) =
       IndexChange(d, label, id, old, now, token, element = IndexedElement.Edge, ends = Some(ends))
@@ -564,16 +564,18 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], token: UUID, max
         val held = read.toMap
         changes.map: c =>
           def at(key: Option[Key]) = key.flatMap(k => held((c.definition.host, k)))
-          def entry(key: Option[Key]) = at(key).map(vs => (RecordCodec.decodeUniqueEntry(vs.value.bytes), vs.revision))
+          def entry(key: Option[Key]) = key.flatMap: k =>
+            held((c.definition.host, k)).map(vs => (HeldEntry.of(c.element, true, k, vs.value.bytes), vs.revision))
           if c.definition.unique then c.copy(oldEntry = entry(c.oldKey), newEntry = entry(c.newKey))
           else c.copy(oldRevision = at(c.oldKey).map(_.revision))
 
-  /** Refuses a unique value another vertex holds, or two of the changes claim (`PropertyIndexStaging.uniqueWrites`):
-    * no retry can commit it
+  /** Refuses a unique value another vertex or edge holds, or two of the changes claim
+    * (`PropertyIndexStaging.uniqueWrites`): no retry can commit it. A value an edge dangling in `register` holds is free
     */
-  private def checkUnique(changes: Vector[IndexChange]): Unit =
+  private def checkUnique(changes: Vector[IndexChange], register: Option[RemovalRegister]): Unit =
     changes.filter(_.definition.unique).groupBy(_.definition.host).values.foreach: cs =>
-      PropertyIndexStaging.uniqueWrites(cs, token).left.foreach(err => throw err)
+      PropertyIndexStaging.uniqueWrites(cs, token, PropertyIndexStaging.dangling(cs.head.element, register))
+        .left.foreach(err => throw err)
 
   /** Refuses a new indexed value over `indexedValueLimit`: no retry can commit it */
   private def checkIndexedValues(changes: Vector[IndexChange]): Unit =

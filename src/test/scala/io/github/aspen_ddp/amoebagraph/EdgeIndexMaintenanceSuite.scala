@@ -1,18 +1,20 @@
 package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
-import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IndexedValueTooLarge}
+import io.github.aspen_ddp.amoebagraph.error.{EdgeNotFound, IndexedValueTooLarge, UniqueValueInUse}
 import io.github.aspen_ddp.amoebagraph.impl.Limits
 import io.github.aspen_ddp.amoebagraph.impl.commit.{AttemptOutcome, AttemptPlanner, CommitAttempt, Operation}
 import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexKeys}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeIndexEntry, PropertySet}
 
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import scala.concurrent.duration.{Duration, FiniteDuration, MILLISECONDS}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
-/** Commits maintain the non-unique property indexes of their edges' labels in the same transaction: each test
+/** Commits maintain the property indexes of their edges' labels in the same transaction: each test
   * declares an index on the edge label `e`, key `k`, lets it build, commits, and checks the index against a scan of
   * the label's edges (`assertExactEdges`)
   */
@@ -44,6 +46,44 @@ class EdgeIndexMaintenanceSuite extends SystemTaskSuite:
       _ <- withTaskRunner(awaitState(db, "e", "k", IndexState.Ready, _, Edge))
     yield
       db
+
+  /** A database with a Ready unique index on the edge label `e`, key `k`, declared over no edges */
+  private def uniqueIndexed()(using ExecutionContext): Future[GraphDatabase] =
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- db.declareIndex("e", "k", unique = true, element = Edge)
+      _ <- withTaskRunner(awaitState(db, "e", "k", IndexState.Ready, _, Edge))
+    yield
+      db
+
+  /** The edge name of every entry of the unique index on (`e`, `k`), by value */
+  private def uniqueEntries(db: GraphDatabase)(using ExecutionContext): Future[Map[String, String]] =
+    edgeIndexEntries(db, "e", "k").map(_.map((k, entry) =>
+      ByteString.copyFrom(k.bytes).toStringUtf8 -> entry.id.bytes.toStringUtf8))
+
+  /** The ids of the edges an exact lookup of `value` in the index on (`e`, `k`) yields */
+  private def lookup(db: GraphDatabase, value: String)(using ExecutionContext): Future[Set[GraphId]] =
+    val found = java.util.concurrent.ConcurrentLinkedQueue[GraphId]()
+    db.foreachEdgeWithValue("e", "k", bytes(value))(e => Future.successful(found.add(e.id)))
+      .map(_ => found.toArray(Array.empty[GraphId]).toSet)
+
+  /** Removes the vertex durably; its cleanup task is not run */
+  private def removeDurably(db: GraphDatabase, name: String)(using ExecutionContext): Future[AttemptOutcome] =
+    new CommitAttempt(db, Vector(Operation.RemoveVertex(id(name))), UUID.randomUUID(), false,
+      maxObjectsPerRemoval = 0).run().flatMap(o => waitForTransactionsToComplete().map(_ => o))
+
+  /** Runs the system tasks until the removal register is empty */
+  private def cleanUp(db: GraphDatabase)(using ExecutionContext): Future[Unit] =
+    withTaskRunner: runner =>
+      val deadline = System.nanoTime() + Duration(60, "s").toNanos
+      def loop(): Future[Unit] =
+        deliverTasks(runner)
+        db.reads.removals().flatMap: register =>
+          if register.entries.isEmpty then Future.unit
+          else if System.nanoTime() > deadline then
+            Future.failed(AssertionError(s"still removing: ${register.entries}"))
+          else sleep(Duration(50, MILLISECONDS)).flatMap(_ => loop())
+      loop()
 
   /** The (value, edge name) of every entry of the index on (`e`, `k`) */
   private def entries(db: GraphDatabase)(using ExecutionContext): Future[Set[(String, String)]] =
@@ -406,3 +446,195 @@ class EdgeIndexMaintenanceSuite extends SystemTaskSuite:
       (vOutcome, vDurable) shouldBe (AttemptOutcome.Committed, true)
       register.entries should not be empty
       left.size shouldBe 6
+
+  // ---- Unique edge indexes ----
+
+  atest("a second edge claiming a unique value fails UniqueValueInUse"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db): tx =>
+        vertices(tx, "a", "b")
+        tx.addEdge(id("x"), "e", id("a"), id("b"), Map("k" -> bytes("v1")))
+        tx.addEdge(id("y"), "e", id("b"), id("a"), Map("k" -> bytes("v2")))
+      addErr <- commit(db)(_.addEdge(id("z"), "e", id("a"), id("b"), Map("k" -> bytes("v1")))).failed
+      setErr <- commit(db): tx =>
+        tx.setEdgeProperty(id("y"), "k", bytes("v1"))
+        tx.setEdgeProperty(id("y"), "other", bytes("o"))
+      .failed
+      bothErr <- commit(db): tx =>
+        tx.addEdge(id("p"), "e", id("a"), id("b"), Map("k" -> bytes("v3")))
+        tx.addEdge(id("q"), "e", id("a"), id("b"), Map("k" -> bytes("v3")))
+      .failed
+      z <- db.getEdge(id("z"))
+      p <- db.getEdge(id("p"))
+      yk <- db.edgeProperty(id("y"), "k")
+      yOther <- db.edgeProperty(id("y"), "other")
+      found <- uniqueEntries(db)
+      raw <- edgeIndexEntries(db, "e", "k")
+      x <- entryOf(db, "x")
+      _ <- assertExactEdges(db, "e", "k")
+    yield
+      addErr shouldBe an[UniqueValueInUse]
+      val e = addErr.asInstanceOf[UniqueValueInUse]
+      (e.label, e.key) shouldBe ("e", "k")
+      setErr shouldBe an[UniqueValueInUse]
+      bothErr shouldBe an[UniqueValueInUse]
+      (z, p) shouldBe (None, None)
+      (yk, yOther) shouldBe (Some(bytes("v2")), None)
+      found shouldBe Map("v1" -> "x", "v2" -> "y")
+      raw(IndexKeys.uniqueKey(bytes("v1"))) shouldBe x
+
+  atest("a unique value moved between two edges in one transaction commits"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db): tx =>
+        vertices(tx, "a", "b")
+        tx.addEdge(id("x"), "e", id("a"), id("b"), Map("k" -> bytes("v1")))
+        tx.addEdge(id("y"), "e", id("b"), id("a"), Map("other" -> bytes("o")))
+      _ <- commit(db): tx =>
+        tx.setEdgeProperty(id("x"), "k", bytes("v2"))
+        tx.setEdgeProperty(id("y"), "k", bytes("v1"))
+      moved <- uniqueEntries(db)
+      // The swap
+      _ <- commit(db): tx =>
+        tx.setEdgeProperty(id("x"), "k", bytes("v1"))
+        tx.setEdgeProperty(id("y"), "k", bytes("v2"))
+      swapped <- uniqueEntries(db)
+      // A removed edge's value taken by a new one
+      _ <- commit(db): tx =>
+        tx.removeEdge(id("x"))
+        tx.addEdge(id("z"), "e", id("b"), id("b"), Map("k" -> bytes("v1")))
+      taken <- uniqueEntries(db)
+      // An edge removed and added again with its value
+      _ <- commit(db): tx =>
+        tx.removeEdge(id("z"))
+        tx.addEdge(id("z"), "e", id("a"), id("b"), Map("k" -> bytes("v1")))
+      again <- edgeIndexEntries(db, "e", "k")
+      z <- entryOf(db, "z")
+      _ <- assertExactEdges(db, "e", "k")
+    yield
+      moved shouldBe Map("v1" -> "y", "v2" -> "x")
+      swapped shouldBe Map("v1" -> "x", "v2" -> "y")
+      taken shouldBe Map("v1" -> "z", "v2" -> "y")
+      again(IndexKeys.uniqueKey(bytes("v1"))) shouldBe z
+      again.size shouldBe 2
+
+  atest("two concurrent commits claiming one unique edge value: one commits, the other fails UniqueValueInUse"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db)(vertices(_, "a", "b"))
+      // The claims collide, so one commit waits for the hold's deadline: a short one, within the transaction horizon
+      (outcomes, _) <- commitTogetherSettled(db, Vector(
+        db.newTransaction() -> Vector(Operation.AddEdge(id("c"), "e", id("a"), id("b"), Map("k" -> bytes("z")))),
+        db.newTransaction() -> Vector(Operation.AddEdge(id("d"), "e", id("b"), id("a"), Map("k" -> bytes("z"))))),
+        releaseAfter = FiniteDuration(5, TimeUnit.SECONDS))
+      _ <- waitForTransactionsToComplete()
+      found <- uniqueEntries(db)
+      c <- db.getEdge(id("c"))
+      d <- db.getEdge(id("d"))
+      _ <- assertExactEdges(db, "e", "k")
+    yield
+      outcomes.count(_.isSuccess) shouldBe 1
+      outcomes.flatMap(_.failed.toOption).map(_.getClass) shouldBe Vector(classOf[UniqueValueInUse])
+      val winner = if outcomes(0).isSuccess then "c" else "d"
+      found shouldBe Map("z" -> winner)
+      Vector(c, d).flatten.map(_.id) shouldBe Vector(id(winner))
+
+  atest("a unique value held by a dangling edge is claimed"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- commit(db): tx =>
+        vertices(tx, "a", "b", "c", "n")
+        tx.addEdge(id("ea"), "e", id("a"), id("n"), Map("k" -> bytes("x")))
+      held <- uniqueEntries(db)
+      // n's removal goes durable, its task not run: ea dangles, its entry stays
+      outcome <- removeDurably(db, "n")
+      dangling <- uniqueEntries(db)
+      _ <- commit(db)(_.addEdge(id("eb"), "e", id("b"), id("c"), Map("k" -> bytes("x"))))
+      claimed <- edgeIndexEntries(db, "e", "k")
+      eb <- entryOf(db, "eb")
+      found <- lookup(db, "x")
+      _ <- cleanUp(db)
+      cleaned <- edgeIndexEntries(db, "e", "k")
+      _ <- assertExactEdges(db, "e", "k")
+    yield
+      held shouldBe Map("x" -> "ea")
+      outcome shouldBe AttemptOutcome.Committed
+      dangling shouldBe Map("x" -> "ea")
+      claimed shouldBe Map(IndexKeys.uniqueKey(bytes("x")) -> eb)
+      found shouldBe Set(id("eb"))
+      cleaned shouldBe Map(IndexKeys.uniqueKey(bytes("x")) -> eb)
+
+  atest("a unique value taken after a commit's plan by an edge dangling since is claimed by its retry"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    for
+      db <- uniqueIndexed()
+      // The label in use already, so the race does not create its tree
+      _ <- commit(db): tx =>
+        vertices(tx, "a", "b", "c", "n")
+        tx.addEdge(id("u"), "e", id("c"), id("b"))
+      // The plan reads x absent; then ea takes x, and n's removal leaves ea dangling before the commit stages
+      _ <- commitRacing(db, db.newTransaction(),
+        Vector(Operation.AddEdge(id("eb"), "e", id("b"), id("c"), Map("k" -> bytes("x")))), attempts)(
+        for
+          _ <- commit(db)(_.addEdge(id("ea"), "e", id("a"), id("n"), Map("k" -> bytes("x"))))
+          _ <- removeDurably(db, "n")
+        yield ())
+      _ <- waitForTransactionsToComplete()
+      found <- uniqueEntries(db)
+      _ <- assertExactEdges(db, "e", "k")
+    yield
+      attempts.get shouldBe 2
+      found shouldBe Map("x" -> "eb")
+
+  atest("a unique value held by a vertex is not taken by an edge of the same label name"):
+    given ExecutionContext = executionContext
+    for
+      db <- uniqueIndexed()
+      _ <- db.declareIndex("e", "k", unique = true)
+      _ <- withTaskRunner(awaitState(db, "e", "k", IndexState.Ready, _))
+      _ <- commit(db): tx =>
+        tx.addVertex(id("p"), "e", Map("k" -> bytes("x")))
+        tx.addVertex(id("q"), "v")
+        tx.addEdge(id("ex"), "e", id("p"), id("q"), Map("k" -> bytes("x")))
+      edgeErr <- commit(db)(_.addEdge(id("ey"), "e", id("q"), id("p"), Map("k" -> bytes("x")))).failed
+      vertexErr <- commit(db)(_.addVertex(id("r"), "e", Map("k" -> bytes("x")))).failed
+      vertexIndex <- definition(db, "e", "k")
+      vertexEntries <- treeEntries(vertexIndex.host)
+      found <- uniqueEntries(db)
+      _ <- assertExactEdges(db, "e", "k")
+    yield
+      edgeErr shouldBe an[UniqueValueInUse]
+      vertexErr shouldBe an[UniqueValueInUse]
+      vertexEntries.keySet shouldBe Set(IndexKeys.uniqueKey(bytes("x")))
+      found shouldBe Map("x" -> "ex")
+
+  atest("a unique edge build completes while commits change and claim its values"):
+    given ExecutionContext = executionContext
+    for
+      db <- newDatabase(config = smallLimits)
+      _ <- commit(db): tx =>
+        (0 until 10).foreach: i =>
+          vertices(tx, s"a$i", s"b$i")
+          tx.addEdge(id(s"e$i"), "e", id(s"a$i"), id(s"b$i"), Map("k" -> bytes(s"v$i")))
+      _ <- db.declareIndex("e", "k", unique = true, element = Edge)
+      d <- definition(db, "e", "k", Edge)
+      // The start, then e0 to e4
+      _ <- IndexBuild.step(db, Edge, "e", "k", d.uuid, 5)
+      _ <- IndexBuild.step(db, Edge, "e", "k", d.uuid, 5)
+      partial <- uniqueEntries(db)
+      // e3, indexed, gives up v3, and e8, not yet indexed, takes it: the build then finds e8's own entry there
+      _ <- commit(db)(_.setEdgeProperty(id("e3"), "k", bytes("changed")))
+      _ <- commit(db)(_.setEdgeProperty(id("e8"), "k", bytes("v3")))
+      _ <- buildToEnd(db)
+      found <- uniqueEntries(db)
+      _ <- assertExactEdges(db, "e", "k")
+    yield
+      partial shouldBe (0 until 5).map(i => s"v$i" -> s"e$i").toMap
+      found shouldBe (0 until 10).filterNot(Set(3, 8)).map(i => s"v$i" -> s"e$i").toMap +
+        ("changed" -> "e3") + ("v3" -> "e8")

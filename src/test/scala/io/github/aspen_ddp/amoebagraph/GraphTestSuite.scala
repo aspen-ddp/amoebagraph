@@ -77,14 +77,17 @@ class GraphTestSuite extends IntegrationTestSuite:
     () => if done.compareAndSet(false, true) then f else Future.unit
 
   /** Commits `ops` with the commit loop, each attempt validating `tx`'s read set and the first one running `race`
-    * between its plan and its staging. Counts the attempts in `attempts`
+    * between its plan and its staging. Counts the attempts in `attempts`. A vertex removal touching more than
+    * `maxObjectsPerRemoval` objects is durable
     */
-  protected def commitRacing(db: GraphDatabase, tx: GraphTransaction, ops: Vector[Operation],
-                             attempts: AtomicInteger)(race: => Future[Unit])(using ExecutionContext): Future[Unit] =
+  protected def commitRacing(db: GraphDatabase, tx: GraphTransaction, ops: Vector[Operation], attempts: AtomicInteger,
+                             maxObjectsPerRemoval: Int = CommitAttempt.MaxObjectsPerRemoval)(race: => Future[Unit])
+                            (using ExecutionContext): Future[Unit] =
     val afterPlan = once(race)
     CommitLoop.run(10, _ => Duration.Zero, may =>
       attempts.incrementAndGet()
-      new CommitAttempt(db, ops, tx.token, may.isDefined, afterPlan, readSet = tx.readSet).run())
+      new CommitAttempt(db, ops, tx.token, may.isDefined, afterPlan, readSet = tx.readSet,
+        maxObjectsPerRemoval = maxObjectsPerRemoval).run())
 
   /** Commits each transaction's operations with the commit loop, all at once. Every first attempt waits, staged and
     * validated, until all of them are, so they commit together, and their Accepts are held (`AcceptHold`) until every

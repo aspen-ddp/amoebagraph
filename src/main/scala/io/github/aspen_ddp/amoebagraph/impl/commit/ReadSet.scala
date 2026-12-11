@@ -83,6 +83,12 @@ private[commit] final class ReadValidation(db: GraphDatabase, readSet: ReadSet, 
   /** The trees whose keys were read */
   def trees: Set[IndexRef] = keys.keySet
 
+  /** Whether the object is checked by `validateObjects`, which locks it there unless the transaction updates it */
+  def checksObject(pointer: ObjectPointer): Boolean = readSet.objects.contains(pointer.id)
+
+  /** Whether the property tree read empty is checked by `validateObjects`, which guards its root key there */
+  def checksEmptyTree(host: KeyValueObjectPointer): Boolean = readSet.emptyTrees.contains(host.id)
+
   /** Stages a tree's batch of writes, with the keys read in the tree checked alongside them (see above), each check
     * counted in `bytes`. A key read that changed since fails `ReadConflict`; other failures of the batch are left to
     * the caller

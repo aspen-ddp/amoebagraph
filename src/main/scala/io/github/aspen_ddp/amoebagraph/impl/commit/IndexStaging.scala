@@ -14,7 +14,7 @@ import scala.concurrent.{ExecutionContext, Future}
 /** Stages a commit's changes to the vertex and edge indexes and to the label trees, each tree's in one batch, which
   * also checks the keys the transaction's reads saw in that tree (`ReadValidation.stageBatch`). Used for one attempt.
   */
-private[commit] class IndexStaging(db: GraphDatabase, validation: ReadValidation, bytes: StagedBytes):
+private[commit] class IndexStaging(db: GraphDatabase, val validation: ReadValidation, bytes: StagedBytes):
 
   import CommitAttempt.sequentially
   import IndexStaging.{IndexWrite, TreeDeleted}

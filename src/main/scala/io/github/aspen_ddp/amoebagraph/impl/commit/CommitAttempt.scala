@@ -321,7 +321,7 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         newEdges.map(e => (e.label, e.id, LabelEntry(pointers(e.outId), token))),
         removedEdges.map(r => (r.edge.label, r.edge.id)))
       // The vertices' property index entries, in the transaction that changes their values
-      _ <- PropertyIndexStaging(db, summon[StagedBytes]).stage(plan, pointers, token)
+      _ <- PropertyIndexStaging(db, indexes.validation, summon[StagedBytes]).stage(plan, pointers, token)
       _ <- stageDurableRemovals(plan.register, durableVertices)
       _ <- indexes.stageReadsElsewhere()
       _ <- confirmTreeReads(plan.treeWrites)

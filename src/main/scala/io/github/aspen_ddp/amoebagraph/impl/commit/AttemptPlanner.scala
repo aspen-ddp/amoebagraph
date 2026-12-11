@@ -3,7 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
 import io.github.aspen_ddp.amoebagraph.error.IndexedValueTooLarge
-import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, PropertyTree, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
@@ -127,12 +127,13 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
               edgePlans.flatMap(e => e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label)))
             catalog <- Future.sequence(vertices.flatMap(indexedLabels).distinct.map: label =>
               IndexCatalog.read(db.client, db.indexCatalog, label).map(label -> _)).map(_.toMap)
-            indexChanges <- Future.sequence(vertices.map(v => indexChanges(v, catalog))).map(_.flatten)
+            planned <- Future.sequence(vertices.map(v => indexChanges(v, catalog)))
+            indexChanges = planned.flatMap(_._1)
             _ <- Future.fromTry(Try(checkIndexedValues(indexChanges)))
             vertexIndexGuards <- vertexIndexGuards(vertices, indexChanges)
           yield
             AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register, catalog, indexChanges,
-              vertexIndexGuards)
+              vertexIndexGuards, planned.flatMap(_._2))
     yield
       plan
 
@@ -400,29 +401,33 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
     *
     * The old value comes from the vertex as read, and from its property tree as read when its properties are in one:
     * whole for an inline removal (`OwnedObjects`), the changed keys for a property change (`PropertiesPlan.current`).
-    * A durable removal reads the indexed keys alone. A large value is never in an index (`indexedValueLimit` is at
-    * most `embeddedValueLimit`), so it counts as no value
+    * Each of those reads is bound by the commit's write of the object holding the value. A durable removal writes
+    * neither, so it reads each indexed key from the node holding it and returns what to lock (`durableHeld`). A large
+    * value, or one over `indexedValueLimit`, is never in an index, so it counts as no value
     */
-  private def indexChanges(v: VertexPlan, catalog: Map[String, LabelIndexes]): Future[Vector[IndexChange]] =
+  private def indexChanges(v: VertexPlan, catalog: Map[String, LabelIndexes])
+      : Future[(Vector[IndexChange], Vector[IndexLock])] =
     val id = v.change.id
+    val limit = db.config.indexedValueLimit
     def maintained(label: String) = catalog.get(label).fold(Vector())(_.maintained)
     def indexable(sv: StoredValue): Option[ByteString] = sv match
-      case StoredValue.Inline(b) => Some(b)
-      case StoredValue.Large(_, _) => None
-    def held(props: PropertySet, keys: Set[String]): Future[Map[String, StoredValue]] =
-      (v.removal, props) match
-        case (Some(r), PropertySet.Tree(_)) => Future.successful(r.props.tree.fold(Map())(_.values))
-        case _ => reads.storedValues(props, keys)
+      case StoredValue.Inline(b) if b.size <= limit => Some(b)
+      case _ => None
+    def held(rv: ReadVertex, keys: Set[String]): Future[(Map[String, StoredValue], Vector[IndexLock])] =
+      (v.removal, rv.record.properties) match
+        case (Some(r), PropertySet.Tree(_)) => Future.successful((r.props.tree.fold(Map())(_.values), Vector()))
+        case (Some(_), PropertySet.Embedded(entries)) => Future.successful((entries, Vector()))
+        case (None, _) => durableHeld(rv, keys)
     val removed = v.read.filter(_ => v.change.removesExisting) match
-      case None => Future.successful(Vector())
+      case None => Future.successful((Vector(), Vector()))
       case Some(rv) =>
         val label = rv.record.label
         val defs = maintained(label)
-        if defs.isEmpty then Future.successful(Vector())
+        if defs.isEmpty then Future.successful((Vector(), Vector()))
         else
-          held(rv.record.properties, defs.map(_.propertyKey).toSet).map: old =>
-            defs.flatMap(d => old.get(d.propertyKey).flatMap(indexable)
-              .map(value => IndexChange(d, label, id, Some(value), None)))
+          held(rv, defs.map(_.propertyKey).toSet).map: (old, locks) =>
+            (defs.flatMap(d => old.get(d.propertyKey).flatMap(indexable)
+              .map(value => IndexChange(d, label, id, Some(value), None))), locks)
     val created = v.change.created.toVector.flatMap: label =>
       maintained(label).flatMap(d => v.change.properties.get(d.propertyKey).flatten
         .map(value => IndexChange(d, label, id, None, Some(value))))
@@ -431,8 +436,30 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
       maintained(label).filter(d => v.change.properties.contains(d.propertyKey)).flatMap: d =>
         val old = v.props.current.get(d.propertyKey).flatMap(indexable)
         val now = v.change.properties(d.propertyKey)
-        Option.when(old != now)(IndexChange(d, label, id, old, now))
-    removed.map(_ ++ created ++ changed)
+        Option.when(old != now)(IndexChange(d, label, id, old, now, Some(rv.record.token)))
+    removed.map((changes, locks) => (changes ++ created ++ changed, locks))
+
+  /** The values of `keys` a vertex removed durably holds, and the objects holding them as read (`IndexLock`): the
+    * vertex, and when its properties are in a tree, each node holding a key or where it would go, read as the build
+    * reads it (`IndexBuild`), so a lock covers the value as read; or, for a tree with no node, its root key
+    */
+  private def durableHeld(rv: ReadVertex, keys: Set[String]): Future[(Map[String, StoredValue], Vector[IndexLock])] =
+    val vertex = IndexLock.Object(rv.pointer, rv.state.revision)
+    rv.record.properties match
+      case PropertySet.Embedded(entries) =>
+        Future.successful((entries.filter((k, _) => keys.contains(k)), Vector(vertex)))
+      case PropertySet.Tree(host) =>
+        for
+          // Before the nodes: a first node created since is then found, or fails the guard
+          root <- ReadValidation.rootRevision(db, host)
+          tree <- reads.propertyTree(host)
+          found <- Future.sequence(keys.toVector.map(k => tree.getContainingNode(PropertyTree.key(k)).map(k -> _)))
+        yield
+          val values = found.flatMap((k, node) => node.flatMap(_.get(PropertyTree.key(k)))
+            .map(sv => k -> PropertyTree.storedValue(sv))).toMap
+          val nodes = found.flatMap(_._2).map(n => IndexLock.Object(n.pointer, n.revision)).distinct
+          val empty = if nodes.nonEmpty then None else root.map(IndexLock.EmptyTree(host, _))
+          (values, vertex +: (nodes ++ empty))
 
   /** The vertex index key's revision as read of each vertex that exists, is not removed, and has index changes
     * (`AttemptPlan.vertexIndexGuards`). A vertex read through the vertex index has it already; one `readEdges` read

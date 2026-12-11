@@ -100,12 +100,16 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       _ <- commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@y")))
       moved <- entries(db)
       d <- definition(db, "person", "email")
+      raw <- treeEntries(d.host)
+      a <- db.reads.vertex(id("a"))
       before <- revisions(d.host)
       _ <- commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@y")))
       after <- revisions(d.host)
       same <- entries(db)
     yield
       moved shouldBe Set(("a@y", "a"))
+      // The entry holds the vertex's creating token, not the setter's
+      raw.values.map(RecordCodec.decodeLabelEntry).toSet shouldBe Set(LabelEntry(a.get.pointer, a.get.record.token))
       after shouldBe before
       same shouldBe Set(("a@y", "a"))
 
@@ -161,6 +165,8 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       inTree <- db.reads.vertex(id("a"))
       _ <- commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@x")))
       set <- entries(db)
+      d <- definition(db, "person", "email")
+      raw <- treeEntries(d.host)
       _ <- commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@y")))
       changed <- entries(db)
       _ <- commit(db)(_.removeVertexProperty(id("a"), "email"))
@@ -172,6 +178,8 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
     yield
       inTree.get.record.properties shouldBe a[PropertySet.Tree]
       set shouldBe Set(("a@x", "a"))
+      raw.values.map(RecordCodec.decodeLabelEntry).toSet shouldBe
+        Set(LabelEntry(inTree.get.pointer, inTree.get.record.token))
       changed shouldBe Set(("a@y", "a"))
       removedKey shouldBe Set()
       again shouldBe Set(("a@z", "a"))
@@ -368,3 +376,64 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
       emails shouldBe Set(("a@y", "a"))
       email shouldBe Some(bytes("a@y"))
       phone shouldBe Some(bytes("2"))
+
+  /** A durable removal of a, planned before a setter of its email commits and staged after: the removal collides
+    * once, and its retry deletes the setter's entry
+    */
+  private def removalRacingSetter(config: DatabaseConfig => DatabaseConfig, props: GraphTransaction => Unit)
+                                 (using ExecutionContext): Future[(Int, Set[(String, String)], Option[Vertex])] =
+    val attempts = AtomicInteger()
+    for
+      db <- indexed(config)
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x")))
+        props(tx)
+      _ <- commit(db)(_.addVertex(id("b"), "person", Map("email" -> bytes("b@x"))))
+      tx = db.newTransaction()
+      _ <- commitRacing(db, tx, Vector(Operation.RemoveVertex(id("a"))), attempts, maxObjectsPerRemoval = 0)(
+        commit(db)(_.setVertexProperty(id("a"), "email", bytes("a@y"))))
+      _ <- waitForTransactionsToComplete()
+      register <- db.reads.removals()
+      found <- entries(db)
+      a <- db.getVertex(id("a"))
+    yield
+      register.entries should not be empty
+      (attempts.get, found, a)
+
+  atest("a durable removal planned before a setter of an indexed value commits collides, then leaves no entry"):
+    given ExecutionContext = executionContext
+    removalRacingSetter(identity, _ => ()).map: (attempts, found, a) =>
+      attempts shouldBe 2
+      found shouldBe Set(("b@x", "b"))
+      a shouldBe None
+
+  atest("a durable removal planned before a setter of an indexed value in a property tree commits collides, then " +
+    "leaves no entry"):
+    given ExecutionContext = executionContext
+    def spill(tx: GraphTransaction) = (0 until 6).foreach(n => tx.setVertexProperty(id("a"), s"bio$n", filled(400, n)))
+    removalRacingSetter(smallLimits, spill).map: (attempts, found, a) =>
+      attempts shouldBe 2
+      found shouldBe Set(("b@x", "b"))
+      a shouldBe None
+
+  atest("a durable removal of a vertex the transaction read locks each object once, and deletes its entry"):
+    given ExecutionContext = executionContext
+    val attempts = AtomicInteger()
+    for
+      db <- indexed(smallLimits)
+      _ <- commit(db): tx =>
+        tx.addVertex(id("a"), "person", Map("email" -> bytes("a@x")))
+        (0 until 6).foreach(n => tx.setVertexProperty(id("a"), s"bio$n", filled(400, n)))
+        tx.addVertex(id("b"), "person", Map("email" -> bytes("b@x")))
+      tx = db.newTransaction()
+      email <- tx.vertexProperty(id("a"), "email")
+      bEmail <- tx.vertexProperty(id("b"), "email")
+      _ <- commitRacing(db, tx, Vector(Operation.RemoveVertex(id("a")), Operation.RemoveVertex(id("b"))), attempts,
+        maxObjectsPerRemoval = 0)(Future.unit)
+      _ <- waitForTransactionsToComplete()
+      found <- entries(db)
+    yield
+      email shouldBe Some(bytes("a@x"))
+      bEmail shouldBe Some(bytes("b@x"))
+      attempts.get shouldBe 1
+      found shouldBe Set()

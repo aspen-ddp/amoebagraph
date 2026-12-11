@@ -6,7 +6,9 @@ import io.github.aspen_ddp.amoebagraph.impl.{LabelHost, ReadEdge, ReadIndexEntry
 import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{PropertyPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, StoredValue}
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRefcount, ObjectRevision}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyValueObjectPointer, ObjectPointer, ObjectRefcount, ObjectRevision}
+
+import java.util.UUID
 
 import scala.util.control.NoStackTrace
 
@@ -129,9 +131,22 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
 /** One vertex's change in one property index, of label `label`: the entry of its old value goes, and one of its new
   * value comes. old/new are the raw values; None: the vertex did not / will not hold the key. A vertex the
   * transaction removes and creates again has two: its removal, under the label read, and its creation
+  *
+  * @param token the creating token of a vertex that exists, which its new entry holds; None for a vertex the
+  *              transaction creates, whose creating token is the commit's
   */
 final case class IndexChange(definition: IndexDefinition, label: String, id: GraphId,
-                             oldValue: Option[ByteString], newValue: Option[ByteString])
+                             oldValue: Option[ByteString], newValue: Option[ByteString],
+                             token: Option[UUID] = None)
+
+/** What must stay as a durable removal read it for the index entries it deletes to be all the vertex has: a durable
+  * removal writes neither the vertex nor its property tree, which a racing change of an indexed value writes
+  */
+enum IndexLock:
+  /** The vertex, or the property tree node holding (or that would hold) an indexed key, at its revision as read */
+  case Object(pointer: ObjectPointer, revision: ObjectRevision)
+  /** A property tree with no node, at its root key's revision as read: its first insert rewrites the key */
+  case EmptyTree(host: KeyValueObjectPointer, rootRevision: ObjectRevision)
 
 /** An attempt's reads and plans.
   *
@@ -148,6 +163,8 @@ final case class IndexChange(definition: IndexDefinition, label: String, id: Gra
   *                          and has index changes: the commit guards it there, shared, so a durable removal of the
   *                          vertex, which tombstones the key and writes nothing else a property change writes,
   *                          collides with the change rather than leave an entry of a removed vertex
+  * @param indexLocks the objects holding the indexed values of each vertex removed durably, as read: the commit
+  *                   shared-locks them, so a change of those values racing the removal collides with it
   */
 final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePlan],
                              vertexLabelHosts: Map[String, Option[LabelHost]],
@@ -155,7 +172,8 @@ final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePla
                              register: Option[RemovalRegister] = None,
                              catalog: Map[String, LabelIndexes] = Map(),
                              indexChanges: Vector[IndexChange] = Vector(),
-                             vertexIndexGuards: Map[GraphId, ObjectRevision] = Map()):
+                             vertexIndexGuards: Map[GraphId, ObjectRevision] = Map(),
+                             indexLocks: Vector[IndexLock] = Vector()):
   /** Whether any object that exists is written. Exact: the commit's pin depends on it */
   def writesExisting: Boolean = vertices.exists(_.writesExisting) || edges.exists(_.writesExisting)
 

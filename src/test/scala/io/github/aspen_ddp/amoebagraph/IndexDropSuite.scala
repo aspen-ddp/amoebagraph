@@ -2,7 +2,7 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.IndexNotFound
-import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexCatalog, IndexDefinition, IndexDrop, IndexDropTask, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexDrop, IndexDropTask, IndexTrees}
 import io.github.aspen_ddp.amoebagraph.impl.Indexes
 import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
 import io.github.aspen_ddp.aspen.client.tkvl.{ListNode, NodeEncoding, PutRequirement, Root, TreeKind}
@@ -20,10 +20,6 @@ import scala.concurrent.{ExecutionContext, Future}
 class IndexDropSuite extends SystemTaskSuite:
 
   private def id(s: String): GraphId = GraphId(ByteString.copyFromUtf8(s))
-
-  private def definition(db: GraphDatabase, label: String, key: String)
-                        (using ExecutionContext): Future[IndexDefinition] =
-    IndexCatalog.read(client, db.indexCatalog, label).map(_.find(key).getOrElse(fail(s"no index on $label.$key")))
 
   private def addPeople(db: GraphDatabase, count: Int)(using ExecutionContext): Future[Unit] =
     (0 until count).toVector.grouped(50).foldLeft(Future.unit): (done, group) =>

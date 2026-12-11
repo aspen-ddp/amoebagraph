@@ -37,21 +37,6 @@ class ConcurrencySuite extends GraphTestSuite:
   private def revision(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[ObjectRevision] =
     db.reads.vertex(v).map(_.get.state.revision)
 
-  /** Runs `f` the first time only, then nothing */
-  private def once(f: => Future[Unit]): () => Future[Unit] =
-    val done = AtomicBoolean(false)
-    () => if done.compareAndSet(false, true) then f else Future.unit
-
-  /** Commits `ops` with the commit loop, each attempt validating `tx`'s read set and the first one committing `race`
-    * between its plan and its staging. Counts the attempts in `attempts`
-    */
-  private def commitRacing(db: GraphDatabase, tx: GraphTransaction, ops: Vector[Operation], attempts: AtomicInteger)
-                          (race: GraphTransaction => Unit)(using ExecutionContext): Future[Unit] =
-    val afterPlan = once(commit(db)(race))
-    CommitLoop.run(10, _ => Duration.Zero, may =>
-      attempts.incrementAndGet()
-      new CommitAttempt(db, ops, tx.token, may.isDefined, afterPlan, readSet = tx.readSet).run())
-
   /** Commits each transaction's operations with the commit loop, all at once. Every first attempt waits, staged and
     * validated, until all of them are, so they commit together, and their Accepts are held (`AcceptHold`) until every
     * first attempt has settled. Later attempts neither wait nor find anything held.
@@ -364,7 +349,7 @@ class ConcurrencySuite extends GraphTestSuite:
       tx = db.newTransaction()
       _ <- tx.getVertex(id("x"))
       err <- commitRacing(db, tx, Vector(Operation.AddVertex(id("y"), "person", Map())), attempts):
-        _.addVertex(id("x"), "person")
+        commit(db)(_.addVertex(id("x"), "person"))
       .failed
     yield
       err shouldBe a[ReadConflict]
@@ -378,7 +363,7 @@ class ConcurrencySuite extends GraphTestSuite:
       tx = db.newTransaction()
       _ <- tx.vertexProperty(id("a"), "p")
       err <- commitRacing(db, tx, Vector(Operation.SetVertexProperty(id("a"), "q", str("1"))), attempts):
-        _.setVertexProperty(id("a"), "p", str("2"))
+        commit(db)(_.setVertexProperty(id("a"), "p", str("2")))
       .failed
       q <- db.vertexProperty(id("a"), "q")
     yield
@@ -396,7 +381,7 @@ class ConcurrencySuite extends GraphTestSuite:
       // The caller reads `a`, but only blindly writes the hub
       _ <- tx.getVertex(id("a"))
       _ <- commitRacing(db, tx, Vector(Operation.AddEdge(id("e1"), "knows", id("a"), id("hub"), Map())), attempts):
-        _.addEdge(id("e2"), "knows", id("b"), id("hub"))
+        commit(db)(_.addEdge(id("e2"), "knows", id("b"), id("hub")))
       _ <- waitForTransactionsToComplete()
       into <- edges(db, id("hub"), Direction.In)
     yield

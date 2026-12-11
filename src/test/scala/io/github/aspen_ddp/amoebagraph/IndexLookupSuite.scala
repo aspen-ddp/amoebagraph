@@ -8,8 +8,8 @@ import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexKeys, Inde
 
 import scala.concurrent.{ExecutionContext, Future}
 
-/** Committed lookups of property indexes. Commits do not maintain indexes yet, so each test builds its indexes over
-  * data that does not change afterwards
+/** Committed lookups of property indexes. Each test builds its indexes over data that does not change afterwards;
+  * `IndexMaintenanceSuite` covers commits keeping them current
   */
 class IndexLookupSuite extends SystemTaskSuite:
 

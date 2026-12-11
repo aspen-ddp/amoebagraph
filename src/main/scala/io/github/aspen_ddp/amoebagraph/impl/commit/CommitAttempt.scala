@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import io.github.aspen_ddp.amoebagraph.{EdgeEnd, GraphDatabase, GraphId}
-import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, ReadConflict, TooManyRemovalsInProgress, TransactionTooLarge, VertexNotFound}
+import io.github.aspen_ddp.amoebagraph.error.{CommitOutcomeUnknown, EdgeNotFound, IdAlreadyInUse, IndexedValueTooLarge, ReadConflict, TooManyRemovalsInProgress, TransactionTooLarge, VertexNotFound}
 import io.github.aspen_ddp.amoebagraph.impl.{Allocation, IndexKind, Limits, PropertyTree, ReadIndexEntry, ReadNode, RemovalEntry, RemovalRegister}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{EdgeChanges, EdgeListPlanner, EmbeddedPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, IndexEntry, LabelEntry, OverflowNode, PropertySet, RecordCodec, StoredValue, VertexRecord}
@@ -20,9 +20,10 @@ import scala.concurrent.{ExecutionContext, Future}
   * (`VertexChange`, `EdgeChange`) and plans each object's new state with the pure planners. Only then is the Aspen
   * transaction staged: new objects allocated pointer first, one update per object, one `prepareUpdates` batch per tree.
   * The vertices removed durably (`DurableRemoval`) are added to the removal register, and one cleanup task enrolled
-  * for them, in the same transaction. Last, the transaction's read set is validated (`ReadValidation`): a change to
-  * what the caller read fails `ReadConflict`, while a change to what the attempt only writes is a collision, replayed
-  * by the next attempt.
+  * for them, in the same transaction, as are the vertices' property index entries (`PropertyIndexStaging`), with a
+  * guard of each label's index catalog key the plan read. Last, the transaction's read set is validated
+  * (`ReadValidation`): a change to what the caller read fails `ReadConflict`, while a change to what the attempt only
+  * writes is a collision, replayed by the next attempt.
   *
   * @param token the graph transaction's token, stored in the vertices and edge copies it creates
   * @param mayHaveCommitted whether an earlier attempt of the same transaction may have committed. Its work is then
@@ -129,12 +130,12 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
     // After an attempt of unknown outcome, a change to what the caller read may be that attempt's own commit, which
     // no token proves (`Recognition`): the transaction may have committed, and rerunning its logic could apply it
     // twice. So may a stored state at odds with the operations: that attempt may have removed the vertex or edge, or
-    // created the id
+    // created the id. A value refused by an index declared since may be one that attempt already stored
     val checked =
       if !mayHaveWritten then Future.delegate(attempt)
       else Future.delegate(attempt).recoverWith:
         case _: ReadConflict => Future.failed(CommitOutcomeUnknown())
-        case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound) =>
+        case e @ (_: IdAlreadyInUse | _: VertexNotFound | _: EdgeNotFound | _: IndexedValueTooLarge) =>
           Future.failed(CommitOutcomeUnknown(s"an attempt's outcome was unknown, then: ${e.getMessage}"))
     checked.map(_ => AttemptOutcome.Committed).recover:
       case _: TransactionAborted => AttemptOutcome.Collision
@@ -197,22 +198,23 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
         // Its replay is still refused: it inserts each id into the vertex or edge index under DoesNotExist, and a key
         // once in those indexes never leaves them. Removing a vertex or edge overwrites its entry with a tombstone
         // rather than deleting the key, so a delayed replay of a create finds the key held, live or tombstone, and
-        // aborts, even after what it created was removed. A create over a tombstone is not such a transaction: it
-        // overwrites the tombstone at the key's revision as read, which pins it. (The allocation of each new vertex is
-        // no argument once objects are deleted.) Nor is a retry of the commit, which may run after an attempt of
-        // unknown outcome committed the create and another transaction removed it: it fails `CommitOutcomeUnknown`
-        // when it finds the key a tombstone of another transaction at a revision other than the one the first
-        // attempt of unknown outcome read (`Recognition`, `firstUnknownReads`). Tombstones are deleted only past the
-        // floor (`TombstoneCleanupSettings.floor`: the commit retry deadline plus the transaction horizon, which no
-        // replay or retry of a create outlives): see `impl/tombstones`. The checks of the read set (shared locks, key
-        // guards and requirements) are no pin, and write nothing: one whose operations write nothing, a transaction
-        // that only read included, replays harmlessly
+        // aborts, even after what it created was removed. The property index entries of the vertices it creates are
+        // inserted in the same transaction, so they are refused with it; its guards of the index catalog write nothing.
+        // A create over a tombstone is not such a transaction: it overwrites the tombstone at the key's revision as
+        // read, which pins it. (The allocation of each new vertex is no argument once objects are deleted.) Nor is a
+        // retry of the commit, which may run after an attempt of unknown outcome committed the create and another
+        // transaction removed it: it fails `CommitOutcomeUnknown` when it finds the key a tombstone of another
+        // transaction at a revision other than the one the first attempt of unknown outcome read (`Recognition`,
+        // `firstUnknownReads`). Tombstones are deleted only past the floor (`TombstoneCleanupSettings.floor`: the
+        // commit retry deadline plus the transaction horizon, which no replay or retry of a create outlives): see
+        // `impl/tombstones`. The checks of the read set (shared locks, key guards and requirements) are no pin, and
+        // write nothing: one whose operations write nothing, a transaction that only read included, replays harmlessly
         if ops.isEmpty then
           tx.replaySafe("a transaction that only read: the checks of its reads alone, which write nothing")
         else if !plan.writesExisting then
           tx.replaySafe("only creates vertices and edges between them, each id inserted into the vertex or edge " +
-            "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again. Read " +
-            "checks write nothing")
+            "index under DoesNotExist; a removal leaves a tombstone, so such a key is never absent again. Their " +
+            "property index entries ride the same transaction. Read checks and catalog guards write nothing")
         // Aspen starts the transaction at its commit: none of a commit's attempts may start one past the deadline,
         // however long its reads and staging took after the loop let it begin (`CommitLoop.run`)
         beforeCommit().flatMap: _ =>
@@ -317,6 +319,8 @@ class CommitAttempt(db: GraphDatabase, ops: Vector[Operation], token: UUID, mayH
       _ <- indexes.stageLabels(IndexKind.EdgeLabel, plan.edgeLabelHosts,
         newEdges.map(e => (e.label, e.id, LabelEntry(pointers(e.outId), token))),
         removedEdges.map(r => (r.edge.label, r.edge.id)))
+      // The vertices' property index entries, in the transaction that changes their values
+      _ <- PropertyIndexStaging(db, summon[StagedBytes]).stage(plan, pointers, token)
       _ <- stageDurableRemovals(plan.register, durableVertices)
       _ <- indexes.stageReadsElsewhere()
       _ <- confirmTreeReads(plan.treeWrites)

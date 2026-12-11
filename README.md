@@ -87,6 +87,8 @@ vertex's edges by direction and label, and walks of every vertex or edge, or of 
   (`DatabaseConfig.maxTransactionBytes`). Nothing was committed; split the transaction.
 - `TooManyRemovalsInProgress` when it removes a large vertex while too many such removals are running. Nothing was
   committed; try again later.
+- `IndexedValueTooLarge` when it gives a property that an index of the vertex's label covers a value longer than the
+  database's `indexedValueLimit`. Nothing was committed.
 
 `removeVertex` removes a vertex of any size. One too large to remove in one Aspen transaction (more than 1000 objects
 touched, or over the byte budget) is removed durably: the commit removes it

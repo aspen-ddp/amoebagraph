@@ -2,17 +2,16 @@ package io.github.aspen_ddp.amoebagraph
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.error.{IndexAlreadyExists, IndexCatalogFull}
-import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexCatalog, IndexDefinition, IndexKeys, IndexTrees}
+import io.github.aspen_ddp.amoebagraph.impl.index.{BuildOutcome, IndexBuild, IndexBuildTask, IndexKeys}
 import io.github.aspen_ddp.amoebagraph.impl.records.{LabelEntry, PropertySet, RecordCodec, UniqueEntry}
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
 import io.github.aspen_ddp.aspen.compute.systemtask.SystemTaskRunner
 
 import scala.concurrent.duration.{Duration, MILLISECONDS}
 import scala.concurrent.{ExecutionContext, Future}
 
 /** Declaring a property index builds it over the label's existing vertices: a system durable task
-  * (`IndexBuildTask`), run here by a `SystemTaskRunner` as an Aspen host runs it, or steps run directly. Commits do
-  * not maintain indexes yet, so the data does not change during a build
+  * (`IndexBuildTask`), run here by a `SystemTaskRunner` as an Aspen host runs it, or steps run directly. Commits
+  * maintain non-unique indexes during a build (`IndexMaintenanceSuite`), and do not maintain unique ones yet
   */
 class IndexBuildSuite extends SystemTaskSuite:
 
@@ -34,15 +33,6 @@ class IndexBuildSuite extends SystemTaskSuite:
         group.foreach(_(tx))
         tx.commit()
     .flatMap(_ => waitForTransactionsToComplete())
-
-  private def definition(db: GraphDatabase, label: String, key: String)
-                        (using ExecutionContext): Future[IndexDefinition] =
-    IndexCatalog.read(client, db.indexCatalog, label).map(_.find(key).getOrElse(fail(s"no index on $label.$key")))
-
-  /** Every entry of the index tree hosted at `host` */
-  private def treeEntries(host: KeyValueObjectPointer)(using ExecutionContext): Future[Map[Key, Array[Byte]]] =
-    IndexTrees.tree(client, host).flatMap(_.foldLeft(Map.empty[Key, Array[Byte]])((acc, node) =>
-      acc ++ node.map((k, vs) => k -> vs.value.bytes)))
 
   /** The label entry the vertex's label tree holds for it: its pointer and creating token */
   private def labelEntry(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[LabelEntry] =
@@ -224,7 +214,7 @@ class IndexBuildSuite extends SystemTaskSuite:
         done.flatMap(_ => IndexBuild.step(db, "user", "login", d.uuid, 1).map(_ => ())))
       // u7's step finds u2's entry and u2 holding the value; u2 changes before the Failed write
       raced <- IndexBuild.runStep(db, "user", "login", d.uuid, 1, () => changeU2(db)).failed
-      // Commits do not maintain indexes yet: u2's stale entry stays, and the next step finds u2 without the value
+      // Commits do not maintain unique indexes yet: u2's stale entry stays, and the next step finds u2 without the value
       stale <- IndexBuild.step(db, "user", "login", d.uuid, 1).failed
       listed <- db.listIndexes()
     yield

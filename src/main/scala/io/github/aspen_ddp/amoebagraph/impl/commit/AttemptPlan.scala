@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Edge, GraphId}
 import io.github.aspen_ddp.amoebagraph.impl.{LabelHost, ReadEdge, ReadIndexEntry, ReadNode, ReadTree, ReadVertex, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexDefinition, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.{PropertyPlan, ValueDecision}
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, PropertySet, StoredValue}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRefcount}
@@ -125,6 +126,13 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
   def writesExisting: Boolean =
     (change.created.isEmpty && !change.removesExisting && props.changesProperties) || (writesIndex && index.isDefined)
 
+/** One vertex's change in one property index, of label `label`: the entry of its old value goes, and one of its new
+  * value comes. old/new are the raw values; None: the vertex did not / will not hold the key. A vertex the
+  * transaction removes and creates again has two: its removal, under the label read, and its creation
+  */
+final case class IndexChange(definition: IndexDefinition, label: String, id: GraphId,
+                             oldValue: Option[ByteString], newValue: Option[ByteString])
+
 /** An attempt's reads and plans.
   *
   * @param vertexLabelHosts the host of each label of a new or removed vertex, with its label key's revision as read;
@@ -132,11 +140,17 @@ final case class EdgePlan(change: EdgeChange, found: Option[ReadEdge], index: Op
   * @param edgeLabelHosts the same for each label of a new or removed edge
   * @param register the removal register as the attempt read it: whenever an operation names an edge or removes a
   *                 vertex
+  * @param catalog the index catalog's key of each label of a vertex the plan adds, removes or whose properties it
+  *                changes, as read; the commit guards each at its revision as read, or absent
+  * @param indexChanges each vertex's change in each index of its label that commits maintain (Building or Ready),
+  *                     only those whose old and new values differ
   */
 final case class AttemptPlan(vertices: Vector[VertexPlan], edges: Vector[EdgePlan],
                              vertexLabelHosts: Map[String, Option[LabelHost]],
                              edgeLabelHosts: Map[String, Option[LabelHost]],
-                             register: Option[RemovalRegister] = None):
+                             register: Option[RemovalRegister] = None,
+                             catalog: Map[String, LabelIndexes] = Map(),
+                             indexChanges: Vector[IndexChange] = Vector()):
   /** Whether any object that exists is written. Exact: the commit's pin depends on it */
   def writesExisting: Boolean = vertices.exists(_.writesExisting) || edges.exists(_.writesExisting)
 

@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.amoebagraph
 
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, IndexDefinition, IndexTrees}
 import io.github.aspen_ddp.aspen.client.RegisteredTypeFactory
 import io.github.aspen_ddp.aspen.common.metadata.HostId
 import io.github.aspen_ddp.aspen.common.network.ExecuteSystemTask
@@ -81,3 +82,13 @@ abstract class SystemTaskSuite extends GraphTestSuite:
   protected def awaitState(db: GraphDatabase, label: String, key: String, state: IndexState, runner: SystemTaskRunner)
                         (using ExecutionContext): Future[PropertyIndex] =
     awaitState(db, label, key, runner)(_ == state)
+
+  /** The definition of the index on (label, key), as the catalog holds it */
+  protected def definition(db: GraphDatabase, label: String, key: String)
+                          (using ExecutionContext): Future[IndexDefinition] =
+    IndexCatalog.read(client, db.indexCatalog, label).map(_.find(key).getOrElse(fail(s"no index on $label.$key")))
+
+  /** Every entry of the index tree hosted at `host` */
+  protected def treeEntries(host: KeyValueObjectPointer)(using ExecutionContext): Future[Map[Key, Array[Byte]]] =
+    IndexTrees.tree(client, host).flatMap(_.foldLeft(Map.empty[Key, Array[Byte]])((acc, node) =>
+      acc ++ node.map((k, vs) => k -> vs.value.bytes)))

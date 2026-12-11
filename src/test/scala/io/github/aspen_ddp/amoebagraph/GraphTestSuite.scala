@@ -3,9 +3,11 @@ package io.github.aspen_ddp.amoebagraph
 import io.github.aspen_ddp.aspen.{IntegrationTestSuite, TestNetwork}
 import io.github.aspen_ddp.aspen.client.{PoolObjectAllocatorId, RegisteredTypeFactory}
 import io.github.aspen_ddp.aspen.common.network.{TxAccept, TxMessage}
+import io.github.aspen_ddp.amoebagraph.impl.commit.{CommitAttempt, CommitLoop, Operation}
 
 import java.util.concurrent.{CompletableFuture, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.concurrent.duration.Duration
 import scala.concurrent.{ExecutionContext, Future}
 
 /** Runs each test against a fresh in-memory Aspen system, in which `newDatabase` creates databases */
@@ -68,3 +70,18 @@ class GraphTestSuite extends IntegrationTestSuite:
         true
       else
         false
+
+  /** Runs `f` the first time only, then nothing */
+  protected def once(f: => Future[Unit]): () => Future[Unit] =
+    val done = AtomicBoolean(false)
+    () => if done.compareAndSet(false, true) then f else Future.unit
+
+  /** Commits `ops` with the commit loop, each attempt validating `tx`'s read set and the first one running `race`
+    * between its plan and its staging. Counts the attempts in `attempts`
+    */
+  protected def commitRacing(db: GraphDatabase, tx: GraphTransaction, ops: Vector[Operation],
+                             attempts: AtomicInteger)(race: => Future[Unit])(using ExecutionContext): Future[Unit] =
+    val afterPlan = once(race)
+    CommitLoop.run(10, _ => Duration.Zero, may =>
+      attempts.incrementAndGet()
+      new CommitAttempt(db, ops, tx.token, may.isDefined, afterPlan, readSet = tx.readSet).run())

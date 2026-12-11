@@ -2,7 +2,9 @@ package io.github.aspen_ddp.amoebagraph.impl.commit
 
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.{Direction, Edge, GraphDatabase, GraphId}
+import io.github.aspen_ddp.amoebagraph.error.IndexedValueTooLarge
 import io.github.aspen_ddp.amoebagraph.impl.{IndexKind, LabelHost, ReadEdge, ReadIndexEntry, ReadNode, ReadVertex, RemovalRegister}
+import io.github.aspen_ddp.amoebagraph.impl.index.{IndexCatalog, LabelIndexes}
 import io.github.aspen_ddp.amoebagraph.impl.plan.PropertyPlanner
 import io.github.aspen_ddp.amoebagraph.impl.records.{EdgeCopy, EdgeSet, PropertySet, StoredValue, VertexRecord}
 import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
@@ -29,6 +31,10 @@ import scala.util.Try
   * left to its task, those to a vertex removed inline in the same transaction too: that vertex's copies of them go
   * with its objects, as when it is removed during the task. The register names the vertex removed durably from the
   * same commit on, so no read sees them
+  *
+  * The index catalog's key of each label of a vertex the operations add, remove or whose properties they change is
+  * read once per attempt, and each such vertex's change in every index of its label that commits maintain is planned
+  * (`IndexChange`). Edge-only operations read no catalog key.
   *
   * @param maxObjectsPerRemoval the most objects the inline removal of one vertex may touch (`removalSize`)
   * @param durable the vertices to remove durably whatever their size
@@ -119,8 +125,12 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
               v.removal.map(_.read.record.label) ++ v.durable.map(_.read.record.label)))
             edgeHosts <- labelHosts(IndexKind.EdgeLabel,
               edgePlans.flatMap(e => e.change.created.map(_.label).toVector ++ e.removal.map(_.edge.label)))
+            catalog <- Future.sequence(vertices.flatMap(indexedLabels).distinct.map: label =>
+              IndexCatalog.read(db.client, db.indexCatalog, label).map(label -> _)).map(_.toMap)
+            indexChanges <- Future.sequence(vertices.map(v => indexChanges(v, catalog))).map(_.flatten)
+            _ <- Future.fromTry(Try(checkIndexedValues(indexChanges)))
           yield
-            AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register)
+            AttemptPlan(vertices, edgePlans, vertexHosts, edgeHosts, removals.register, catalog, indexChanges)
     yield
       plan
 
@@ -372,6 +382,61 @@ class AttemptPlanner(db: GraphDatabase, ops: Vector[Operation], maxObjectsPerRem
 
   private def labelHosts(kind: IndexKind, labels: Vector[String]): Future[Map[String, Option[LabelHost]]] =
     Future.sequence(labels.distinct.map(l => reads.labelHostRead(kind, l).map(l -> _))).map(_.toMap)
+
+  /** The labels whose indexes a vertex's change may touch: the label it is created with, and the label read when it
+    * is removed or its properties change. None when only its edges change
+    */
+  private def indexedLabels(v: VertexPlan): Vector[String] =
+    v.change.created.toVector ++
+      v.read.filter(_ => v.change.removesExisting || (v.existing.isDefined && v.props.changesProperties))
+        .map(_.record.label)
+
+  /** A vertex's changes in the maintained indexes of its labels, as read in `catalog`, those whose value changes:
+    *  - removed, inline or durably: each indexed value it held goes, under the label read;
+    *  - created, a vertex removed in the same transaction included: each value it is created with comes;
+    *  - its properties changed: each changed indexed key goes from the value read to the new one.
+    *
+    * The old value comes from the vertex as read, and from its property tree as read when its properties are in one:
+    * whole for an inline removal (`OwnedObjects`), the changed keys for a property change (`PropertiesPlan.current`).
+    * A durable removal reads the indexed keys alone. A large value is never in an index (`indexedValueLimit` is at
+    * most `embeddedValueLimit`), so it counts as no value
+    */
+  private def indexChanges(v: VertexPlan, catalog: Map[String, LabelIndexes]): Future[Vector[IndexChange]] =
+    val id = v.change.id
+    def maintained(label: String) = catalog.get(label).fold(Vector())(_.maintained)
+    def indexable(sv: StoredValue): Option[ByteString] = sv match
+      case StoredValue.Inline(b) => Some(b)
+      case StoredValue.Large(_, _) => None
+    def held(props: PropertySet, keys: Set[String]): Future[Map[String, StoredValue]] =
+      (v.removal, props) match
+        case (Some(r), PropertySet.Tree(_)) => Future.successful(r.props.tree.fold(Map())(_.values))
+        case _ => reads.storedValues(props, keys)
+    val removed = v.read.filter(_ => v.change.removesExisting) match
+      case None => Future.successful(Vector())
+      case Some(rv) =>
+        val label = rv.record.label
+        val defs = maintained(label)
+        if defs.isEmpty then Future.successful(Vector())
+        else
+          held(rv.record.properties, defs.map(_.propertyKey).toSet).map: old =>
+            defs.flatMap(d => old.get(d.propertyKey).flatMap(indexable)
+              .map(value => IndexChange(d, label, id, Some(value), None)))
+    val created = v.change.created.toVector.flatMap: label =>
+      maintained(label).flatMap(d => v.change.properties.get(d.propertyKey).flatten
+        .map(value => IndexChange(d, label, id, None, Some(value))))
+    val changed = v.existing.filter(_ => v.props.changesProperties).toVector.flatMap: rv =>
+      val label = rv.record.label
+      maintained(label).filter(d => v.change.properties.contains(d.propertyKey)).flatMap: d =>
+        val old = v.props.current.get(d.propertyKey).flatMap(indexable)
+        val now = v.change.properties(d.propertyKey)
+        Option.when(old != now)(IndexChange(d, label, id, old, now))
+    removed.map(_ ++ created ++ changed)
+
+  /** Refuses a new indexed value over `indexedValueLimit`: no retry can commit it */
+  private def checkIndexedValues(changes: Vector[IndexChange]): Unit =
+    val limit = db.config.indexedValueLimit
+    changes.find(_.newValue.exists(_.size > limit)).foreach: c =>
+      throw IndexedValueTooLarge(c.label, c.definition.propertyKey, c.newValue.get.size, limit)
 
 object AttemptPlanner:
 

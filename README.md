@@ -4,6 +4,13 @@ AmoebaGraph is a graph database library written in Scala 3, built on [Aspen](htt
 distributed data platform. Vertices and edges carry properties and are stored in Aspen objects, and every change commits
 as an Aspen transaction.
 
+AmoebaGraph is primarily intended to be the storage backend for an easier-to-use frontend, such as
+[Apache TinkerPop](https://tinkerpop.apache.org/), rather than to be used directly by applications. Its API is low-level:
+transactions, typed identifiers and explicit index management. **Most end users will want
+[amoebagraph-tinkerpop](https://github.com/aspen-ddp/amoebagraph-tinkerpop)**, a TinkerPop graph provider over this
+library. It runs Gremlin traversals either embedded in a JVM application or through Gremlin Server, for clients in any
+language with a TinkerPop driver.
+
 ## Building
 
 Aspen is not published to a public repository yet. Run `sbt publishLocal` in an Aspen checkout first (and again after

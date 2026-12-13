@@ -558,7 +558,7 @@ class IndexMaintenanceSuite extends SystemTaskSuite:
     given ExecutionContext = executionContext
     for
       db <- uniqueIndexed()
-      // The claims collide, so one commit waits for the hold's deadline: a short one, within the transaction horizon
+      // The claims collide, so the loser's abort is held with the Accepts until the hold's deadline: a short one
       (outcomes, _) <- commitTogetherSettled(db, Vector(
         db.newTransaction() -> Vector(Operation.AddVertex(id("c"), "person", Map("email" -> bytes("z@x")))),
         db.newTransaction() -> Vector(Operation.AddVertex(id("d"), "person", Map("email" -> bytes("z@x"))))),

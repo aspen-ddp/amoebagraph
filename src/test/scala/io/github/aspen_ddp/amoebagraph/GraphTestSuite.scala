@@ -19,8 +19,12 @@ import scala.util.{Success, Try}
 /** Runs each test against a fresh in-memory Aspen system, in which `newDatabase` creates databases */
 class GraphTestSuite extends IntegrationTestSuite:
 
-  /** The client knows what it committed, so its reads see its own commits, as a production client's do */
-  override def testHostOptions: TestNetwork.HostOptions = super.testHostOptions.copy(clientStatusCache = true)
+  /** The client knows what it committed, so its reads see its own commits, as a production client's do. Heartbeat is
+    * driven, as a production host's runs, so a transaction that stalls ends (TransactionOutcomeUnknown at the client's
+    * give-up, and store expiry) rather than hanging the test
+    */
+  override def testHostOptions: TestNetwork.HostOptions =
+    super.testHostOptions.copy(clientStatusCache = true, driveHeartbeat = Some(FiniteDuration(200, TimeUnit.MILLISECONDS)))
 
   /** AmoebaGraph's types, as every client of a database must register them */
   override def userTypeFactories: List[RegisteredTypeFactory] = GraphDatabase.typeFactories
@@ -41,16 +45,20 @@ class GraphTestSuite extends IntegrationTestSuite:
       db
 
   /** Holds back every Accept from `start` until `release`: no store learns a transaction's outcome, so each commit
-    * vote keeps its locks, while each client still completes its commit from the votes alone. A commit whose locks
-    * collide with a held one's cannot take its turn behind it, and waits; so `releaseAfter` from `start` the Accepts
-    * are delivered regardless. A test asserting its commits did not wait (`release` yields true) fails if a slow
-    * machine reaches that deadline first, so by default it is long. A test whose commits are meant to wait on each
-    * other needs a short one: past Aspen's transaction horizon (20 s) the waiting commit may never settle. Created
-    * before the commits it holds; the network's other drop rule is kept, and restored on release
+    * vote keeps its locks, while each client still completes its commit from the commit votes alone. An abort is held
+    * too: a client learns it only from the leader's resolution, after its Accepts. So a commit whose locks collide with
+    * a held one's (it gets abort votes at once) completes only once the Accepts are delivered, `releaseAfter` from
+    * `start` regardless. A test whose commits collide needs a short deadline; one asserting its commits did not wait
+    * (`release` yields true) a long one, which a slow machine is not to reach first. Either way below the network's
+    * acceptCutoff (52 s): Accepts delivered later are ignored, and the held transactions then end only at the client's
+    * give-up and store expiry. Created before the commits it holds; the network's other drop rule is kept, and
+    * restored on release
     */
-  final class AcceptHold(releaseAfter: FiniteDuration = FiniteDuration(60, TimeUnit.SECONDS))
+  final class AcceptHold(releaseAfter: FiniteDuration = AcceptHold.DefaultReleaseAfter)
                         (using ec: ExecutionContext):
     private val network = net
+    require(releaseAfter < network.acceptCutoff,
+      s"an AcceptHold released after $releaseAfter, not before the network's acceptCutoff ${network.acceptCutoff}")
     private val previous = network.dropTxMessage
     private val lock = new Object
     private var holding = false
@@ -80,6 +88,10 @@ class GraphTestSuite extends IntegrationTestSuite:
         true
       else
         false
+
+  object AcceptHold:
+    /** Long, for tests asserting their commits did not wait, yet below the default acceptCutoff (52 s) */
+    val DefaultReleaseAfter: FiniteDuration = FiniteDuration(40, TimeUnit.SECONDS)
 
   /** Gives the vertex an empty property tree: a host whose tree has no node yet */
   protected def withEmptyTree(db: GraphDatabase, v: GraphId)(using ExecutionContext): Future[KeyValueObjectPointer] =
@@ -126,10 +138,11 @@ class GraphTestSuite extends IntegrationTestSuite:
       Future.fromTry(Try(outcomes.map(_.get))).map(_ -> together)
 
   /** As `commitTogether`, yielding each commit's outcome, its attempt count or its failure, once all have settled.
-    * `releaseAfter` is the hold's deadline (`AcceptHold`): short when a commit is meant to wait for another
+    * `releaseAfter` is the hold's deadline (`AcceptHold`): short when the commits collide, since the loser learns
+    * its abort only once the Accepts are delivered
     */
   protected def commitTogetherSettled(db: GraphDatabase, commits: Vector[(GraphTransaction, Vector[Operation])],
-                                      releaseAfter: FiniteDuration = FiniteDuration(60, TimeUnit.SECONDS))
+                                      releaseAfter: FiniteDuration = AcceptHold.DefaultReleaseAfter)
                                      (using ExecutionContext): Future[(Vector[Try[Int]], Boolean)] =
     val hold = AcceptHold(releaseAfter)
     val staged = AtomicInteger()

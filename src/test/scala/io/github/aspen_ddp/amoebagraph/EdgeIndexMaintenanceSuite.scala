@@ -531,7 +531,7 @@ class EdgeIndexMaintenanceSuite extends SystemTaskSuite:
     for
       db <- uniqueIndexed()
       _ <- commit(db)(vertices(_, "a", "b"))
-      // The claims collide, so one commit waits for the hold's deadline: a short one, within the transaction horizon
+      // The claims collide, so the loser's abort is held with the Accepts until the hold's deadline: a short one
       (outcomes, _) <- commitTogetherSettled(db, Vector(
         db.newTransaction() -> Vector(Operation.AddEdge(id("c"), "e", id("a"), id("b"), Map("k" -> bytes("z")))),
         db.newTransaction() -> Vector(Operation.AddEdge(id("d"), "e", id("b"), id("a"), Map("k" -> bytes("z"))))),

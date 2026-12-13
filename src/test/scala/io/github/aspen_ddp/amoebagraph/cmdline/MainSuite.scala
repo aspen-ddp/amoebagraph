@@ -105,6 +105,6 @@ class MainSuite extends CommandLineProgramTests:
       val cfg = emptyFile(dir / "aspen-client-config.yaml")
       val err = ByteArrayOutputStream()
       val parsed = Console.withErr(err):
-        Main.buildParser.parse(Seq("sweep-tombstones", cfg, "--min-age", "30s", "g"), Main.emptyArgs)
+        Main.buildParser.parse(Seq("sweep-tombstones", "--config", cfg, "--min-age", "30s", "g"), Main.emptyArgs)
       parsed.isEmpty shouldBe true
       err.toString should include("142 seconds")

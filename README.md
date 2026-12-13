@@ -182,17 +182,20 @@ fails `IllegalArgumentException` for a `minAge` below the floor.
 ## Command line
 
 The `amoebagraph` program creates and lists databases, sweeps their tombstones, and manages their users and property
-indexes. Each command takes the path of an Aspen client config file first (as `amoebafs` does).
+indexes. Each command finds the Aspen client config the way Aspen's own CLI does: `--config <file>` or
+`--system <name>`, else the `ASPEN_CLIENT_CONFIG` or `ASPEN_SYSTEM` environment variable, else
+`aspen-client-config.yaml` in the current directory or a parent (see "Selecting a system" in Aspen's
+`docs/Operation.md`).
 
-    amoebagraph create <client-config> [options] <name> <allocator>
-    amoebagraph list <client-config>
-    amoebagraph sweep-tombstones <client-config> [--min-age <duration>] <name>
-    amoebagraph add-user <client-config> <database> <user>
-    amoebagraph remove-user <client-config> <database> <user>
-    amoebagraph list-users <client-config> <database>
-    amoebagraph declare-index <client-config> [--unique] [--edge] <database> <label> <key>
-    amoebagraph list-indexes <client-config> <database>
-    amoebagraph drop-index <client-config> [--edge] <database> <label> <key>
+    amoebagraph create [options] <name> <allocator>
+    amoebagraph list
+    amoebagraph sweep-tombstones [--min-age <duration>] <name>
+    amoebagraph add-user <database> <user>
+    amoebagraph remove-user <database> <user>
+    amoebagraph list-users <database>
+    amoebagraph declare-index [--unique] [--edge] <database> <label> <key>
+    amoebagraph list-indexes <database>
+    amoebagraph drop-index [--edge] <database> <label> <key>
 
 `<allocator>` is the name or UUID of a storage pool or allocation group. It holds the database's index trees and its
 vertex, edge and property tree nodes, unless `--index <allocator>` or `--node <allocator>` names another for either.

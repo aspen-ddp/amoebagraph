@@ -30,7 +30,7 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
         text(s"$use, in bytes. Default: the library's").
         action((x, c) => c.copy(sizes = c.sizes + (name -> x)))
 
-    List(
+    clientArgs(p) ::: List(
       allocatorOption("index", "Allocator of the index trees")((c, x) => c.copy(indexAllocator = x)),
       allocatorOption("node", "Allocator of vertex, edge and property tree nodes")((c, x) => c.copy(nodeAllocator = x)),
 
@@ -41,9 +41,6 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
       sizeOption("key-limit", "Longest property key"),
       sizeOption("embedded-value", "Largest property value stored within a node"),
       sizeOption("absolute-value", "Largest property value"),
-
-      clientConfigArg(p),
-      bootstrapHostOption(p),
 
       arg[String]("<name>").text("Name of the new database").
         action((x, c) => c.copy(name = x)).
@@ -59,14 +56,11 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
 
     val floor = TombstoneCleanupSettings.floor(TransactionHorizon.Horizon)
 
-    List(
+    clientArgs(p) ::: List(
       opt[FiniteDuration]("min-age").valueName("<duration>").
         text(s"Youngest tombstone to delete, such as 90m or 2h; at least $floor. Default: 1h").
         action((x, c) => c.copy(minAge = x)).
         validate(x => if x >= floor then success else failure(s"--min-age $x is below the floor $floor")),
-
-      clientConfigArg(p),
-      bootstrapHostOption(p),
 
       arg[String]("<name>").text("Name of the database").
         action((x, c) => c.copy(name = x)),
@@ -81,18 +75,18 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
       action((x, c) => c.copy(user = x))
 
   private def addUserArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
-    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p),
+    clientArgs(p) ::: List(databaseArg(p),
       userArg(p, "Name of the user to add, or whose password to replace. The password is read from the terminal, " +
         "asked twice, or from one line of standard input when there is no terminal"))
 
   private def removeUserArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
-    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p), userArg(p, "Name of the user to remove"))
+    clientArgs(p) ::: List(databaseArg(p), userArg(p, "Name of the user to remove"))
 
   private def listUsersArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
-    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p))
+    clientArgs(p) ::: List(databaseArg(p))
 
   private def labelKeyArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
-    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p),
+    clientArgs(p) ::: List(databaseArg(p),
       p.arg[String]("<label>").text("Label of the vertices (or, with --edge, the edges) indexed").action((x, c) => c.copy(label = x)),
       p.arg[String]("<key>").text("Property key indexed").action((x, c) => c.copy(key = x)))
 
@@ -108,11 +102,11 @@ object Main extends CommandLineProgram[AmoebagraphArgs]("amoebagraph"):
       action((_, c) => c.copy(unique = true)) :: edgeOption(p) :: labelKeyArgs(p)
 
   private def listIndexesArgs(p: ArgParser): List[OptionDef[?, AmoebagraphArgs]] =
-    List(clientConfigArg(p), bootstrapHostOption(p), databaseArg(p))
+    clientArgs(p) ::: List(databaseArg(p))
 
   val Commands: List[Command[AmoebagraphArgs]] = List(
     Command("create", "Creates a new AmoebaGraph database", createArgs, c => create_database(c.session, c)),
-    Command("list", "Lists all AmoebaGraph databases", configOnlyArgs,
+    Command("list", "Lists all AmoebaGraph databases", clientArgs,
       c => list_entries(c.session, "Databases", _.listRegisteredIds(GraphDatabase.RegistryNamespace), identity)),
     Command("sweep-tombstones", "Deletes index tombstones older than --min-age, and empty label trees", sweepArgs,
       c => sweep_tombstones(c.session, c)),

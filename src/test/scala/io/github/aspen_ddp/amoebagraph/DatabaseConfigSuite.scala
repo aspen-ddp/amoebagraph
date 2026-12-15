@@ -17,10 +17,10 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
 
   test("defaults with unlimited allocators"):
     val l = Limits.from(cfg, None, None).toOption.get
-    l.objectLimit shouldBe 10 * 1024 * 1024
+    l.objectLimit shouldBe 8 * 1024 * 1024
     l.indexNodeSize shouldBe 256 * 1024
 
-  test("allocator maxObjectSize below 10 MiB takes precedence"):
+  test("allocator maxObjectSize below 8 MiB takes precedence"):
     Limits.from(cfg, Some(4 * 1024 * 1024), None).toOption.get.objectLimit shouldBe 4 * 1024 * 1024
 
   test("index node size is capped by the index allocator's KV node limit"):
@@ -95,3 +95,15 @@ class DatabaseConfigSuite extends AnyFunSuite with Matchers:
     Limits.from(cfg.copy(maxTransactionBytes = (floor - 1).toInt), Some(4 * 1024 * 1024), None)
       .left.toOption.get.shouldBe(a[InvalidConfig])
     Limits.from(cfg.copy(maxTransactionBytes = floor.toInt), Some(4 * 1024 * 1024), None).isRight shouldBe true
+
+  test("a budget above the per-store transaction limit less its reserve is refused"):
+    val top = Limits.MaxTransactionBytesLimit
+    top shouldBe 24L * 1024 * 1024
+    val err = Limits.from(cfg.copy(maxTransactionBytes = (top + 1).toInt), None, None).left.toOption.get
+    err shouldBe a[InvalidConfig]
+    err.getMessage should include ("per-store")
+    Limits.from(cfg.copy(maxTransactionBytes = top.toInt), None, None).isRight shouldBe true
+    Limits.from(cfg, None, None).isRight shouldBe true
+
+  test("an allocator object limit over 8 MiB is capped at 8 MiB"):
+    Limits.from(cfg, Some(64 * 1024 * 1024), None).toOption.get.objectLimit shouldBe 8 * 1024 * 1024

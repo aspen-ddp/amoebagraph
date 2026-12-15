@@ -43,7 +43,7 @@ its edges.
 - **Properties** are embedded while they fit 128 KiB (default). Beyond that, all of them move into a property tree (an
   Aspen TKVL whose root lives in its own small host object) and stay there.
 - **Edges** are embedded as two lists of copies (outgoing and incoming) while the vertex fits the object limit (the
-  allocator's `maxObjectSize`, at most 10 MiB). Beyond that, all edges move to two singly linked **overflow lists** of
+  allocator's `maxObjectSize`, at most Aspen's 8 MiB object cap). Beyond that, all edges move to two singly linked **overflow lists** of
   DataObjects, one per direction. New copies go into the list head; a full head gets a new head in front of it.
 
 ### Edges
@@ -51,7 +51,7 @@ its edges.
 An edge is stored twice: a copy in its outgoing vertex and a copy in its incoming vertex. Each copy holds the edge id,
 label, the other end's pointer and id, the creating token, and the edge's properties (embedded up to 32 KiB, otherwise
 the pointer of a property tree shared by both copies). Property values over 64 KiB are stored in their own objects
-(shared by both copies for edges), up to an absolute 10 MiB. Labels and endpoints never change after creation.
+(shared by both copies for edges), up to an absolute 8 MiB (Aspen's object cap). Labels and endpoints never change after creation.
 
 So a vertex and its adjacency are read in one object read in the common case, and walking a vertex's neighbours needs
 no extra reads.
@@ -179,10 +179,15 @@ Errors a retry cannot fix fail at once: `IdAlreadyInUse`, `VertexNotFound`, `Edg
 
 ### The byte budget
 
-An Aspen store silently drops a transaction larger than its CRL accepts (about half a CRL stream, so 32 MiB with
-default stream sizes); the client sees only an unknown outcome. Every commit therefore sums what it writes (whole
-objects regardless of IDA, index and tree batches, a fixed allowance per object touched) and must stay within
-`maxTransactionBytes`, 24 MiB by default. The fallbacks, in order:
+Aspen rejects, when it builds a transaction, any that would send one store more than 32 MiB (63 bytes, the serialized
+transaction description and each object update plus 30 bytes), failing `TransactionSizeLimitExceeded`; stores no longer
+drop such a transaction silently. Every commit sums what it writes (whole objects regardless of IDA, index and tree
+batches, a fixed allowance per object touched) and must stay within `maxTransactionBytes`, 24 MiB by default, which keeps
+it under that limit and drives the fallbacks. The sum does not count the transaction description or the 30 bytes per
+update, so `maxTransactionBytes` may not exceed 24 MiB (`Limits.MaxTransactionBytesLimit`): 32 MiB less an 8 MiB reserve
+(one object cap), which covers the description of tens of thousands of objects. `create` refuses a larger budget with
+`InvalidConfig`. If Aspen still refuses a commit with `TransactionSizeLimitExceeded` it reaches the caller as that error
+and is not retried. The fallbacks, in order:
 
 1. Plan normally.
 2. Re-plan without unlinking emptied overflow nodes (an empty node may stay in a list; a later commit with room
@@ -658,7 +663,7 @@ vertex index.
 
 | Choice | Gain | Cost |
 |---|---|---|
-| Whole-object rewrite of vertices and list heads | Simple; works on every IDA; one read for a vertex and its edges | Every edge insert rewrites up to 10 MiB per end; hub vertices are write hot spots |
+| Whole-object rewrite of vertices and list heads | Simple; works on every IDA; one read for a vertex and its edges | Every edge insert rewrites up to 8 MiB per end; hub vertices are write hot spots |
 | Both copies of every edge stored in its endpoints | Adjacency in either direction without index reads | Two objects written per edge change; edge properties embedded in both copies |
 | Edge index points at the outgoing vertex, not the copy | Copies can move freely between nodes | Finding an edge by id scans the outgoing vertex's overflow list |
 | One graph transaction = one Aspen transaction | Atomic, crash-safe, no partial state | Size is capped by the byte budget; large changes must be split |
@@ -691,13 +696,13 @@ vertex index.
 ## Where it is not appropriate
 
 - **Hub vertices with heavy write traffic.** Every edge added to or removed from a vertex rewrites its object or list
-  head (up to 10 MiB), and concurrent writers to one vertex collide. Celebrity accounts, popular tags or global counters
+  head (up to 8 MiB), and concurrent writers to one vertex collide. Celebrity accounts, popular tags or global counters
   modelled as vertices become bottlenecks and see `TooManyCollisions`. Appending instead of rewriting is a Backlog item.
 - **Heavy contention in general.** Concurrency control is optimistic: contended transactions retry and eventually fail
   rather than queue. Workloads where many writers update the same vertex, edge or property need to be restructured.
-- **Very large vertices and edges.** A vertex with millions of edges spans many 10 MiB overflow nodes; finding one of
-  its edges by id scans them, and removing it runs as a long background task. Properties are capped at 10 MiB per value;
-  each object at 10 MiB. Large blobs belong elsewhere, referenced by id.
+- **Very large vertices and edges.** A vertex with millions of edges spans many 8 MiB overflow nodes; finding one of
+  its edges by id scans them, and removing it runs as a long background task. Properties are capped at 8 MiB per value;
+  each object at 8 MiB. Large blobs belong elsewhere, referenced by id.
 - **Frequent removal of hub vertices.** Durable removal is the rare path: it is slow, holds a register slot until done,
   stalls behind a neighbour whose node holding the edge's copy is rewritten faster than one read and one commit (when
   that neighbour's own writers barely progress), and its start and end conflict
@@ -719,8 +724,8 @@ vertex index.
 - Every client registers `GraphDatabase.typeFactories`; every Aspen host loads AmoebaGraph's jar, or durable removals,
   index builds and drops (`VertexCleanupTask`, `IndexBuildTask`, `IndexDropTask`) and the finalization actions of
   property, label and property index trees never run.
-- `maxTransactionBytes` must stay below what the cluster's smallest CRL accepts (half a CRL stream), and at least two
-  object limits plus four index nodes.
+- `maxTransactionBytes` must be at least two object limits plus four index nodes, and at most 24 MiB (Aspen's per-store
+  transaction cap less a reserve); `create` checks both.
 - At least one frontend per database starts `startTombstoneCleanup`, or tombstones stay until someone runs the
   `sweep-tombstones` command. Every instance that runs it queues its own commits' tombstones; each also sweeps.
 - Databases created before the removal register existed cannot be loaded and must be recreated.

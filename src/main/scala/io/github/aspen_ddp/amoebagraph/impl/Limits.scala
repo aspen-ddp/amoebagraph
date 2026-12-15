@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebagraph.impl
 import io.github.aspen_ddp.amoebagraph.DatabaseConfig
 import io.github.aspen_ddp.amoebagraph.error.InvalidConfig
 import io.github.aspen_ddp.aspen.client.tkvl.NodeAllocator
+import io.github.aspen_ddp.aspen.common.SizeLimits
 import io.github.aspen_ddp.aspen.common.util.Varint
 
 /** The configuration with the limits of the allocators applied.
@@ -15,7 +16,19 @@ import io.github.aspen_ddp.aspen.common.util.Varint
 final case class Limits(config: DatabaseConfig, objectLimit: Int, indexNodeSize: Int)
 
 object Limits:
-  val DefaultObjectLimit: Int = 10 * 1024 * 1024
+  /** Bytes of a commit's per-store budget Aspen counts that `StagedBytes` does not: the 63 bytes of the transaction, its
+    * serialized description (every object it reads, checks or updates adds its pointer and requirement) and 30 bytes
+    * with each object update. A commit that stays within `maxTransactionBytes` of object bytes stays under Aspen's
+    * per-store cap when that leaves this much room. It is the size of one object: staged bytes count whole objects
+    * and add an allowance for each, so the description of even tens of thousands of objects fits
+    */
+  val TransactionReserve: Int = SizeLimits.MaxObjectBytes
+
+  /** The largest `maxTransactionBytes`: what Aspen lets one store receive in a transaction
+    * (`SizeLimits.MaxStoreTransactionBytes`) less `TransactionReserve`. A commit within the budget then never fails
+    * with Aspen's `TransactionSizeLimitExceeded`
+    */
+  val MaxTransactionBytesLimit: Long = SizeLimits.MaxStoreTransactionBytes - TransactionReserve
 
   /** Bytes allowed for an encoded Aspen object pointer (`ObjectPointer.encodedSize`): a length varint, a type byte,
     * the object and pool UUIDs (33 bytes with the type), and the store pointer, which is a few bytes
@@ -104,7 +117,7 @@ object Limits:
     2L * objectLimit + 4L * indexNodeSize
 
   /** Refuses with `InvalidConfig` a limit that is not positive, a size that does not fit the node allocator's
-    * objects, an `indexedValueLimit` over `embeddedValueLimit`, an index node size (`indexNodeSize`, after the index
+    * objects, a `maxTransactionBytes` below `minTransactionBytes` or above `MaxTransactionBytesLimit`, an `indexedValueLimit` over `embeddedValueLimit`, an index node size (`indexNodeSize`, after the index
     * allocator's cap) below `indexNodeFloor` of `propertyKeyLimit` (or of the largest non-unique index key,
     * `2 * indexedValueLimit + 2 + propertyKeyLimit`, holding the largest edge index entry,
     * `edgeIndexValueAllowance`), and a property tree node size below `propertyNodeFloor` of
@@ -119,7 +132,7 @@ object Limits:
     * caps the node size, but nothing here checks that splits fit under such an IDA
     */
   def from(config: DatabaseConfig, nodeMaxObjectSize: Option[Int], indexKvNodeLimit: Option[Int]): Either[InvalidConfig, Limits] =
-    val objectLimit = nodeMaxObjectSize.fold(DefaultObjectLimit)(m => math.min(m, DefaultObjectLimit))
+    val objectLimit = nodeMaxObjectSize.fold(SizeLimits.MaxObjectBytes)(m => math.min(m, SizeLimits.MaxObjectBytes))
 
     val positive = List(
       "vertexEmbeddedPropertiesLimit" -> config.vertexEmbeddedPropertiesLimit,
@@ -163,6 +176,10 @@ object Limits:
             else if config.maxTransactionBytes < minTransactionBytes(objectLimit, indexNodeSize) then
               Left(InvalidConfig(s"maxTransactionBytes of ${config.maxTransactionBytes} bytes is below the " +
                 s"${minTransactionBytes(objectLimit, indexNodeSize)} bytes one edge operation may write"))
+            else if config.maxTransactionBytes > MaxTransactionBytesLimit then
+              Left(InvalidConfig(s"maxTransactionBytes of ${config.maxTransactionBytes} bytes is above the " +
+                s"$MaxTransactionBytesLimit bytes that keep a commit under Aspen's per-store transaction limit of " +
+                s"${SizeLimits.MaxStoreTransactionBytes} bytes"))
             else
               val capped = config.copy(
                 absoluteValueLimit = math.min(config.absoluteValueLimit, objectLimit),

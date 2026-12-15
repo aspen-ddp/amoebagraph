@@ -53,9 +53,11 @@ val names: Future[List[String]] = GraphDatabase.list(client)
 `DatabaseNameInUse` when the name is taken; `load` fails `NoSuchDatabase`. The configuration is fixed at creation.
 
 `maxTransactionBytes`, the most one commit may write, must be at least twice the node allocator's object limit (at
-most 10 MiB) plus four index tree nodes (`indexTreeNodeSize`): what a single edge operation may write. With a 10 MiB
-object limit the 24 MiB default stops meeting that once `indexTreeNodeSize` reaches about 1 MiB, and `create` then
-fails `InvalidConfig`: raising the index node size may need a higher `maxTransactionBytes` too.
+most Aspen's 8 MiB object cap) plus four index tree nodes (`indexTreeNodeSize`): what a single edge operation may
+write. It must also be at most 24 MiB, Aspen's 32 MiB per-store transaction cap less an 8 MiB reserve for the
+transaction description, so that a commit within the budget is never refused by Aspen. With an 8 MiB object limit the
+24 MiB default stops meeting the minimum once `indexTreeNodeSize` reaches about 2 MiB, and `create` then fails
+`InvalidConfig`.
 
 ### Transactions
 

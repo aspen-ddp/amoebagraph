@@ -3,6 +3,7 @@ package io.github.aspen_ddp.amoebagraph
 import com.google.protobuf.ByteString
 import io.github.aspen_ddp.amoebagraph.codec.DatabaseConfig as PbDatabaseConfig
 import io.github.aspen_ddp.aspen.client.ObjectAllocatorId
+import io.github.aspen_ddp.aspen.common.SizeLimits
 
 /** The settings a database is created with. Sizes are in bytes. */
 final case class DatabaseConfig(
@@ -14,7 +15,7 @@ final case class DatabaseConfig(
     indexTreeNodeSize: Int = 256 * 1024,
     propertyKeyLimit: Int = 16 * 1024,
     embeddedValueLimit: Int = 64 * 1024,
-    absoluteValueLimit: Int = 10 * 1024 * 1024,
+    absoluteValueLimit: Int = SizeLimits.MaxObjectBytes,
     maxTransactionBytes: Int = DatabaseConfig.DefaultMaxTransactionBytes,
     indexedValueLimit: Int = DatabaseConfig.DefaultIndexedValueLimit):
 

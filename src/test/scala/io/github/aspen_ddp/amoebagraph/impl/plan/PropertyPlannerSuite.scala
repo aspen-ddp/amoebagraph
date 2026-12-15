@@ -35,8 +35,8 @@ class PropertyPlannerSuite extends AnyFunSuite with Matchers:
     plan(Map(), false, Map(k -> Some(bytes(64 * 1024 + 1))), 128 * 1024).toOption.get.entries(k) shouldBe a [ValueDecision.NewLarge]
 
   test("value over the absolute limit is refused"):
-    plan(Map(), false, Map(k -> Some(bytes(10 * 1024 * 1024 + 1))), 128 * 1024).left.toOption.get shouldBe a [PropertyValueTooLarge]
-    plan(Map(), false, Map(k -> Some(bytes(10 * 1024 * 1024))), 128 * 1024).isRight shouldBe true
+    plan(Map(), false, Map(k -> Some(bytes(8 * 1024 * 1024 + 1))), 128 * 1024).left.toOption.get shouldBe a [PropertyValueTooLarge]
+    plan(Map(), false, Map(k -> Some(bytes(8 * 1024 * 1024))), 128 * 1024).isRight shouldBe true
 
   test("key at 16 KiB accepted, one byte over refused"):
     plan(Map(), false, Map("a" * (16 * 1024) -> Some(bytes(1))), 128 * 1024).isRight shouldBe true

@@ -16,7 +16,7 @@ Cleanup against a node rewritten faster than a read and a commit
 
 An index into overflow lists
   getEdge, removeEdge (impl), the edge index's value
-  Finding an edge by id reads its outgoing vertex and scans the vertex's outgoing overflow list, up to many 10 MiB
+  Finding an edge by id reads its outgoing vertex and scans the vertex's outgoing overflow list, up to many 8 MiB
   objects. This cost was accepted for the foundation.
   Notes:
   - Cheapest: make the edge index value also hold a hint, the overflow node the copy was written into. Copies never
@@ -52,7 +52,7 @@ Changing a database's limits after creation
 
 Appending edges instead of rewriting nodes
   impl/plan (edge list planning), the vertex and overflow node encodings
-  Every edge insert rewrites the vertex object or the overflow list's head, up to 10 MiB. Aspen supports appends on
+  Every edge insert rewrites the vertex object or the overflow list's head, up to 8 MiB. Aspen supports appends on
   Replication and RandomAccessReedSolomon pools (Transaction.append, AppendPosition, readAppendPosition; see Aspen's
   client/CLAUDE.md "IDA data operations"). Classic ReedSolomon fails them with AppendNotSupported.
   Notes:

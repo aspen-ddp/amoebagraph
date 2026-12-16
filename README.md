@@ -189,6 +189,11 @@ indexes. Each command finds the Aspen client config the way Aspen's own CLI does
 `aspen-client-config.yaml` in the current directory or a parent (see "Selecting a system" in Aspen's
 `docs/Operation.md`).
 
+In a checkout, the `./amoebagraph` script runs it. It finds `java` through `JAVA_HOME` or the `PATH`, and caches the
+runtime classpath from sbt under `target/`. It does that again when the build files change, after `sbt clean`, or when
+`sbt publishLocal` replaces Aspen's jar. It does not compile: run `sbt compile` after editing, or set `ASPEN_COMPILE=1`.
+The script may be linked onto the `PATH`, and relative paths in its arguments are read from the directory it is run in.
+
     amoebagraph create [options] <name> <allocator>
     amoebagraph list
     amoebagraph sweep-tombstones [--min-age <duration>] <name>
